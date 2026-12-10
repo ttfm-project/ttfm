@@ -476,7 +476,14 @@ fn test_quit_to_init_restores_default_query_ghost() {
 
     let (store, registry, _dir, _root) = setup_env(&["a.txt"]);
     let mut state = State::new();
-    state.to_searched("extension:txt".into(), true, None, 1, None, false);
+    state.to_searched(
+        "extension:txt".into(),
+        ttfm::search::ResultShape::ITEMS,
+        None,
+        1,
+        None,
+        false,
+    );
     let hinter = Arc::new(Mutex::new(InteractiveHinter::new()));
     hinter.lock().unwrap().set_last_query("extension:txt");
 
@@ -507,7 +514,14 @@ fn test_quit_to_init_restores_default_query_ghost() {
     sync_hinter_last_query(&hinter, state.last_query(), DEFAULT_QUERY);
     assert_eq!(hinter.lock().unwrap().handle_line("s", 1), " *:*");
 
-    state.to_searched("extension:txt".into(), true, None, 1, None, false);
+    state.to_searched(
+        "extension:txt".into(),
+        ttfm::search::ResultShape::ITEMS,
+        None,
+        1,
+        None,
+        false,
+    );
     hinter.lock().unwrap().set_last_query("extension:txt");
     let cmd = parse_command("q", true).unwrap();
     dispatch_command(

@@ -184,28 +184,132 @@ impl From<ItemKind> for Label {
     }
 }
 
-/// 検索結果の並び順のキー1つ分。任意の型（TagType）をキーにでき、
-/// 複数キーの組み合わせは `Vec<Order>` で表す（空 = 指定なし）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Order {
-    /// ソートに使う型（rank / item_id / name / size / ユーザー定義型 など）
-    pub key: TagType,
-    /// 降順かどうか
-    pub desc: bool,
+pub enum Order {
+    Type { tag_type: TagType, desc: bool },
+    Random,
 }
 
 impl Order {
     pub fn asc(key: impl Into<TagType>) -> Self {
-        Self {
-            key: key.into(),
+        Order::Type {
+            tag_type: key.into(),
             desc: false,
         }
     }
 
     pub fn desc(key: impl Into<TagType>) -> Self {
-        Self {
-            key: key.into(),
+        Order::Type {
+            tag_type: key.into(),
             desc: true,
+        }
+    }
+
+    pub fn random() -> Self {
+        Order::Random
+    }
+
+    pub fn is_random(&self) -> bool {
+        matches!(self, Order::Random)
+    }
+
+    pub fn parse_list(s: &str) -> Result<Vec<Order>, String> {
+        if s.trim() == "default" {
+            return Ok(Vec::new());
+        }
+        s.split(',').map(str::parse).collect()
+    }
+
+    pub fn format_list(orders: &[Order]) -> String {
+        orders
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl std::str::FromStr for Order {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let s = s.trim();
+        let (key, desc) = if let Some(rest) = s.strip_suffix("::asc") {
+            (rest.trim_end(), Some(false))
+        } else if let Some(rest) = s.strip_suffix("::desc") {
+            (rest.trim_end(), Some(true))
+        } else {
+            (s, None)
+        };
+        match (key, desc) {
+            ("random", None) => Ok(Order::random()),
+            ("random", Some(_)) => {
+                Err("random does not take a direction".to_string())
+            }
+            ("default", None) => {
+                Err("default cannot be combined with other keys".to_string())
+            }
+            ("default", Some(_)) => {
+                Err("default does not take a direction".to_string())
+            }
+            (key, desc) => match key.strip_suffix(':') {
+                Some(name) if !name.trim().is_empty() => Ok(Order::Type {
+                    tag_type: name.trim().into(),
+                    desc: desc.unwrap_or(false),
+                }),
+                _ => Err(format!(
+                    "'{s}' is not an order key. Write a type as '<type>:' with an optional '::asc' or '::desc', or use 'random'"
+                )),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for Order {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Order::Random => write!(f, "random"),
+            Order::Type {
+                tag_type,
+                desc: false,
+            } => write!(f, "{tag_type}:"),
+            Order::Type {
+                tag_type,
+                desc: true,
+            } => write!(f, "{tag_type}: ::desc"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Seed {
+    #[default]
+    Default,
+    Rand,
+    Value(u64),
+}
+
+impl std::str::FromStr for Seed {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            s if s.eq_ignore_ascii_case("default") => Ok(Seed::Default),
+            s if s.eq_ignore_ascii_case("rand") => Ok(Seed::Rand),
+            n => n.parse::<u64>().map(Seed::Value).map_err(|_| {
+                "seed must be default, rand, or a non-negative integer"
+                    .to_string()
+            }),
+        }
+    }
+}
+
+impl std::fmt::Display for Seed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Seed::Default => write!(f, "default"),
+            Seed::Rand => write!(f, "rand"),
+            Seed::Value(v) => write!(f, "{v}"),
         }
     }
 }

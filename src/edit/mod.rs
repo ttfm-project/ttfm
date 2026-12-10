@@ -230,7 +230,8 @@ pub fn edit_with_prompt(
 ) -> Result<EditResponse> {
     registry.load_type_configs(store)?;
     if query_type == QueryType::Untag
-        && !crate::search::returns_items(store, registry, search_query)?
+        && !crate::search::result_shape(store, registry, search_query)?
+            .returns_items
     {
         bail!(
             "untag cannot use a Projection, Nest, or aggregation as the SearchQuery: '{search_query}'"

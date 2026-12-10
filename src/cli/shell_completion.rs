@@ -17,7 +17,9 @@
 
 use clap::CommandFactory;
 
-use crate::autocomplete::{resolve_ttql_candidates, TtqlRole};
+use crate::autocomplete::{
+    order_candidates, parse_order_context, resolve_ttql_candidates, TtqlRole,
+};
 use crate::db::Store;
 use crate::tag::TagRegistry;
 
@@ -186,7 +188,9 @@ const GLOBAL_VALUE_OPTS: &[&str] = &[
 fn value_options(subcommand: &str) -> Vec<&'static str> {
     let mut opts = GLOBAL_VALUE_OPTS.to_vec();
     match subcommand {
-        "search" => opts.extend(["-n", "--n", "--offset", "--cid"]),
+        "search" => {
+            opts.extend(["-n", "--n", "--offset", "--cid", "--order", "--seed"])
+        }
         "untag" => opts.push("--condition"),
         _ => {}
     }
@@ -226,6 +230,18 @@ pub fn query_arg_role(args: &[String]) -> Option<TtqlRole> {
         ("untag", 1) => Some(TtqlRole::Edit { is_untag: true }),
         _ => None,
     }
+}
+
+fn search_query_arg(args: &[String]) -> Option<&str> {
+    let (_, before_value) = args.split_last()?;
+    let top = positionals(before_value.get(1..)?, GLOBAL_VALUE_OPTS)?;
+    if top.first() != Some(&"search") {
+        return None;
+    }
+    let sub_pos = before_value.iter().position(|a| a == "search")?;
+    positionals(&before_value[sub_pos + 1..], &value_options("search"))?
+        .first()
+        .copied()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -384,6 +400,50 @@ pub fn cli_structural_candidates_from_parsed(
     Some(format_shell_replacements(&parsed.current, page, shell))
 }
 
+fn option_value_candidates(
+    store_and_reg: Option<(&Store, &TagRegistry)>,
+    parsed: &ShellLine,
+    shell: ShellKind,
+    offset: usize,
+    limit: usize,
+) -> Option<Vec<String>> {
+    let text = parsed.current.text.as_str();
+    let words: Vec<String> = match parsed.args.last()?.as_str() {
+        "--order" => {
+            let Some((store, registry)) = store_and_reg else {
+                return Some(vec![]);
+            };
+            let shape = search_query_arg(&parsed.args).and_then(|q| {
+                crate::search::result_shape(store, registry, q).ok()
+            });
+            order_candidates(
+                store,
+                registry,
+                &parse_order_context(text, 0),
+                shape.as_ref(),
+                false,
+            )
+            .into_iter()
+            .filter_map(|c| {
+                text.get(..c.span.0).map(|head| format!("{head}{}", c.raw))
+            })
+            .collect()
+        }
+        "--seed" => ["default", "rand"]
+            .into_iter()
+            .filter(|w| w.starts_with(&text.to_ascii_lowercase()))
+            .map(str::to_string)
+            .collect(),
+        _ => return None,
+    };
+    let mut page: Vec<String> =
+        words.iter().skip(offset).take(limit).cloned().collect();
+    if page.is_empty() && offset > 0 {
+        page = words.into_iter().take(limit).collect();
+    }
+    Some(format_shell_replacements(&parsed.current, page, shell))
+}
+
 pub fn evaluate_shell_completion(
     store_and_reg: Option<(&Store, &TagRegistry)>,
     line: &str,
@@ -402,6 +462,11 @@ pub fn evaluate_shell_completion(
     };
     if let Some(cands) =
         cli_structural_candidates_from_parsed(&parsed, shell, offset, limit)
+    {
+        return ShellCompletionOutcome::Completed(cands);
+    }
+    if let Some(cands) =
+        option_value_candidates(store_and_reg, &parsed, shell, offset, limit)
     {
         return ShellCompletionOutcome::Completed(cands);
     }
@@ -645,6 +710,87 @@ mod tests {
     }
 
     #[test]
+    fn order_and_seed_values_are_completed() {
+        let (_dir, store, reg) = setup_test_store_with_files(&["main.rs"]);
+        let complete = |line: &str| -> Vec<String> {
+            match evaluate_shell_completion(
+                Some((&store, &reg)),
+                line,
+                line.len(),
+                "",
+                ShellKind::Zsh,
+                0,
+                50,
+            ) {
+                ShellCompletionOutcome::Completed(c) => c,
+                ShellCompletionOutcome::Fallback => vec![],
+            }
+        };
+        let keys = complete("ttfm search extension:rs --order 'si");
+        assert!(keys.iter().any(|c| c == "size:"), "{keys:?}");
+        let dirs = complete("ttfm search extension:rs --order 'size: ::d");
+        assert_eq!(dirs, ["size: ::desc"]);
+        let dirs = complete("ttfm search extension:rs --order 'size:::d");
+        assert_eq!(dirs, ["size:::desc"]);
+        let dirs = complete("ttfm search extension:rs --order 'size: ");
+        assert_eq!(dirs, ["size: ::asc", "size: ::desc"]);
+        for line in [
+            "ttfm search extension:rs --order 'size: ::desc ",
+            "ttfm search extension:rs --order 'random ",
+            "ttfm search extension:rs --order 'size ",
+        ] {
+            let after = complete(line);
+            assert!(after.is_empty(), "{line}: {after:?}");
+        }
+        let upper = complete("ttfm search extension:rs --order 'R");
+        assert!(!upper.iter().any(|c| c == "random"), "{upper:?}");
+        let next =
+            complete("ttfm search extension:rs --order 'size: ::desc, ra");
+        assert!(next.iter().any(|c| c == "size: ::desc, random"), "{next:?}");
+        let seeds = complete("ttfm search q --seed r");
+        assert!(seeds.iter().any(|c| c.starts_with("rand")), "{seeds:?}");
+        assert!(!seeds.iter().any(|c| c.starts_with("default")), "{seeds:?}");
+        let upper = complete("ttfm search q --seed R");
+        assert!(upper.iter().any(|c| c.starts_with("rand")), "{upper:?}");
+    }
+
+    #[test]
+    fn order_value_completion_follows_the_query_on_the_command_line() {
+        let (_dir, store, reg) = setup_test_store_with_files(&["main.rs"]);
+        let complete = |line: &str| -> Vec<String> {
+            match evaluate_shell_completion(
+                Some((&store, &reg)),
+                line,
+                line.len(),
+                "",
+                ShellKind::Zsh,
+                0,
+                200,
+            ) {
+                ShellCompletionOutcome::Completed(c) => c,
+                ShellCompletionOutcome::Fallback => vec![],
+            }
+        };
+        let keys = complete("ttfm search 'extension:' --order '");
+        assert!(keys.iter().any(|c| c == "extension:"), "{keys:?}");
+        assert!(keys.iter().any(|c| c == "random"), "{keys:?}");
+        assert!(!keys.iter().any(|c| c == "size:"), "{keys:?}");
+        for line in [
+            "ttfm search 'extension:rs' --order 'si",
+            "ttfm search --order 'si",
+            "ttfm search 'extension:(' --order 'si",
+            "ttfm search -n 3 'extension:rs' --order 'si",
+        ] {
+            let keys = complete(line);
+            assert!(keys.iter().any(|c| c == "size:"), "{line}: {keys:?}");
+        }
+        let scalar = complete("ttfm search 'count(extension:)' --order '");
+        assert!(scalar.is_empty(), "{scalar:?}");
+        let keys = complete("ttfm search 'extension:rs' --order '");
+        assert!(!keys.iter().any(|c| c == "default"), "{keys:?}");
+    }
+
+    #[test]
     fn test_shell_candidates_type_and_label_unquoted() {
         let (_dir, store, reg) = setup_test_store_with_files(&["main.rs"]);
         let types = shell_candidates(
@@ -688,7 +834,6 @@ mod tests {
         assert!(cli.iter().all(|c| c.starts_with("count(")), "{cli:?}");
         assert!(cli.iter().any(|c| c.ends_with(':')), "{cli:?}");
         assert!(cli.iter().any(|c| c.ends_with('(')), "{cli:?}");
-        assert!(!cli.iter().any(|c| c == "count(random("), "{cli:?}");
     }
 
     #[test]

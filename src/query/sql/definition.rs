@@ -25,7 +25,7 @@ use crate::db::{
     QueryResultCol, Src, Val,
 };
 use crate::query::ast::Candidate;
-use crate::query::lens_resolver::{DefinitionStorage, ResolvedOrder};
+use crate::query::lens_resolver::{DefinitionStorage, ItemOrder};
 use crate::types::{Bitical, ItemId, ItemKind, Origin, Rank, TypedTag};
 use sea_query::{
     BinOper, CaseStatement, CommonTableExpression, Expr, ExprTrait, Func,
@@ -583,12 +583,12 @@ pub(crate) fn build_definitions_count_sql(
 pub(crate) fn build_add_definitions_sql(
     src: &Src,
     branches: Vec<SelectStatement>,
-    orders: &[crate::query::lens_resolver::ResolvedOrder],
+    orders: &[crate::query::lens_resolver::ItemOrder],
     n: usize,
     offset: usize,
 ) -> SelectStatement {
     use super::util::wrap_in_subquery_star;
-    use crate::query::lens_resolver::{ResolvedOrder, ResolvedOrderKey};
+    use crate::query::lens_resolver::{ItemOrderKey, ResolvedOrder};
     use sea_query::{NullOrdering, Order};
 
     let unioned = branches
@@ -610,25 +610,29 @@ pub(crate) fn build_add_definitions_sql(
             .column(sea_query::Asterisk)
             .from_subquery(unioned, View)
             .to_owned();
-        let mapped: Vec<ResolvedOrder> = orders
+        let mapped: Vec<ItemOrder> = orders
             .iter()
             .map(|o| match &o.key {
-                ResolvedOrderKey::Tag { tag_type, .. }
+                ItemOrderKey::Tag { tag_type, .. }
                     if tag_type == Col::Name.as_str() =>
                 {
                     ResolvedOrder {
-                        key: ResolvedOrderKey::Column(Col::Name),
+                        key: ItemOrderKey::Column(Col::Name),
                         desc: o.desc,
                     }
                 }
                 _ => o.clone(),
             })
             .collect();
-        super::order::apply_resolved_order(
+        super::order::apply_item_order(
             &mut outer,
             &mapped,
             src,
             Expr::col((View, Col::ItemId)).into(),
+            &[
+                Expr::col((View, Col::ItemId)).into(),
+                Expr::col((View, Col::Name)).into(),
+            ],
         );
         outer
     };
@@ -739,7 +743,7 @@ pub(crate) fn try_build_physical_order_scan(
     _src: &Src,
     resolved: &ResolvedDefinition,
     storage: &DefinitionStorage,
-    _orders: &[ResolvedOrder],
+    _orders: &[ItemOrder],
     n: usize,
     offset: usize,
 ) -> Option<SelectStatement> {

@@ -16,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::db::{Col, Store, Tbl};
+use crate::search::ResultShape;
 use crate::tag::TagRegistry;
 use anyhow::Result;
 use sea_query::{PostgresQueryBuilder, Query};
@@ -178,7 +179,6 @@ fn query_has_projection(query_sub: &str) -> bool {
 pub enum CompletionContext {
     ExpressionStart {
         prefix: String,
-        is_outermost: bool,
         span: (usize, usize),
     },
     TypeColon {
@@ -208,6 +208,14 @@ pub enum CompletionContext {
         path_prefix: String,
         span: (usize, usize),
     },
+    OrderKey {
+        prefix: String,
+        span: (usize, usize),
+    },
+    OrderDirection {
+        prefix: String,
+        span: (usize, usize),
+    },
     None,
 }
 
@@ -228,6 +236,7 @@ fn detect_command_and_arg_start(raw_line: &str) -> Option<(&str, usize)> {
         ("u ", "u"),
         ("index ", "i"),
         ("i ", "i"),
+        ("o ", "o"),
     ];
 
     for &(prefix, cmd) in COMMAND_PREFIXES {
@@ -337,35 +346,6 @@ fn parse_edit_context(
     ))
 }
 
-fn is_outermost_scope(query_sub: &str) -> bool {
-    let mut depth = 0;
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    for c in query_sub.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = in_quote {
-            if c == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' => in_quote = Some(c),
-            '(' => depth += 1,
-            ')' if depth > 0 => depth -= 1,
-            _ => {}
-        }
-    }
-    depth == 0
-}
-
 fn suffix_after_last_expression_paren(token: &str) -> Option<&str> {
     let mut last = None;
     let mut after_colon = false;
@@ -400,7 +380,6 @@ fn label_context_after_comparison(
     tokens: &[&str],
     current_prefix: &str,
     pos: usize,
-    is_outermost: bool,
 ) -> Option<CompletionContext> {
     let op = tokens.last().copied().unwrap_or("");
     if !is_label_comparison_op(op) {
@@ -422,18 +401,13 @@ fn label_context_after_comparison(
     }
     let prefix = current_prefix.to_string();
     let span = (pos - prefix.len(), pos);
-    Some(CompletionContext::ExpressionStart {
-        prefix,
-        is_outermost,
-        span,
-    })
+    Some(CompletionContext::ExpressionStart { prefix, span })
 }
 
 fn parse_spaced_query_context(
     query_sub: &str,
     trimmed: &str,
     pos: usize,
-    is_outermost: bool,
 ) -> CompletionContext {
     let tokens = tokenize_query(trimmed);
     let last_token = tokens.last().copied().unwrap_or("");
@@ -442,19 +416,15 @@ fn parse_spaced_query_context(
             inner,
             inner.trim_end_matches(' '),
             pos,
-            false,
         );
     }
-    if let Some(ctx) =
-        label_context_after_comparison(&tokens, "", pos, is_outermost)
-    {
+    if let Some(ctx) = label_context_after_comparison(&tokens, "", pos) {
         return ctx;
     }
     match last_token {
         "" | "&" | "|" | "-" | "-:" | "&:" | "(" => {
             CompletionContext::ExpressionStart {
                 prefix: String::new(),
-                is_outermost,
                 span: (pos, pos),
             }
         }
@@ -471,15 +441,11 @@ fn parse_spaced_query_context(
     }
 }
 
-fn parse_token_query_context(
-    query_sub: &str,
-    pos: usize,
-    is_outermost: bool,
-) -> CompletionContext {
+fn parse_token_query_context(query_sub: &str, pos: usize) -> CompletionContext {
     let tokens = tokenize_query(query_sub);
     let current = tokens.last().copied().unwrap_or("");
     if let Some(inner) = suffix_after_last_expression_paren(current) {
-        return parse_token_query_context(inner, pos, false);
+        return parse_token_query_context(inner, pos);
     }
     let prev = if tokens.len() >= 2 {
         Some(tokens[tokens.len() - 2])
@@ -491,7 +457,6 @@ fn parse_token_query_context(
     if current.is_empty() {
         return CompletionContext::ExpressionStart {
             prefix: String::new(),
-            is_outermost,
             span: (pos, pos),
         };
     }
@@ -533,12 +498,9 @@ fn parse_token_query_context(
             } else {
                 ""
             };
-            if let Some(ctx) = label_context_after_comparison(
-                &[before, op],
-                current,
-                pos,
-                is_outermost,
-            ) {
+            if let Some(ctx) =
+                label_context_after_comparison(&[before, op], current, pos)
+            {
                 return ctx;
             }
         }
@@ -548,7 +510,6 @@ fn parse_token_query_context(
         Some("&" | "|" | "-" | "-:" | "&:" | "(") | None => {
             CompletionContext::ExpressionStart {
                 prefix: current.to_string(),
-                is_outermost,
                 span,
             }
         }
@@ -568,14 +529,13 @@ fn parse_token_query_context(
 }
 
 fn parse_query_context(query_sub: &str, pos: usize) -> CompletionContext {
-    let is_outermost = is_outermost_scope(query_sub);
     let trimmed = query_sub.trim_end_matches(' ');
     let has_trailing_space = query_sub.len() > trimmed.len();
 
     if has_trailing_space {
-        parse_spaced_query_context(query_sub, trimmed, pos, is_outermost)
+        parse_spaced_query_context(query_sub, trimmed, pos)
     } else {
-        parse_token_query_context(query_sub, pos, is_outermost)
+        parse_token_query_context(query_sub, pos)
     }
 }
 
@@ -594,6 +554,9 @@ pub fn parse_completion_context(
 
     if cmd == "i" {
         return parse_index_context(raw_line, arg_start, pos);
+    }
+    if cmd == "o" {
+        return parse_order_context(&raw_line[arg_start..pos], arg_start);
     }
 
     let sub = &raw_line[..pos];
@@ -622,38 +585,120 @@ pub fn parse_ttql_context(ttql: &str, role: TtqlRole) -> CompletionContext {
     }
 }
 
+pub fn parse_order_context(text: &str, base: usize) -> CompletionContext {
+    let seg_start = text.rfind(',').map_or(0, |i| i + 1);
+    let seg = &text[seg_start..];
+    let key = seg.trim_start();
+    let key_start = base + seg_start + (seg.len() - key.len());
+    let end = base + text.len();
+    if let Some(i) = key.rfind("::") {
+        if key[..i].trim_end().ends_with(':') {
+            let word = &key[i..];
+            return if word.contains(char::is_whitespace) {
+                CompletionContext::None
+            } else {
+                CompletionContext::OrderDirection {
+                    prefix: word.to_string(),
+                    span: (key_start + i, end),
+                }
+            };
+        }
+    }
+    let typed = key.trim_end();
+    if typed.len() < key.len() {
+        return if typed.ends_with(':') {
+            CompletionContext::OrderDirection {
+                prefix: String::new(),
+                span: (end, end),
+            }
+        } else {
+            CompletionContext::None
+        };
+    }
+    CompletionContext::OrderKey {
+        prefix: key.to_string(),
+        span: (key_start, end),
+    }
+}
+
+pub fn order_candidates(
+    store: &Store,
+    reg: &TagRegistry,
+    ctx: &CompletionContext,
+    shape: Option<&ResultShape>,
+    ordered: bool,
+) -> Vec<Candidate> {
+    if shape.is_some_and(|s| !s.applies_order) {
+        return Vec::new();
+    }
+    let (words, span) = match ctx {
+        CompletionContext::OrderKey { prefix, span } => {
+            let types = match shape.and_then(|s| s.label_order_types.as_ref()) {
+                Some(types) => types.iter().map(ToString::to_string).collect(),
+                None => fetch_type_names(
+                    store,
+                    reg,
+                    prefix.strip_suffix(':').unwrap_or(prefix),
+                ),
+            };
+            let words: Vec<String> = ordered
+                .then_some("default")
+                .into_iter()
+                .chain(["random"])
+                .map(str::to_string)
+                .chain(types.into_iter().map(|t| format!("{t}:")))
+                .filter(|w| w.starts_with(prefix.as_str()))
+                .collect();
+            (words, *span)
+        }
+        CompletionContext::OrderDirection { prefix, span } => (
+            ["::asc", "::desc"]
+                .into_iter()
+                .filter(|d| d.starts_with(prefix.as_str()))
+                .map(str::to_string)
+                .collect(),
+            *span,
+        ),
+        _ => return Vec::new(),
+    };
+    words
+        .into_iter()
+        .map(|raw| Candidate {
+            raw,
+            kind: CandidateKind::OrderWord,
+            span,
+        })
+        .collect()
+}
+
+pub fn fetch_type_names(
+    store: &Store,
+    reg: &TagRegistry,
+    prefix: &str,
+) -> Vec<String> {
+    let mut types =
+        search_short_names(store, reg, &definition_type_query(prefix), 0, None)
+            .unwrap_or_default();
+    types.extend(reg.get_excluded_from_tags());
+    types.extend(reg.iter_arcs().map(|f| f.name().to_string()));
+    types.retain(|t| t != "*" && t.starts_with(prefix));
+    types.sort();
+    types.dedup();
+    types
+}
+
 pub fn fetch_type_and_func_candidates(
     store: &Store,
     reg: &TagRegistry,
     prefix: &str,
-    is_outermost: bool,
 ) -> Result<Vec<String>> {
     if prefix == "*" {
         return Ok(vec!["*".to_string()]);
     }
-    let mut types =
-        search_short_names(store, reg, &definition_type_query(prefix), 0, None)
-            .unwrap_or_default();
+    let mut types = fetch_type_names(store, reg, prefix);
+    types.push("*".to_string());
 
-    for name in reg.get_excluded_from_tags() {
-        if !types.contains(&name) {
-            types.push(name);
-        }
-    }
-    for f in reg.iter_arcs() {
-        let name = f.name().to_string();
-        if !types.contains(&name) {
-            types.push(name);
-        }
-    }
-    if !types.iter().any(|t| t == "*") {
-        types.push("*".to_string());
-    }
-
-    let mut funcs = vec!["count", "sum", "avg", "max", "min", "q"];
-    if is_outermost {
-        funcs.push("random");
-    }
+    let funcs = ["count", "sum", "avg", "max", "min", "q"];
 
     types.sort();
     types.dedup();
@@ -970,6 +1015,7 @@ pub enum CandidateKind {
     Operator,
     FilePath,
     CloseParen,
+    OrderWord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1101,7 +1147,7 @@ pub fn apply_smart_suffix(
         CandidateKind::PastQuery => raw.to_string(),
         CandidateKind::Type => format!("{raw}:"),
         CandidateKind::Function => format!("{raw}("),
-        CandidateKind::FilePath => raw.to_string(),
+        CandidateKind::FilePath | CandidateKind::OrderWord => raw.to_string(),
         CandidateKind::CloseParen => format!("{raw} "),
         CandidateKind::Label | CandidateKind::Format => {
             let escaped = escape_ttql_special_chars(raw);
@@ -1191,26 +1237,19 @@ fn candidates_for_context(
     limit: usize,
 ) -> Vec<Candidate> {
     let mut list = match ctx {
-        CompletionContext::ExpressionStart {
-            prefix,
-            is_outermost,
-            span,
-        } => {
-            let types = fetch_type_and_func_candidates(
-                store,
-                registry,
-                &prefix,
-                is_outermost,
-            )
-            .unwrap_or_default();
+        CompletionContext::ExpressionStart { prefix, span } => {
+            let types =
+                fetch_type_and_func_candidates(store, registry, &prefix)
+                    .unwrap_or_default();
             types
                 .into_iter()
                 .skip(offset)
                 .take(limit)
                 .map(|t| {
                     let kind = match t.as_str() {
-                        "count" | "sum" | "avg" | "max" | "min" | "q"
-                        | "random" => CandidateKind::Function,
+                        "count" | "sum" | "avg" | "max" | "min" | "q" => {
+                            CandidateKind::Function
+                        }
                         _ => CandidateKind::Type,
                     };
                     let raw = apply_smart_suffix(&t, kind, in_quotes);
@@ -1337,6 +1376,14 @@ fn candidates_for_context(
                     .collect()
             }
         }
+        ctx @ (CompletionContext::OrderKey { .. }
+        | CompletionContext::OrderDirection { .. }) => {
+            order_candidates(store, registry, &ctx, None, false)
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .collect()
+        }
         CompletionContext::None => vec![],
     };
     unify_candidate_quotes(&mut list, in_quotes, mode);
@@ -1395,6 +1442,30 @@ pub fn fetch_candidates(
     resolve_completion_candidates(store, registry, line, pos, offset, limit)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_candidates_for_result(
+    store: &Store,
+    registry: &TagRegistry,
+    line: &str,
+    pos: usize,
+    offset: usize,
+    limit: usize,
+    shape: Option<&ResultShape>,
+    ordered: bool,
+) -> Vec<Candidate> {
+    match parse_completion_context(line, pos) {
+        ctx @ (CompletionContext::OrderKey { .. }
+        | CompletionContext::OrderDirection { .. }) => {
+            order_candidates(store, registry, &ctx, shape, ordered)
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .collect()
+        }
+        _ => fetch_candidates(store, registry, line, pos, offset, limit),
+    }
+}
+
 #[cfg(test)]
 mod lexer_tests {
     use super::*;
@@ -1403,7 +1474,7 @@ mod lexer_tests {
     fn test_context_expression_start() {
         let ctx = parse_completion_context("s su", 4);
         assert!(
-            matches!(ctx, CompletionContext::ExpressionStart { prefix, is_outermost, span } if prefix == "su" && is_outermost && span == (2, 4))
+            matches!(ctx, CompletionContext::ExpressionStart { prefix, span } if prefix == "su" && span == (2, 4))
         );
     }
 
@@ -1417,10 +1488,8 @@ mod lexer_tests {
                     ctx,
                     CompletionContext::ExpressionStart {
                         ref prefix,
-                        is_outermost,
                         span,
                     } if prefix.is_empty()
-                        && !is_outermost
                         && span == (line.len(), line.len())
                 ),
                 "{line} => {ctx:?}"
@@ -1435,9 +1504,8 @@ mod lexer_tests {
                 ctx,
                 CompletionContext::ExpressionStart {
                     ref prefix,
-                    is_outermost,
                     span,
-                } if prefix.is_empty() && !is_outermost && span == (pos, pos)
+                } if prefix.is_empty() && span == (pos, pos)
             ),
             "{ctx:?}"
         );
@@ -1449,10 +1517,8 @@ mod lexer_tests {
                 ctx,
                 CompletionContext::ExpressionStart {
                     ref prefix,
-                    is_outermost,
                     span,
                 } if prefix == "si"
-                    && !is_outermost
                     && span == (prefixed.len() - 2, prefixed.len())
             ),
             "{ctx:?}"
@@ -1706,7 +1772,6 @@ mod lexer_tests {
             parse_completion_context("s extension:rs &: si", 20),
             CompletionContext::ExpressionStart {
                 prefix: "si".to_string(),
-                is_outermost: true,
                 span: (18, 20),
             }
         );
@@ -1714,7 +1779,6 @@ mod lexer_tests {
             parse_completion_context("s extension:rs -: si", 20),
             CompletionContext::ExpressionStart {
                 prefix: "si".to_string(),
-                is_outermost: true,
                 span: (18, 20),
             }
         );
@@ -1767,8 +1831,7 @@ mod candidate_tests {
     #[test]
     fn test_fetch_type_candidates_synthesizes_excluded_types() {
         let (_dir, store, reg) = setup_test_store();
-        let types =
-            fetch_type_and_func_candidates(&store, &reg, "si", true).unwrap();
+        let types = fetch_type_and_func_candidates(&store, &reg, "si").unwrap();
         assert!(types.contains(&"size".to_string()));
     }
 
@@ -1776,7 +1839,7 @@ mod candidate_tests {
     fn test_fetch_type_and_func_candidates_uses_type_glob() {
         let (_dir, store, reg) = setup_test_store_with_files(&["main.rs"]);
         let types =
-            fetch_type_and_func_candidates(&store, &reg, "ext", true).unwrap();
+            fetch_type_and_func_candidates(&store, &reg, "ext").unwrap();
         assert!(types.contains(&"extension".to_string()));
     }
 
@@ -1784,10 +1847,9 @@ mod candidate_tests {
     fn test_fetch_type_and_func_candidates_includes_wildcard_star() {
         let (_dir, store, reg) = setup_test_store();
         let starred =
-            fetch_type_and_func_candidates(&store, &reg, "*", true).unwrap();
+            fetch_type_and_func_candidates(&store, &reg, "*").unwrap();
         assert_eq!(starred, vec!["*".to_string()]);
-        let all =
-            fetch_type_and_func_candidates(&store, &reg, "", true).unwrap();
+        let all = fetch_type_and_func_candidates(&store, &reg, "").unwrap();
         assert!(all.contains(&"*".to_string()));
     }
 
@@ -1980,7 +2042,55 @@ mod candidate_tests {
                 .any(|c| c.raw == "sum(" || c.raw.ends_with(':')),
             "{cands:?}"
         );
-        assert!(cands.iter().all(|c| c.raw != "random("), "{cands:?}");
+    }
+
+    #[test]
+    fn order_command_completes_keys_and_directions() {
+        let (_dir, store, reg) = setup_test_store_with_files(&["main.rs"]);
+        let raws = |line: &str| -> Vec<String> {
+            fetch_candidates(&store, &reg, line, line.len(), 0, 200)
+                .into_iter()
+                .map(|c| c.raw)
+                .collect()
+        };
+        let keys = raws("o ");
+        assert!(keys.iter().any(|r| r == "size:"), "{keys:?}");
+        assert!(keys.iter().any(|r| r == "random"), "{keys:?}");
+        assert!(
+            !keys.iter().any(|r| r == "*:" || r.ends_with('(')),
+            "{keys:?}"
+        );
+        assert_eq!(raws("o size:"), ["size:"]);
+        assert_eq!(raws("o size: "), ["::asc", "::desc"]);
+        assert_eq!(raws("o size: ::d"), ["::desc"]);
+        assert_eq!(raws("o size:::d"), ["::desc"]);
+        assert!(raws("o size: ::desc, ra").iter().any(|r| r == "random"));
+        assert!(raws("o random ").is_empty());
+        assert!(raws("o size: ::desc ").is_empty());
+        assert!(raws("o size: ::desc ::d").is_empty());
+        assert!(raws("o size ").is_empty());
+        assert!(!raws("o R").iter().any(|r| r == "random"));
+        assert!(raws("o size: ::D").is_empty());
+        let line = "o size: ::desc, ext";
+        let cands = fetch_candidates(&store, &reg, line, line.len(), 0, 50);
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.raw == "extension:" && c.span == (16, line.len())),
+            "{cands:?}"
+        );
+        let line = "o size:::d";
+        let cands = fetch_candidates(&store, &reg, line, line.len(), 0, 50);
+        assert!(cands.iter().all(|c| c.span == (7, line.len())), "{cands:?}");
+    }
+
+    #[test]
+    fn random_function_is_not_offered_at_outermost_scope() {
+        let (_dir, store, reg) = setup_test_store_with_files(&["main.rs"]);
+        for line in ["s ", "s ra"] {
+            let cands = fetch_candidates(&store, &reg, line, line.len(), 0, 50);
+            assert!(cands.iter().all(|c| c.raw != "random("), "{cands:?}");
+        }
     }
 
     #[test]

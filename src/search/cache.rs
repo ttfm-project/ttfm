@@ -374,12 +374,23 @@ pub fn read_cache_metadata(
     Ok(map)
 }
 
+pub(crate) fn cached_query(
+    conn: &duckdb::Connection,
+    cache: &CacheManager,
+    cid: &str,
+) -> Option<String> {
+    read_cache_metadata(conn, cache, cid)
+        .ok()?
+        .remove(META_QUERY)
+}
+
 pub(crate) fn try_resolve_cache(
     store: &Store,
     registry: &TagRegistry,
     cache: &CacheManager,
     query: &str,
     options: &SearchOptions,
+    seed: Option<u64>,
     sink: &mut dyn crate::query::error::WarningSink,
 ) -> Result<Option<SearchResponse>> {
     let Some(cid) = &options.cid else {
@@ -389,11 +400,7 @@ pub(crate) fn try_resolve_cache(
     if !cache_path.exists() {
         return Ok(None);
     }
-    let meta = match read_cache_metadata(&store.conn, cache, cid) {
-        Ok(m) => m,
-        Err(_) => return Ok(None),
-    };
-    let Some(cached_query) = meta.get(META_QUERY) else {
+    let Some(cached_query) = cached_query(&store.conn, cache, cid) else {
         return Ok(None);
     };
     if cached_query != query {
@@ -409,10 +416,10 @@ pub(crate) fn try_resolve_cache(
     let resolver = attach_store_tags_dir(
         crate::query::lens_resolver::Resolver::from_node(
             expanded, registry, sink,
-        )?
-        .with_order(&options.order),
+        )?,
         store,
-    );
+    )
+    .with_order(&options.order, seed, &store.conn)?;
     let fetcher = crate::query::fetcher::Fetcher::new(&resolver, &store.conn);
     let src = crate::db::Src::Parquet(cache_path.to_string_lossy().to_string());
     let mut results = match fetcher.fetch_from(&src, n, offset) {
@@ -438,6 +445,7 @@ pub(crate) fn try_resolve_cache(
         query,
     );
     response.progress.is_done = true;
+    response.seed = seed.filter(|_| resolver.applies_order());
     Ok(Some(response))
 }
 

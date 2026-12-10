@@ -15,13 +15,18 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use crate::search::ResultShape;
+use crate::types::{Order, Seed};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     Init,
     Searched {
         query: String,
-        returns_items: bool,
+        shape: ResultShape,
         cid: Option<String>,
+        order: Vec<Order>,
+        seed: Seed,
         page_start: usize,
         offset: usize,
         total_count: Option<usize>,
@@ -39,7 +44,7 @@ impl State {
     pub fn to_searched(
         &mut self,
         query: String,
-        returns_items: bool,
+        shape: ResultShape,
         cid: Option<String>,
         fetched_len: usize,
         total_count: Option<usize>,
@@ -47,8 +52,10 @@ impl State {
     ) {
         self.to_searched_at_page(
             query,
-            returns_items,
+            shape,
             cid,
+            Vec::new(),
+            Seed::Default,
             0,
             fetched_len,
             total_count,
@@ -60,8 +67,10 @@ impl State {
     pub fn to_searched_at_page(
         &mut self,
         query: String,
-        returns_items: bool,
+        shape: ResultShape,
         cid: Option<String>,
+        order: Vec<Order>,
+        seed: Seed,
         page_start: usize,
         fetched_len: usize,
         total_count: Option<usize>,
@@ -69,8 +78,10 @@ impl State {
     ) {
         *self = State::Searched {
             query,
-            returns_items,
+            shape,
             cid,
+            order,
+            seed,
             page_start,
             offset: page_start + fetched_len,
             total_count,
@@ -78,6 +89,27 @@ impl State {
             col_offsets: vec![0],
             next_col_offset: None,
         };
+    }
+
+    pub fn order(&self) -> &[Order] {
+        match self {
+            State::Searched { order, .. } => order,
+            State::Init => &[],
+        }
+    }
+
+    pub fn shape(&self) -> Option<&ResultShape> {
+        match self {
+            State::Searched { shape, .. } => Some(shape),
+            State::Init => None,
+        }
+    }
+
+    pub fn seed(&self) -> Seed {
+        match self {
+            State::Searched { seed, .. } => *seed,
+            State::Init => Seed::Default,
+        }
     }
 
     pub fn clear(&mut self) {
@@ -95,7 +127,11 @@ impl State {
         match self {
             State::Searched {
                 query,
-                returns_items: true,
+                shape:
+                    ResultShape {
+                        returns_items: true,
+                        ..
+                    },
                 ..
             } => Some(query.as_str()),
             _ => None,
@@ -105,8 +141,11 @@ impl State {
     pub fn prompt_string(&self) -> String {
         match self {
             State::Init => String::new(),
-            State::Searched { query, .. } => {
+            State::Searched { query, order, .. } if order.is_empty() => {
                 format!("[{query}] ")
+            }
+            State::Searched { query, order, .. } => {
+                format!("[{query}] ({}) ", Order::format_list(order))
             }
         }
     }
@@ -170,7 +209,7 @@ mod tests {
 
         s.to_searched(
             "extension:rs".to_string(),
-            true,
+            ResultShape::ITEMS,
             Some("cid-1".to_string()),
             20,
             None,
@@ -181,7 +220,7 @@ mod tests {
 
         s.to_searched(
             "extension:rs".to_string(),
-            true,
+            ResultShape::ITEMS,
             None,
             5,
             Some(5),
@@ -201,8 +240,10 @@ mod tests {
 
         s.to_searched_at_page(
             "ext:rs".to_string(),
-            true,
+            ResultShape::ITEMS,
             None,
+            Vec::new(),
+            Seed::Default,
             0,
             20,
             None,
@@ -233,8 +274,10 @@ mod tests {
         s.push_col_offset(4);
         s.to_searched_at_page(
             "ext:rs".to_string(),
-            true,
+            ResultShape::ITEMS,
             None,
+            Vec::new(),
+            Seed::Default,
             20,
             20,
             None,

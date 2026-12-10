@@ -431,6 +431,7 @@ pub enum Pronoun {
     Stored,
     Volatile,
     OrdSrc,
+    OrdGuard,
     Labels,
 }
 
@@ -735,6 +736,7 @@ pub enum DuckDbFunc {
     SplitPart,
     #[iden = "length"]
     Length,
+    Hash,
 }
 
 #[derive(Iden, Clone, Copy)]

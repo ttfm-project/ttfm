@@ -46,8 +46,9 @@ use crate::query::logical_schema::LogicalSchema;
 use crate::query::sql::definition::{
     DefinitionBranch, NameFilter, ResolvedDefinition,
 };
+use crate::tag::OrderSource;
 use crate::types::{
-    Bitical, ItemKind, Label, Origin, Rank, SType, TagType, TypedTag,
+    Bitical, ItemKind, Label, Order, Origin, Rank, SType, TagType, TypedTag,
 };
 use anyhow::{bail, Result};
 use duckdb::types::Value;
@@ -1191,6 +1192,23 @@ impl ResolvedNode {
                 }
             }
             _ => None,
+        }
+    }
+
+    pub fn projection_key_types(&self) -> Vec<Option<TagType>> {
+        match self.get_label_set_op() {
+            Some(ResolvedNode::LabelSetOp { operands, .. }) => operands
+                .iter()
+                .flat_map(|n| n.projection_key_types())
+                .collect::<indexmap::IndexSet<_>>()
+                .into_iter()
+                .collect(),
+            _ => self
+                .get_projection_operands()
+                .unwrap_or_default()
+                .iter()
+                .map(extract_tag_type_from_operand)
+                .collect(),
         }
     }
 
@@ -3213,20 +3231,80 @@ pub fn flip_basic_op(
 
 // ========== ResolvedOrder ==========
 
-/// 並び順キー（Order.key）の物理解決結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResolvedOrderKey {
-    /// 全行に共通の直接カラム（rank / item_id）
+pub enum ItemOrderKey {
     Column(Col),
-    /// EAV タグ値（type = tag_type の行の col の値）
-    Tag { tag_type: String, col: Col },
+    Attribute(Col),
+    Tag {
+        tag_type: String,
+        value: TagOrderValue,
+        guard: Option<TagGuard>,
+    },
+    Presence {
+        tag_type: String,
+    },
+    Random {
+        seed: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagGuard {
+    pub tag_type: String,
+    pub column: Col,
+    pub value: Bitical,
+}
+
+fn random_order_seed(seed: Option<u64>) -> anyhow::Result<u64> {
+    seed.ok_or_else(|| anyhow::anyhow!("random order requires a seed"))
+}
+
+fn stored_order_key(storage: StorageMapping) -> Option<ItemOrderKey> {
+    match storage {
+        StorageMapping::Fixed(col) => Some(ItemOrderKey::Attribute(col)),
+        StorageMapping::Basic {
+            column: Col::LabelStr,
+            tag_type,
+        } => Some(ItemOrderKey::Tag {
+            tag_type,
+            value: TagOrderValue::LabelText,
+            guard: None,
+        }),
+        StorageMapping::Basic { column, tag_type } => Some(ItemOrderKey::Tag {
+            tag_type,
+            value: TagOrderValue::Column(column),
+            guard: None,
+        }),
+        StorageMapping::Composite => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TagOrderValue {
+    Column(Col),
+    LabelText,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LabelOrderKey {
+    Label { index: usize },
+    Random { seed: u64 },
 }
 
 /// 検索結果の並び順（types::Order）の物理解決結果。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedOrder {
-    pub key: ResolvedOrderKey,
+pub struct ResolvedOrder<K> {
+    pub key: K,
     pub desc: bool,
+}
+
+pub type ItemOrder = ResolvedOrder<ItemOrderKey>;
+pub type LabelOrder = ResolvedOrder<LabelOrderKey>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedOrders {
+    Items(Vec<ItemOrder>),
+    Labels(Vec<LabelOrder>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3307,6 +3385,32 @@ impl DefinitionStorage {
             .collect()
     }
 
+    pub fn type_exists(
+        &self,
+        conn: &duckdb::Connection,
+        t: &TagType,
+    ) -> Result<bool> {
+        let exists = |q: SelectStatement| -> Result<bool> {
+            let sql = format!(
+                "SELECT EXISTS ({})",
+                q.to_string(sea_query::PostgresQueryBuilder)
+            );
+            Ok(conn.query_row(&sql, [], |r| r.get(0))?)
+        };
+        if let Some(q) = self.tags_query(Some(t.as_str()), None) {
+            if exists(q)? {
+                return Ok(true);
+            }
+        }
+        let Some(ir) = &self.item_references else {
+            return Ok(false);
+        };
+        let mut q = crate::util::parquet_query(&ir.to_string_lossy());
+        q.and_where(Expr::col(Col::ItemKind).eq(ItemKind::Type.as_str()))
+            .and_where(Expr::col(Col::Content).eq(t.as_str()));
+        exists(q)
+    }
+
     pub fn tags_query(
         &self,
         tag_type: Option<&str>,
@@ -3347,7 +3451,7 @@ pub struct Resolver {
     pub expanded_query: QueryNode,
     pub resolved_query: ResolvedNode,
     /// 解決済みの並び順（with_order で設定。空 = SQL 側の既定の並び）
-    resolved_order: Vec<ResolvedOrder>,
+    resolved_order: ResolvedOrders,
     short: bool,
     pub definition_storage: DefinitionStorage,
 }
@@ -3376,7 +3480,7 @@ impl Resolver {
             lens,
             expanded_query: expanded,
             resolved_query: optimized,
-            resolved_order: Vec::new(),
+            resolved_order: ResolvedOrders::Items(Vec::new()),
             short: false,
             definition_storage: DefinitionStorage::default(),
         })
@@ -3463,43 +3567,180 @@ impl Resolver {
         DataSource::OneView
     }
 
-    /// 並び順を物理解決して保持する。優先順位は
-    /// 「明示指定（order） > resolve 済みクエリからの判定 > 既定（空）」。
-    /// rank / item_id は全行に共通の直接カラム、それ以外の型は EAV タグ値
-    /// （値カラムは Lens の論理型から決定。未登録型は label_str）。
-    /// 解決結果が空の場合は SQL 側の既定の並びに委ねる。
-    pub fn with_order(mut self, order: &[crate::types::Order]) -> Self {
-        use crate::query::logical_schema::LogicalSchema;
-        let effective: Vec<crate::types::Order> = if order.is_empty() {
+    pub fn with_order(
+        mut self,
+        order: &[Order],
+        seed: Option<u64>,
+        conn: &duckdb::Connection,
+    ) -> anyhow::Result<Self> {
+        self.resolved_order = if self.returns_items() {
+            ResolvedOrders::Items(self.resolve_item_orders(order, seed, conn)?)
+        } else {
+            ResolvedOrders::Labels(self.resolve_label_orders(order, seed)?)
+        };
+        Ok(self)
+    }
+
+    fn resolve_label_orders(
+        &self,
+        order: &[Order],
+        seed: Option<u64>,
+    ) -> anyhow::Result<Vec<LabelOrder>> {
+        if !self.applies_order() {
+            return Ok(Vec::new());
+        }
+        let types = self.resolved_query.projection_key_types();
+        let merged = self.is_label_set_op();
+        order
+            .iter()
+            .map(|o| self.resolve_label_order(o, &types, merged, seed))
+            .collect()
+    }
+
+    fn resolve_label_order(
+        &self,
+        order: &Order,
+        types: &[Option<TagType>],
+        merged: bool,
+        seed: Option<u64>,
+    ) -> anyhow::Result<LabelOrder> {
+        let Order::Type { tag_type, desc } = order else {
+            return Ok(ResolvedOrder {
+                key: LabelOrderKey::Random {
+                    seed: random_order_seed(seed)?,
+                },
+                desc: false,
+            });
+        };
+        let index = types
+            .iter()
+            .position(|k| k.as_ref() == Some(tag_type))
+            .ok_or_else(|| {
+                crate::query::error::order_key_not_applicable(
+                    tag_type,
+                    &self.label_order_types(),
+                )
+            })?;
+        Ok(ResolvedOrder {
+            key: LabelOrderKey::Label {
+                index: if merged { 0 } else { index },
+            },
+            desc: *desc,
+        })
+    }
+
+    fn resolve_item_orders(
+        &self,
+        order: &[Order],
+        seed: Option<u64>,
+        conn: &duckdb::Connection,
+    ) -> anyhow::Result<Vec<ItemOrder>> {
+        let effective = if order.is_empty() {
             self.preferred_order_from_query()
         } else {
             order.to_vec()
         };
-        self.resolved_order = effective
+        effective
             .iter()
-            .map(|o| {
-                let key = match o.key.as_str() {
-                    "rank" => ResolvedOrderKey::Column(Col::Rank),
-                    "item_id" => ResolvedOrderKey::Column(Col::ItemId),
-                    k => ResolvedOrderKey::Tag {
-                        tag_type: k.to_string(),
-                        col: self
-                            .lens
-                            .get_logical_type(&o.key)
-                            .to_bitical()
-                            .to_column(),
+            .map(|o| self.resolve_item_order(o, seed, conn))
+            .collect()
+    }
+
+    fn resolve_item_order(
+        &self,
+        order: &Order,
+        seed: Option<u64>,
+        conn: &duckdb::Connection,
+    ) -> anyhow::Result<ItemOrder> {
+        let Order::Type { tag_type, desc } = order else {
+            return Ok(ResolvedOrder {
+                key: ItemOrderKey::Random {
+                    seed: random_order_seed(seed)?,
+                },
+                desc: false,
+            });
+        };
+        let key = match tag_type.as_str() {
+            "rank" => ItemOrderKey::Column(Col::Rank),
+            "item_id" => ItemOrderKey::Column(Col::ItemId),
+            _ => {
+                self.ensure_order_type_exists(tag_type, conn)?;
+                self.item_order_key(tag_type)
+            }
+        };
+        Ok(ResolvedOrder { key, desc: *desc })
+    }
+
+    fn ensure_order_type_exists(
+        &self,
+        tag_type: &TagType,
+        conn: &duckdb::Connection,
+    ) -> anyhow::Result<()> {
+        if self.lens.look_up(tag_type).is_some()
+            || self.definition_storage.type_exists(conn, tag_type)?
+        {
+            return Ok(());
+        }
+        Err(crate::query::error::order_type_not_found(tag_type))
+    }
+
+    fn item_order_key(&self, tag_type: &TagType) -> ItemOrderKey {
+        let descriptor = self.lens.look_up_or_default(tag_type);
+        let own = ItemOrderKey::Tag {
+            tag_type: tag_type.to_string(),
+            value: TagOrderValue::LabelText,
+            guard: None,
+        };
+        let Some(func) = descriptor.logical_function.filter(|_| {
+            matches!(descriptor.storage, StorageMapping::Composite)
+        }) else {
+            return stored_order_key(descriptor.storage).unwrap_or(own);
+        };
+        match func.query().order_source() {
+            Some(OrderSource::LabelOf(base)) => {
+                match stored_order_key(
+                    self.lens.look_up_or_default(&base).storage,
+                ) {
+                    Some(ItemOrderKey::Tag {
+                        tag_type, value, ..
+                    }) => ItemOrderKey::Tag {
+                        tag_type,
+                        value,
+                        guard: func
+                            .query()
+                            .implies()
+                            .and_then(|(t, label)| self.tag_guard(&t, label)),
                     },
-                };
-                ResolvedOrder { key, desc: o.desc }
-            })
-            .collect();
-        self
+                    other => other.unwrap_or(own),
+                }
+            }
+            Some(OrderSource::Presence(t)) => {
+                match self.lens.look_up_or_default(&t).storage {
+                    StorageMapping::Basic { tag_type, .. } => {
+                        ItemOrderKey::Presence { tag_type }
+                    }
+                    _ => own,
+                }
+            }
+            None => own,
+        }
+    }
+
+    fn tag_guard(&self, tag_type: &TagType, label: Label) -> Option<TagGuard> {
+        match self.lens.look_up_or_default(tag_type).storage {
+            StorageMapping::Basic { column, tag_type } => Some(TagGuard {
+                tag_type,
+                column,
+                value: label.value,
+            }),
+            _ => None,
+        }
     }
 
     /// resolve 済みクエリが単独の DefinitionRef なら、その定義種別の
     /// TagFunction が Display で宣言する優先 Order を返す。
     /// 複合クエリ（And/Or 等）や宣言が無い場合は空（= 既定の並び）。
-    fn preferred_order_from_query(&self) -> Vec<crate::types::Order> {
+    fn preferred_order_from_query(&self) -> Vec<Order> {
         let ResolvedNode::DefinitionRef { def, .. } = &self.resolved_query
         else {
             return Vec::new();
@@ -3513,8 +3754,32 @@ impl Resolver {
     }
 
     /// 解決済みの並び順を返す（SQL 生成で使用。空 = 既定の並び）。
-    pub fn resolved_order(&self) -> &[ResolvedOrder] {
-        &self.resolved_order
+    pub fn item_order(&self) -> &[ItemOrder] {
+        match &self.resolved_order {
+            ResolvedOrders::Items(v) => v,
+            ResolvedOrders::Labels(_) => &[],
+        }
+    }
+
+    pub fn label_order(&self) -> &[LabelOrder] {
+        match &self.resolved_order {
+            ResolvedOrders::Labels(v) => v,
+            ResolvedOrders::Items(_) => &[],
+        }
+    }
+
+    pub fn applies_order(&self) -> bool {
+        self.returns_items() || self.get_projection().is_some()
+    }
+
+    pub fn label_order_types(&self) -> Vec<TagType> {
+        self.resolved_query
+            .projection_key_types()
+            .into_iter()
+            .flatten()
+            .collect::<indexmap::IndexSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     pub fn returns_items(&self) -> bool {

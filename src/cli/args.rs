@@ -98,6 +98,12 @@ pub enum Commands {
         /// キャッシュID (ページング用)
         #[arg(long)]
         cid: Option<String>,
+        /// 並び順 (例: "size:", "extension:, size: ::desc", "random")
+        #[arg(long)]
+        order: Option<String>,
+        /// ランダムな並びの seed (default: cid から決める / rand: 新しい seed / 数値)
+        #[arg(long, default_value_t = crate::types::Seed::Default)]
+        seed: crate::types::Seed,
     },
     /// 作成されたインデックスファイルを削除します。
     Clear {

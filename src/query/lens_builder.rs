@@ -152,7 +152,7 @@ pub(crate) fn add_definitions(
     items_fetch: Option<sea_query::SelectStatement>,
     n: usize,
     offset: usize,
-    orders: &[crate::query::lens_resolver::ResolvedOrder],
+    orders: &[crate::query::lens_resolver::ItemOrder],
     storage: &crate::query::lens_resolver::DefinitionStorage,
     short: bool,
 ) -> sea_query::SelectStatement {

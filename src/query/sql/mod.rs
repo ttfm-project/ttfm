@@ -86,7 +86,7 @@ fn build_fetch_items_sql(
     pick: &PickNode<'_>,
     limit: Option<usize>,
     offset: Option<usize>,
-    orders: &[crate::query::lens_resolver::ResolvedOrder],
+    orders: &[crate::query::lens_resolver::ItemOrder],
 ) -> SelectStatement {
     build_fetch_items_sql_impl(src, pick, limit, offset, false, orders)
 }
@@ -102,7 +102,7 @@ fn build_fetch_items_sql_impl(
     limit: Option<usize>,
     offset: Option<usize>,
     with_definition_schema: bool,
-    orders: &[crate::query::lens_resolver::ResolvedOrder],
+    orders: &[crate::query::lens_resolver::ItemOrder],
 ) -> SelectStatement {
     let node = pick.node();
     // 集約クエリ (e.g. count(path:) や sum(size:) > 100) の場合は、
@@ -126,11 +126,12 @@ fn build_fetch_items_sql_impl(
     // 1. ID 絞り込みサブクエリ
     let mut id_query = Query::select();
     id_query.column(Col::ItemId).from_subquery(pick_sql, Pk);
-    order::apply_resolved_order(
+    order::apply_item_order(
         &mut id_query,
         orders,
         src,
         Expr::col((Pk, Col::ItemId)).into(),
+        &[Expr::col((Pk, Col::ItemId)).into()],
     );
     id_query
         .order_by(Col::Rank, sea_query::Order::Desc)
@@ -163,7 +164,13 @@ fn build_fetch_items_sql_impl(
         .from(src)
         .and_where(Expr::col(Col::ItemId).in_subquery(id_query))
         .group_by_col(Col::ItemId);
-    order::apply_resolved_order(&mut q, orders, src, order::src_item_id(src));
+    order::apply_item_order(
+        &mut q,
+        orders,
+        src,
+        order::src_item_id(src),
+        &[order::src_item_id(src)],
+    );
     q.order_by(Col::Rank, sea_query::Order::Desc)
         .order_by(Col::ItemId, sea_query::Order::Desc);
 
@@ -245,10 +252,7 @@ pub fn build_fetch_sql(
     offset: usize,
 ) -> anyhow::Result<SelectStatement> {
     let storage = &resolver.definition_storage;
-    // 並び順（resolver が保持する解決済みの Order）。アイテム行を返す経路
-    // （items / 定義枝）にのみ適用し、ラベルグループ（Nest/Projection）と
-    // スカラー・ブーリアンには適用しない。
-    let orders = resolver.resolved_order();
+    let orders = resolver.item_order();
     let query = &resolver.resolved_query;
     if query.is_pure_definition() {
         if let ResolvedNode::DefinitionRef { def, .. } = query {

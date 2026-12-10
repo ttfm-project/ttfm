@@ -30,10 +30,14 @@ use crate::config::Config;
 use crate::db::Store;
 use crate::edit::{edit_with_io, QueryType, WriteOptions};
 use crate::indexing::Indexer;
+use crate::query::error::OrderKeyNotApplicable;
 use crate::search::{search, SearchOptions};
 use crate::tag::TagRegistry;
+use crate::types::{Order, Seed};
 
 pub const INTERACTIVE_PAGE_SIZE: usize = 20;
+
+const REORDER_GUIDE: &str = "Use 'o default' to return to the default order, or 'o <order>' to choose another.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -52,6 +56,7 @@ pub enum Command {
     },
     Next,
     Prev,
+    Order(Vec<Order>),
     NextCols,
     PrevCols,
     Help,
@@ -67,6 +72,7 @@ pub enum CommandParseError {
     DisabledInSearched(String),
     QuoteRequired(String),
     MissingArgument(String),
+    InvalidOrder(String),
 }
 
 impl fmt::Display for CommandParseError {
@@ -99,6 +105,9 @@ impl fmt::Display for CommandParseError {
             }
             CommandParseError::MissingArgument(arg) => {
                 write!(f, "Missing required argument: {arg}")
+            }
+            CommandParseError::InvalidOrder(msg) => {
+                write!(f, "Invalid order: {msg}")
             }
         }
     }
@@ -267,6 +276,19 @@ pub fn parse_command(
                 Ok(Command::Prev)
             }
         }
+        "o" => {
+            if !is_searched {
+                return Err(CommandParseError::DisabledInInit('o'));
+            }
+            if rest.is_empty() {
+                return Err(CommandParseError::MissingArgument(
+                    "order".to_string(),
+                ));
+            }
+            Order::parse_list(rest)
+                .map(Command::Order)
+                .map_err(CommandParseError::InvalidOrder)
+        }
         "h" | "help" => Ok(Command::Help),
         ">" => {
             if !is_searched {
@@ -321,6 +343,10 @@ fn render_response<W: Write>(
             wide: false,
             col_offset: cur_col_offset,
             current_offset: cur_offset,
+            search: crate::search::SearchOptions {
+                order: state.order().to_vec(),
+                ..Default::default()
+            },
         },
     );
     state.set_next_col_offset(if paging.has_next {
@@ -339,13 +365,21 @@ fn render_current_page<W: Write, E: Write>(
     output: &mut W,
     err_out: &mut E,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (query, cid, page_start) = match state {
+    let (query, cid, page_start, order, seed) = match state {
         State::Searched {
             query,
             cid,
             page_start,
+            order,
+            seed,
             ..
-        } => (query.clone(), cid.clone(), *page_start),
+        } => (
+            query.clone(),
+            cid.clone(),
+            *page_start,
+            order.clone(),
+            *seed,
+        ),
         _ => return Ok(()),
     };
     let opts = SearchOptions {
@@ -353,7 +387,8 @@ fn render_current_page<W: Write, E: Write>(
         offset: Some(page_start),
         cid,
         cache: true,
-        order: Vec::new(),
+        order,
+        seed,
         short: false,
     };
     let mut sink = ColorWarningSink { writer: err_out };
@@ -361,10 +396,76 @@ fn render_current_page<W: Write, E: Write>(
     render_response(&resp, &query, state, store, registry, output)
 }
 
+fn refresh_after_edit<W: Write, E: Write>(
+    search_query: &str,
+    state: &mut State,
+    store: &Store,
+    registry: &TagRegistry,
+    output: &mut W,
+    err_out: &mut E,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let State::Searched { cid, .. } = state {
+        *cid = None;
+    }
+    let (order, seed) = (state.order().to_vec(), state.seed());
+    if let Err(e) = execute_search_and_render(
+        search_query,
+        0,
+        None,
+        order,
+        seed,
+        state,
+        store,
+        registry,
+        output,
+        err_out,
+    ) {
+        writeln!(err_out, "Error refreshing search: {e}")?;
+        if e.downcast_ref::<OrderKeyNotApplicable>().is_some() {
+            writeln!(
+                err_out,
+                "The list above is from before the edit. {REORDER_GUIDE}"
+            )?;
+        } else {
+            state.clear();
+        }
+        print_menu(output, state)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_page_or_guide_reorder<W: Write, E: Write>(
+    query: &str,
+    page_start: usize,
+    cid: Option<String>,
+    state: &mut State,
+    store: &Store,
+    registry: &TagRegistry,
+    output: &mut W,
+    err_out: &mut E,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (order, seed) = (state.order().to_vec(), state.seed());
+    match execute_search_and_render(
+        query, page_start, cid, order, seed, state, store, registry, output,
+        err_out,
+    ) {
+        Err(e) if e.downcast_ref::<OrderKeyNotApplicable>().is_some() => {
+            writeln!(err_out, "Error: {e}")?;
+            writeln!(err_out, "{REORDER_GUIDE}")?;
+            print_menu(output, state)?;
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 fn execute_search_and_render<W: Write, E: Write>(
     query: &str,
     page_start: usize,
     cid: Option<String>,
+    order: Vec<Order>,
+    seed: Seed,
     state: &mut State,
     store: &Store,
     registry: &TagRegistry,
@@ -376,11 +477,16 @@ fn execute_search_and_render<W: Write, E: Write>(
         offset: Some(page_start),
         cid: cid.clone(),
         cache: true,
-        order: Vec::new(),
+        order: order.clone(),
+        seed,
         short: false,
     };
     let mut sink = ColorWarningSink { writer: err_out };
-    let resp = search(store, registry, query, opts, &mut sink)?;
+    let resp = search(store, registry, query, opts, &mut sink).map_err(
+        |e| -> Box<dyn std::error::Error> {
+            e.reallocate_into_boxed_dyn_error_without_backtrace()
+        },
+    )?;
     if page_start > 0 && resp.results.is_empty() {
         writeln!(output, "No more items.")?;
         if let State::Searched {
@@ -395,18 +501,27 @@ fn execute_search_and_render<W: Write, E: Write>(
         print_menu(output, state)?;
         return Ok(());
     }
-    let returns_items = match state {
+    let shape = match state {
         State::Searched {
-            query: q,
-            returns_items,
-            ..
-        } if q == query => *returns_items,
-        _ => crate::search::returns_items(store, registry, query)?,
+            query: q, shape, ..
+        } if q == query => shape.clone(),
+        _ => crate::search::result_shape(store, registry, query)?,
+    };
+    let (order, carried_seed) = if shape.applies_order {
+        let carried_seed = match (seed, resp.seed) {
+            (Seed::Default, _) | (_, None) => seed,
+            (_, Some(v)) => Seed::Value(v),
+        };
+        (order, carried_seed)
+    } else {
+        (Vec::new(), Seed::Default)
     };
     state.to_searched_at_page(
         query.to_string(),
-        returns_items,
+        shape,
         resp.cid.clone(),
+        order,
+        carried_seed,
         page_start,
         resp.results.len(),
         resp.total_count,
@@ -433,7 +548,16 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
     match cmd {
         Command::Search(q) => {
             execute_search_and_render(
-                &q, 0, None, state, store, registry, output, err_out,
+                &q,
+                0,
+                None,
+                Vec::new(),
+                Seed::Default,
+                state,
+                store,
+                registry,
+                output,
+                err_out,
             )?;
         }
         Command::Tag {
@@ -476,23 +600,14 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             writeln!(output, "{}", format_tag_result(&resp))?;
 
             if resp.updated > 0 || resp.deleted > 0 || resp.fs_ops > 0 {
-                if let State::Searched { cid, .. } = state {
-                    *cid = None;
-                }
-                if let Err(e) = execute_search_and_render(
+                refresh_after_edit(
                     &search_query,
-                    0,
-                    None,
                     state,
                     store,
                     registry,
                     output,
                     err_out,
-                ) {
-                    writeln!(err_out, "Error refreshing search: {e}")?;
-                    state.clear();
-                    print_menu(output, state)?;
-                }
+                )?;
             }
         }
         Command::Untag {
@@ -535,23 +650,14 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             writeln!(output, "{}", format_untag_result(&resp))?;
 
             if resp.updated > 0 || resp.deleted > 0 || resp.fs_ops > 0 {
-                if let State::Searched { cid, .. } = state {
-                    *cid = None;
-                }
-                if let Err(e) = execute_search_and_render(
+                refresh_after_edit(
                     &search_query,
-                    0,
-                    None,
                     state,
                     store,
                     registry,
                     output,
                     err_out,
-                ) {
-                    writeln!(err_out, "Error refreshing search: {e}")?;
-                    state.clear();
-                    print_menu(output, state)?;
-                }
+                )?;
             }
         }
         Command::Next => {
@@ -561,7 +667,7 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                 } => (query.clone(), cid.clone(), *offset),
                 _ => return Ok(true),
             };
-            execute_search_and_render(
+            render_page_or_guide_reorder(
                 &query, offset, cid, state, store, registry, output, err_out,
             )?;
         }
@@ -581,7 +687,7 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             } else {
                 let prev_offset =
                     page_start.saturating_sub(INTERACTIVE_PAGE_SIZE);
-                execute_search_and_render(
+                render_page_or_guide_reorder(
                     &query,
                     prev_offset,
                     cid,
@@ -591,6 +697,30 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                     output,
                     err_out,
                 )?;
+            }
+        }
+        Command::Order(order) => {
+            let (query, cid) = match state {
+                State::Searched {
+                    query, cid, shape, ..
+                } if shape.applies_order => (query.clone(), cid.clone()),
+                State::Searched { .. } => {
+                    print_menu(output, state)?;
+                    return Ok(true);
+                }
+                _ => return Ok(true),
+            };
+            let seed = if order.iter().any(Order::is_random) {
+                Seed::Rand
+            } else {
+                Seed::Default
+            };
+            if let Err(e) = execute_search_and_render(
+                &query, 0, cid, order, seed, state, store, registry, output,
+                err_out,
+            ) {
+                writeln!(err_out, "Error: {e}")?;
+                print_menu(output, state)?;
             }
         }
         Command::NextCols => {
@@ -718,6 +848,7 @@ Commands:
   i <paths>...              \x1b[2m# Index directories (Init only)\x1b[0m   > \x1b[2m# Show right columns (horizontal scroll)\x1b[0m
   clear [all]               \x1b[2m# Clear file index or database\x1b[0m    h \x1b[2m# Show this help\x1b[0m / m \x1b[2m# Show menu\x1b[0m
   q                         \x1b[2m# Clear search context / Quit\x1b[0m
+  o <order>                 \x1b[2m# Sort: <type>: [::desc], random\x1b[0m
 
 Syntax & Examples:
 Basic Tags (type:label):                                              Show types/labels/tags definitions & Storing:
@@ -743,9 +874,11 @@ Comparisons & Ranges:
   s mtime:today \x1b[2m# Relative date search\x1b[0m                                  s path:^/mnt/*/: &: sum(size:) \x1b[2m# Pattern group with sum\x1b[0m
   t \"size:>1GB\" tag:huge \x1b[2m# Tag comparison match\x1b[0m                         s parentdir: &: count() :> 10 \x1b[2m# Filter groups\x1b[0m
                                                                         t \"parentdir: &: count() :> 10\" status:busy \x1b[2m# Tag groups\x1b[0m
-Eval (q()):
-  s q(milestone:m1) & extension:rs \x1b[2m# Expand definition tags\x1b[0m
-  t \"q(milestone:m1)\" status:ready \x1b[2m# Tag from definition\x1b[0m
+Eval (q()):                                                           Ordering (o):
+  s q(milestone:m1) & extension:rs \x1b[2m# Expand definition tags\x1b[0m             o size: ::desc \x1b[2m# Sort by a type, descending\x1b[0m
+  t \"q(milestone:m1)\" status:ready \x1b[2m# Tag from definition\x1b[0m                o extension:, size: ::desc \x1b[2m# Multiple keys (asc by default)\x1b[0m
+                                                                        o random \x1b[2m# Random order with a new seed\x1b[0m
+                                                                        o default \x1b[2m# Back to the default order\x1b[0m
 
 Key bindings:
   Tab                 Show / cycle completion candidates (dynamic paging)
@@ -776,6 +909,7 @@ pub fn print_menu<W: Write>(out: &mut W, state: &State) -> std::io::Result<()> {
             writeln!(out, "  clear : Clear indexed files (or `clear all`)")?;
         }
         State::Searched {
+            shape,
             page_start,
             has_more,
             next_col_offset,
@@ -787,6 +921,9 @@ pub fn print_menu<W: Write>(out: &mut W, state: &State) -> std::io::Result<()> {
                 "t \x1b[2mtag\x1b[0m".to_string(),
                 "u \x1b[2muntag\x1b[0m".to_string(),
             ];
+            if shape.applies_order {
+                items.push("o \x1b[2morder\x1b[0m".to_string());
+            }
             if *page_start > 0 {
                 items.push("p \x1b[2mprev\x1b[0m".to_string());
             }
@@ -1213,7 +1350,7 @@ mod tests {
         let mut searched_state = State::new();
         searched_state.to_searched(
             "foo".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             None,
             0,
             Some(10),
@@ -1233,8 +1370,10 @@ mod tests {
         let mut st_first = State::new();
         st_first.to_searched_at_page(
             "foo".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             None,
+            Vec::new(),
+            Seed::Default,
             0,
             20,
             None,
@@ -1252,8 +1391,10 @@ mod tests {
         let mut st_second = State::new();
         st_second.to_searched_at_page(
             "foo".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             None,
+            Vec::new(),
+            Seed::Default,
             20,
             10,
             None,
@@ -1283,7 +1424,7 @@ mod tests {
         let mut searched_state = State::new();
         searched_state.to_searched(
             "foo".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             Some("cid".to_string()),
             0,
             Some(10),
@@ -1394,7 +1535,14 @@ mod tests {
         let write_opts = WriteOptions::default();
         let mut path = ".".to_string();
         let mut state = State::new();
-        state.to_searched("dummy".to_string(), true, None, 0, Some(0), false);
+        state.to_searched(
+            "dummy".to_string(),
+            crate::search::ResultShape::ITEMS,
+            None,
+            0,
+            Some(0),
+            false,
+        );
 
         // next_col_offset is None initially
         let mut out_next = Vec::new();
@@ -1446,8 +1594,10 @@ mod tests {
         let mut state = State::new();
         state.to_searched_at_page(
             "ext:rs".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             None,
+            Vec::new(),
+            Seed::Default,
             0,
             5,
             Some(5),
@@ -1457,7 +1607,15 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         execute_search_and_render(
-            "ext:rs", 20, None, &mut state, &store, &registry, &mut out,
+            "ext:rs",
+            20,
+            None,
+            Vec::new(),
+            Seed::Default,
+            &mut state,
+            &store,
+            &registry,
+            &mut out,
             &mut err,
         )
         .unwrap();
@@ -1499,6 +1657,41 @@ mod tests {
         // Verify that strip_ansi_codes completely strips ANSI escapes
         let stripped = console::strip_ansi_codes(HELP_TEXT);
         assert!(!stripped.contains("\x1b["));
+    }
+
+    #[test]
+    fn help_command_lines_fit_left_column() {
+        let stripped = console::strip_ansi_codes(HELP_TEXT);
+        let lines: Vec<&str> = stripped.lines().collect();
+        let right_col = lines
+            .iter()
+            .find(|l| l.starts_with("  s <query>"))
+            .and_then(|l| l.find("p #"))
+            .unwrap();
+        for prefix in ["  q ", "  o <order>"] {
+            let line = lines.iter().find(|l| l.starts_with(prefix)).unwrap();
+            assert!(line.trim_end().len() < right_col, "{line}");
+        }
+    }
+
+    #[test]
+    fn help_shows_order_examples() {
+        let stripped = console::strip_ansi_codes(HELP_TEXT);
+        let col = |needle: &str| {
+            stripped
+                .lines()
+                .find_map(|l| l.find(needle))
+                .unwrap_or_else(|| panic!("{needle}"))
+        };
+        assert_eq!(col("Ordering (o):"), col("Nesting (&:):"));
+        for example in [
+            "o size: ::desc #",
+            "o extension:, size: ::desc #",
+            "o random #",
+            "o default #",
+        ] {
+            assert_eq!(col(example), col("s count() #"), "{example}");
+        }
     }
 
     struct CancelledInput;

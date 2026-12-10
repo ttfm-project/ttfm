@@ -471,6 +471,7 @@ pub mod test_multi_stage_indexing_progress;
 pub mod test_nest;
 pub mod test_null_propagation;
 pub mod test_optimize_sql;
+pub mod test_order_and_random;
 pub mod test_projection;
 pub mod test_projection_as_nest;
 pub mod test_query_full;

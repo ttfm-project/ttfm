@@ -107,6 +107,7 @@ pub struct InteractiveHinter {
     last_query: String,
     searched_query: Option<String>,
     untag_query: Option<String>,
+    has_order: bool,
     last_path: String,
     last_computed_hint: String,
     completion: Arc<Mutex<CompletionState>>,
@@ -123,6 +124,7 @@ impl Default for InteractiveHinter {
             last_query: DEFAULT_QUERY.to_string(),
             searched_query: None,
             untag_query: None,
+            has_order: false,
             last_path: ".".to_string(),
             last_computed_hint: String::new(),
             completion: Arc::new(Mutex::new(CompletionState::new())),
@@ -150,6 +152,10 @@ impl InteractiveHinter {
 
     pub fn set_untag_query(&mut self, query: Option<String>) {
         self.untag_query = query;
+    }
+
+    pub fn set_has_order(&mut self, has_order: bool) {
+        self.has_order = has_order;
     }
 
     pub fn set_last_path(&mut self, path: &str) {
@@ -278,6 +284,28 @@ impl InteractiveHinter {
         }
     }
 
+    fn hint_order_default_trace(&mut self, trimmed: &str) -> Option<String> {
+        if !self.has_order {
+            return None;
+        }
+        if trimmed == "o" {
+            self.with_state_mut(|s| s.enter_ghost());
+            return Some(" default".to_string());
+        }
+        let rest = trimmed.strip_prefix("o ")?;
+        if !self.is_tracing() {
+            return None;
+        }
+        match "default".strip_prefix(rest) {
+            Some("") => {
+                self.with_state_mut(|s| s.clear_ghost());
+                Some(String::new())
+            }
+            Some(suffix) => Some(suffix.to_string()),
+            None => None,
+        }
+    }
+
     fn hint_index_path_trace(&mut self, trimmed: &str) -> Option<String> {
         let quoted_path = self.quoted_last_path();
         if trimmed == "i" {
@@ -340,6 +368,7 @@ impl InteractiveHinter {
                 || trimmed == "i "
                 || trimmed == "t "
                 || trimmed == "u "
+                || trimmed == "o "
             {
                 self.with_state_mut(|s| {
                     s.unsuppress();
@@ -350,6 +379,9 @@ impl InteractiveHinter {
             }
         }
         if let Some(hint) = self.hint_last_query_trace(trimmed) {
+            return hint;
+        }
+        if let Some(hint) = self.hint_order_default_trace(trimmed) {
             return hint;
         }
         if let Some(hint) = self.hint_index_path_trace(trimmed) {

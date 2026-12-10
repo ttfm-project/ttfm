@@ -148,12 +148,15 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
         -   `n`: 取得数。`None`（または0）は全取得。
         -   `offset`: 開始位置。`None`時はキャッシュから自動計算。
         -   `cid`: Cache ID。続きを取得する場合に指定。
+        -   `order`: 並び順のリスト。空の場合は既定の並びになる
+        -   `seed`: ランダムな並びの seed の指定。`default`、`rand`、数値のいずれか
     -   **戻り値 (`SearchResponse`)**:
         -   `results`: 結果リスト。
         -   `cid`: 生成された Cache ID。
         -   `has_more`: 続きが存在するか。
         -   `total_count`: 総件数。
         -   `progress`: キャッシュ生成進捗。
+        -   `seed`: ランダムな並びに使った seed。並び順に `random` を含み、それが結果に効いた場合だけ持つ。
 
 2.  **Strategic Fetch (n+1 Strategy)**
     -   内部的に `n + 1` 件を要求し、取得できた場合のみ `has_more = true` と判定する。

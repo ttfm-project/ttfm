@@ -218,11 +218,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 n,
                 offset,
                 cid,
+                order,
+                seed,
             } => {
+                let order = order
+                    .as_deref()
+                    .map(ttfm::types::Order::parse_list)
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?
+                    .unwrap_or_default();
                 let opts = ttfm::SearchOptions {
                     n: Some(n.unwrap_or(100)),
                     offset: *offset,
                     cid: cid.clone(),
+                    order,
+                    seed: *seed,
                     ..Default::default()
                 };
                 let mut stdout = std::io::stdout();
@@ -237,7 +247,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     safe_println!("Searching for: '{}'", query);
                     let response = ttfm::search::search(
-                        &store, &registry, query, opts, &mut sink,
+                        &store,
+                        &registry,
+                        query,
+                        opts.clone(),
+                        &mut sink,
                     )?;
                     print_results_with_options(
                         &store,
@@ -250,7 +264,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             is_interactive: false,
                             wide: *wide,
                             col_offset: 0,
-                            ..Default::default()
+                            current_offset: Some(
+                                offset.unwrap_or(0) + response.results.len(),
+                            ),
+                            search: opts,
                         },
                     );
                 }

@@ -368,6 +368,21 @@ fn test_hinter_ghost_trace_state_machine_maintains_and_suppresses() {
 }
 
 #[test]
+fn test_hinter_ghost_offers_o_default_while_an_order_is_set() {
+    use ttfm::cli::interactive::autocomplete::InteractiveHinter;
+
+    let mut hinter = InteractiveHinter::new();
+    assert_eq!(hinter.handle_line("o", 1), "");
+    hinter.set_has_order(true);
+    assert_eq!(hinter.handle_line("o", 1), " default");
+    assert_eq!(hinter.handle_line("o ", 2), "default");
+    assert_eq!(hinter.handle_line("o de", 4), "fault");
+    assert_eq!(hinter.handle_line("o si", 4), "");
+    hinter.set_has_order(false);
+    assert_eq!(hinter.handle_line("o", 1), "");
+}
+
+#[test]
 fn test_hinter_esc_cancels_ghost_trace_while_preserving_line() {
     use std::sync::{Arc, Mutex};
     use ttfm::cli::interactive::autocomplete::InteractiveHinter;
@@ -920,7 +935,6 @@ fn test_autocomplete_inside_aggregate_function() {
             .any(|c| c.kind == ttfm::autocomplete::CandidateKind::Function),
         "{repl:?}"
     );
-    assert!(repl.iter().all(|c| c.raw != "random("), "{repl:?}");
 
     let closed = "s sum()";
     let pos = closed.find(')').unwrap();

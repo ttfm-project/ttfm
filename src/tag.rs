@@ -189,6 +189,11 @@ pub enum LogicalRole {
     Fixed,
 }
 
+pub enum OrderSource {
+    LabelOf(TagType),
+    Presence(TagType),
+}
+
 // ============================================================
 // Query trait
 // ============================================================
@@ -249,6 +254,10 @@ pub trait Query: Send + Sync {
 
     fn allows_direct_projection(&self, context: Option<&ResolvedNode>) -> bool {
         context.is_none()
+    }
+
+    fn order_source(&self) -> Option<OrderSource> {
+        None
     }
 
     /// Projection（type:形式）を QueryNode へ展開する。
@@ -1098,6 +1107,9 @@ impl Query for DirectoryFn {
             QueryNode::base_nest(Operand::from(TagType::Base(SType::Filename))),
             self.implies(),
         )
+    }
+    fn order_source(&self) -> Option<OrderSource> {
+        Some(OrderSource::LabelOf(SType::Filename.into()))
     }
 }
 
@@ -2610,6 +2622,9 @@ impl Query for RemovedFileFn {
             _ => bail!("removed_file: takes true or false"),
         }
         .to_ok()
+    }
+    fn order_source(&self) -> Option<OrderSource> {
+        Some(OrderSource::Presence(SType::RemovedFilePath.into()))
     }
 }
 

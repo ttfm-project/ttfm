@@ -15,7 +15,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use crate::autocomplete::{fetch_candidates, Candidate};
+use crate::autocomplete::{fetch_candidates_for_result, Candidate};
 use crate::cli::interactive::autocomplete::{
     CompletionPhase, CompletionState, InteractiveHinter, DEFAULT_QUERY,
 };
@@ -975,6 +975,7 @@ pub fn sync_hinter_state(
         h.set_last_query(search_q);
         h.set_searched_query(searched);
         h.set_untag_query(state.last_untag_query().map(str::to_string));
+        h.set_has_order(!state.order().is_empty());
     }
 }
 
@@ -1021,16 +1022,23 @@ pub fn run_interactive_terminal(
     pub const DEFAULT_INTERACTIVE_COMPLETION_LIMIT: usize = 40;
 
     let store_for_fetcher = store.try_clone().ok();
+    let state_for_fetcher = Arc::clone(&state);
     let fetcher: CandidateFetcher = Box::new(move |line: &str, pos: usize| {
         if let Some(ref st) = store_for_fetcher {
             let cur_offset = offset_for_fetcher.load(Ordering::SeqCst);
-            fetch_candidates(
+            let (shape, ordered) = state_for_fetcher
+                .lock()
+                .map(|s| (s.shape().cloned(), !s.order().is_empty()))
+                .unwrap_or_default();
+            fetch_candidates_for_result(
                 st,
                 &reg_for_fetcher,
                 line,
                 pos,
                 cur_offset,
                 DEFAULT_INTERACTIVE_COMPLETION_LIMIT,
+                shape.as_ref(),
+                ordered,
             )
         } else {
             vec![]
@@ -1038,6 +1046,7 @@ pub fn run_interactive_terminal(
     });
     let store_for_hinter = store.try_clone().ok().map(Mutex::new);
     let reg_for_hinter = registry.clone();
+    let state_for_hinter = Arc::clone(&state);
     if let Ok(mut h) = hinter.lock() {
         h.set_candidate_source(Arc::new(move |line, pos| {
             let Some(ref st) = store_for_hinter else {
@@ -1046,7 +1055,20 @@ pub fn run_interactive_terminal(
             let Ok(st) = st.lock() else {
                 return vec![];
             };
-            fetch_candidates(&st, &reg_for_hinter, line, pos, 0, 2)
+            let (shape, ordered) = state_for_hinter
+                .lock()
+                .map(|s| (s.shape().cloned(), !s.order().is_empty()))
+                .unwrap_or_default();
+            fetch_candidates_for_result(
+                &st,
+                &reg_for_hinter,
+                line,
+                pos,
+                0,
+                2,
+                shape.as_ref(),
+                ordered,
+            )
         }));
     }
 
@@ -1547,7 +1569,14 @@ mod runner_state_tests {
 
         hinter.lock().unwrap().set_last_query("extension:rs");
         let mut state = State::new();
-        state.to_searched("project:alpha".into(), true, None, 1, None, false);
+        state.to_searched(
+            "project:alpha".into(),
+            crate::search::ResultShape::ITEMS,
+            None,
+            1,
+            None,
+            false,
+        );
         sync_hinter_last_query(&hinter, state.last_query(), DEFAULT_QUERY);
         assert_eq!(
             hinter.lock().unwrap().handle_line("s", 1),
@@ -1559,7 +1588,14 @@ mod runner_state_tests {
         sync_hinter_last_query(&hinter, state.last_query(), DEFAULT_QUERY);
         assert_eq!(hinter.lock().unwrap().handle_line("s", 1), " *:*");
 
-        state.to_searched("project:alpha".into(), true, None, 1, None, false);
+        state.to_searched(
+            "project:alpha".into(),
+            crate::search::ResultShape::ITEMS,
+            None,
+            1,
+            None,
+            false,
+        );
         sync_hinter_last_query(&hinter, state.last_query(), "filename:a.txt");
         state.clear();
         sync_hinter_last_query(&hinter, state.last_query(), "filename:a.txt");
@@ -1640,7 +1676,14 @@ mod runner_state_tests {
         assert_eq!(hinter.lock().unwrap().handle_line("t", 1), "");
         assert_eq!(hinter.lock().unwrap().handle_line("u", 1), "");
 
-        state.to_searched("project:alpha".into(), true, None, 1, None, false);
+        state.to_searched(
+            "project:alpha".into(),
+            crate::search::ResultShape::ITEMS,
+            None,
+            1,
+            None,
+            false,
+        );
         sync_hinter_state(&hinter, &state, DEFAULT_QUERY);
         assert_eq!(
             hinter.lock().unwrap().handle_line("t", 1),
