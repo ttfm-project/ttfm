@@ -184,6 +184,60 @@ macro_rules! define_cases {
 // 共通ヘルパー関数
 // ──────────────────────────────────────────────
 
+pub(super) fn setup(
+    files: &[&str],
+) -> (
+    ttfm::db::Store,
+    ttfm::tag::TagRegistry,
+    tempfile::TempDir,
+    std::path::PathBuf,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("files");
+    for name in files {
+        let p = root.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, *name).unwrap();
+    }
+    let registry = ttfm::tag::TagRegistry::with_standard();
+    let store = ttfm::db::Store::open(base.join("db")).unwrap();
+    ttfm::indexing::Indexer::new(&store, &registry)
+        .initialize_tables()
+        .unwrap();
+    reindex(&store, &registry, &root);
+    (store, registry, dir, root)
+}
+
+pub(super) fn find(
+    store: &ttfm::db::Store,
+    registry: &ttfm::tag::TagRegistry,
+    q: &str,
+) -> Vec<ttfm::response::Item> {
+    ttfm::search::search_nowarn(
+        store,
+        registry,
+        q,
+        ttfm::SearchOptions::default(),
+    )
+    .unwrap()
+    .results
+}
+
+pub(super) fn path_q(p: &Path) -> String {
+    format!("path:{}", p.display())
+}
+
+pub(super) fn reindex(
+    store: &ttfm::db::Store,
+    registry: &ttfm::tag::TagRegistry,
+    root: &Path,
+) {
+    ttfm::indexing::Indexer::new(store, registry)
+        .run(&[root], None, false)
+        .unwrap();
+}
+
 pub(super) fn get_nvalue(item: &ttfm::Item) -> Option<String> {
     item.tags
         .entries

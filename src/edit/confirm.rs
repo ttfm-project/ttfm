@@ -296,12 +296,7 @@ fn resolve_conflicts(
                 ConflictChoice::Serial | ConflictChoice::SerialAll => {
                     let new_to = next_serial_path(&m.to, &reserved);
                     reserved.insert(new_to.clone());
-                    resolved.push(FsMove {
-                        item: m.item,
-                        from: m.from,
-                        to: new_to,
-                        crossed: m.crossed,
-                    });
+                    resolved.push(FsMove { to: new_to, ..m });
                 }
             }
         } else {
@@ -431,7 +426,8 @@ fn check_fatal_issues(issues: &[FsIssue]) -> Result<()> {
             | FsIssue::TargetInsideSource(..)
             | FsIssue::NotEnoughSpace(..)
             | FsIssue::ChainedMove(..)
-            | FsIssue::NoLocation(..) => {
+            | FsIssue::NoLocation(..)
+            | FsIssue::DirectoryNotEmpty(..) => {
                 bail!("{issue}");
             }
             _ => {}
@@ -454,6 +450,7 @@ pub struct ConfirmSummary {
     pub fs_ops: usize,
     pub tag_ops: usize,
     pub deleted_items: usize,
+    pub deleted_files: usize,
     pub is_registration: bool,
     pub skipped_types: Vec<TagType>,
     pub cast_info: Option<CastSummary>,
@@ -484,6 +481,13 @@ impl std::fmt::Display for ConfirmSummary {
                 f,
                 " [WARNING: {} items will be deleted]",
                 self.deleted_items
+            )?;
+        }
+        if self.deleted_files > 0 {
+            write!(
+                f,
+                " [WARNING: {} files will be deleted]",
+                self.deleted_files
             )?;
         }
         if !self.skipped_types.is_empty() {
@@ -519,6 +523,7 @@ pub trait ConfirmPrompt {
         candidate_moves: &[FsMove],
     ) -> Result<HardlinkChoice>;
     fn ask_mkdir_confirmation(&mut self, dir: &Path) -> Result<bool>;
+    fn ask_index_confirmation(&mut self, dir: &Path) -> Result<bool>;
 }
 
 pub struct IoConfirmPrompt<'a, R: BufRead, W: Write> {
@@ -526,14 +531,20 @@ pub struct IoConfirmPrompt<'a, R: BufRead, W: Write> {
     pub output: &'a mut W,
 }
 
-impl<'a, R: BufRead, W: Write> ConfirmPrompt for IoConfirmPrompt<'a, R, W> {
-    fn ask_confirmation(&mut self, summary: &ConfirmSummary) -> Result<bool> {
-        writeln!(self.output, "{summary}")?;
-        write!(self.output, "Apply these changes? [y/N]: ")?;
+impl<'a, R: BufRead, W: Write> IoConfirmPrompt<'a, R, W> {
+    fn ask_yes_no(&mut self, question: &str) -> Result<bool> {
+        write!(self.output, "{question} [y/N]: ")?;
         self.output.flush()?;
         let mut buf = String::new();
         self.input.read_line(&mut buf)?;
         Ok(buf.trim().eq_ignore_ascii_case("y"))
+    }
+}
+
+impl<'a, R: BufRead, W: Write> ConfirmPrompt for IoConfirmPrompt<'a, R, W> {
+    fn ask_confirmation(&mut self, summary: &ConfirmSummary) -> Result<bool> {
+        writeln!(self.output, "{summary}")?;
+        self.ask_yes_no("Apply these changes?")
     }
 
     fn ask_replace_resolution(
@@ -697,15 +708,17 @@ impl<'a, R: BufRead, W: Write> ConfirmPrompt for IoConfirmPrompt<'a, R, W> {
     }
 
     fn ask_mkdir_confirmation(&mut self, dir: &Path) -> Result<bool> {
-        write!(
-            self.output,
-            "Create missing directory '{}'? [y/N]: ",
+        self.ask_yes_no(&format!(
+            "Create missing directory '{}'?",
             dir.display()
-        )?;
-        self.output.flush()?;
-        let mut buf = String::new();
-        self.input.read_line(&mut buf)?;
-        Ok(buf.trim().eq_ignore_ascii_case("y"))
+        ))
+    }
+
+    fn ask_index_confirmation(&mut self, dir: &Path) -> Result<bool> {
+        self.ask_yes_no(&format!(
+            "'{}' is outside the indexed directories. Index it?",
+            dir.display()
+        ))
     }
 }
 
@@ -832,6 +845,15 @@ pub fn confirm_with_prompt(
                 return Ok(None);
             }
         }
+        let mut asked_index = HashSet::new();
+        for m in &moves {
+            if fs_plan.outside_index.contains(&m.index_dir)
+                && asked_index.insert(&m.index_dir)
+                && !prompt.ask_index_confirmation(&m.index_dir)?
+            {
+                return Ok(None);
+            }
+        }
     }
 
     fs_plan.moves = moves;
@@ -851,9 +873,12 @@ pub fn confirm_with_prompt(
             .count();
         let summary = ConfirmSummary {
             matched_items: item_edits.len(),
-            fs_ops: fs_plan.moves.len() + fs_plan.attrs.len(),
+            fs_ops: fs_plan.moves.len()
+                + fs_plan.attrs.len()
+                + fs_plan.deletes.len(),
             tag_ops: count_tag_modifications(&actions, item_edits),
             deleted_items,
+            deleted_files: fs_plan.deletes.len(),
             is_registration: item_edits.iter().all(|(_, q)| q.is_none()),
             skipped_types: Vec::new(),
             cast_info,
@@ -992,6 +1017,9 @@ mod tests {
         fn ask_mkdir_confirmation(&mut self, _dir: &Path) -> Result<bool> {
             Ok(true)
         }
+        fn ask_index_confirmation(&mut self, _: &Path) -> Result<bool> {
+            Ok(true)
+        }
     }
 
     #[test]
@@ -1006,6 +1034,7 @@ mod tests {
             from: from.clone(),
             to: to.clone(),
             crossed: false,
+            index_dir: dir.path().to_path_buf(),
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -1019,6 +1048,7 @@ mod tests {
         .unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].to, dir.path().join("b_1.txt"));
+        assert_eq!(res[0].index_dir, dir.path());
         assert!(skipped.is_empty());
     }
 
@@ -1034,6 +1064,7 @@ mod tests {
             from,
             to,
             crossed: false,
+            index_dir: dir.path().to_path_buf(),
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -1061,6 +1092,7 @@ mod tests {
             from,
             to,
             crossed: false,
+            index_dir: dir.path().to_path_buf(),
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -1084,12 +1116,14 @@ mod tests {
                 from: p1.clone(),
                 to: PathBuf::from("/b/1.txt"),
                 crossed: false,
+                index_dir: PathBuf::from("/b"),
             },
             FsMove {
                 item: ItemId::Stored(1),
                 from: p2.clone(),
                 to: PathBuf::from("/b/2.txt"),
                 crossed: false,
+                index_dir: PathBuf::from("/b"),
             },
         ];
         let issues = vec![FsIssue::MultipleLocations(
@@ -1195,6 +1229,7 @@ mod tests {
             fs_ops: 2,
             tag_ops: 5,
             deleted_items: 0,
+            deleted_files: 0,
             is_registration: false,
             skipped_types: Vec::new(),
             cast_info: None,
@@ -1209,6 +1244,7 @@ mod tests {
             fs_ops: 0,
             tag_ops: 1,
             deleted_items: 0,
+            deleted_files: 0,
             is_registration: false,
             skipped_types: Vec::new(),
             cast_info: Some(CastSummary {
@@ -1223,8 +1259,28 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_confirm_summary_display_warns_deleted_files() {
+        let summary = ConfirmSummary {
+            matched_items: 2,
+            fs_ops: 2,
+            tag_ops: 0,
+            deleted_items: 0,
+            deleted_files: 2,
+            is_registration: false,
+            skipped_types: Vec::new(),
+            cast_info: None,
+        };
+        assert_eq!(
+            summary.to_string(),
+            "Matched: 2 items (2 file operations, 0 tag modifications) [WARNING: 2 files will be deleted]"
+        );
+    }
+
+    #[derive(Default)]
     struct CountingPrompt {
         pub mkdir_count: usize,
+        pub index_count: usize,
     }
     impl ConfirmPrompt for CountingPrompt {
         fn ask_confirmation(&mut self, _: &ConfirmSummary) -> Result<bool> {
@@ -1260,6 +1316,10 @@ mod tests {
             self.mkdir_count += 1;
             Ok(true)
         }
+        fn ask_index_confirmation(&mut self, _: &Path) -> Result<bool> {
+            self.index_count += 1;
+            Ok(true)
+        }
     }
 
     #[test]
@@ -1269,15 +1329,43 @@ mod tests {
         let fs_plan = FsPlan {
             moves: vec![],
             attrs: vec![],
+            deletes: vec![],
             mkdirs: vec![same_dir.clone(), same_dir.clone(), same_dir.clone()],
             issues: vec![],
+            outside_index: HashSet::new(),
         };
-        let mut prompt = CountingPrompt { mkdir_count: 0 };
+        let mut prompt = CountingPrompt::default();
         let res =
             confirm_with_prompt(fs_plan, vec![], &[], &opts, None, &mut prompt)
                 .unwrap();
         assert!(res.is_some());
         assert_eq!(prompt.mkdir_count, 1);
+    }
+
+    #[test]
+    fn test_index_confirmation_is_asked_once_per_directory_besides_mkdir() {
+        let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let new_dir = base.join("new");
+        let mv = |name: &str, id: i64| FsMove {
+            item: ItemId::Stored(id),
+            from: base.join(name),
+            to: new_dir.join(name),
+            crossed: false,
+            index_dir: new_dir.clone(),
+        };
+        let fs_plan = FsPlan {
+            moves: vec![mv("a.txt", 1), mv("b.txt", 2)],
+            mkdirs: vec![new_dir.clone()],
+            outside_index: HashSet::from([new_dir.clone()]),
+            ..FsPlan::default()
+        };
+        let mut prompt = CountingPrompt::default();
+        confirm_with_prompt(fs_plan, vec![], &[], &opts, None, &mut prompt)
+            .unwrap();
+        assert_eq!(prompt.mkdir_count, 1);
+        assert_eq!(prompt.index_count, 1);
     }
 
     #[test]

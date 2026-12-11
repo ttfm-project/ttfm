@@ -29,6 +29,7 @@ use duckdb::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rustc_hash::FxHashMap;
 use sea_query::{Expr, PostgresQueryBuilder, Query, Table};
 // use sea_query::{ExprTrait, Func};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::diff;
@@ -79,18 +80,27 @@ pub struct Indexer<'a> {
     pub(crate) registry: &'a TagRegistry,
 }
 
-fn normalize_roots<P: AsRef<Path>>(roots: &[P]) -> Result<Vec<PathBuf>> {
+fn normalize_roots<P: AsRef<Path>>(
+    roots: &[P],
+    gone: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
     let mut abs: Vec<PathBuf> = roots
         .iter()
         .map(|r| r.as_ref().canonicalize())
         .collect::<std::io::Result<_>>()?;
-    abs.sort();
-    abs.dedup();
-    Ok(abs
-        .iter()
-        .filter(|r| !abs.iter().any(|o| *o != **r && r.starts_with(o)))
-        .cloned()
-        .collect())
+    abs.extend(gone.iter().cloned());
+    Ok(top_level(abs))
+}
+
+pub(crate) fn top_level<P: AsRef<Path>>(mut paths: Vec<P>) -> Vec<P> {
+    paths.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+    let mut tops: Vec<P> = Vec::new();
+    for p in paths {
+        if !tops.last().is_some_and(|t| p.as_ref().starts_with(t)) {
+            tops.push(p);
+        }
+    }
+    tops
 }
 
 impl<'a> Indexer<'a> {
@@ -108,7 +118,20 @@ impl<'a> Indexer<'a> {
     where
         P: AsRef<Path>,
     {
-        let roots = normalize_roots(roots)?;
+        self.run_with_gone(roots, &[], on_progress, dry_run)
+    }
+
+    pub(crate) fn run_with_gone<P>(
+        &self,
+        roots: &[P],
+        gone: &[PathBuf],
+        on_progress: Option<&(dyn Fn(IndexProgress) + Sync + Send)>,
+        dry_run: bool,
+    ) -> Result<usize>
+    where
+        P: AsRef<Path>,
+    {
+        let roots = normalize_roots(roots, gone)?;
         if roots.is_empty() {
             return Ok(0);
         }
@@ -156,7 +179,8 @@ impl<'a> Indexer<'a> {
         // 変更された型を事前に収集
         let has_changes = !results.is_empty()
             || !dir_changed_results.is_empty()
-            || !diff.deleted_ids.is_empty();
+            || !diff.deleted_ids.is_empty()
+            || !gone.is_empty();
         let mut modified_types: rustc_hash::FxHashSet<String> =
             rustc_hash::FxHashSet::default();
         if !dir_changed_results.is_empty() {
@@ -182,6 +206,9 @@ impl<'a> Indexer<'a> {
                 &diff.deleted_ids,
             )?;
             modified_types.extend(del_types);
+        }
+        if !gone.is_empty() {
+            modified_types.extend(self.registry.location_tag_types());
         }
 
         let location_changed_ids = merge::run_merge(
@@ -279,6 +306,37 @@ impl<'a> Indexer<'a> {
         }
 
         Ok(cache)
+    }
+
+    pub(crate) fn indexed_paths<P: AsRef<Path>>(
+        &self,
+        paths: &[P],
+    ) -> Result<HashSet<PathBuf>> {
+        use path_slash::PathExt as _;
+        let by_key: HashMap<String, &Path> = paths
+            .iter()
+            .map(|p| (p.as_ref().to_slash_lossy().to_string(), p.as_ref()))
+            .collect();
+        if by_key.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let locations = self.store.path_for_target(TargetTable::Locations);
+        let sql = Query::select()
+            .column(Col::Path)
+            .from_subquery(
+                util::parquet_query(&locations.to_string_lossy()),
+                Tbl::Locations,
+            )
+            .and_where(Expr::col(Col::Path).is_in(by_key.keys().cloned()))
+            .to_string(PostgresQueryBuilder);
+        let mut stmt = self.store.conn.prepare(&sql)?;
+        let mut indexed = HashSet::new();
+        for key in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            if let Some(p) = by_key.get(&key?) {
+                indexed.insert(p.to_path_buf());
+            }
+        }
+        Ok(indexed)
     }
 
     /// データベーステーブルとビューの初期化を行います。
@@ -714,9 +772,94 @@ mod tests {
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::create_dir_all(&other).unwrap();
 
-        let got = normalize_roots(&[&outer, &inner, &outer, &other]).unwrap();
+        let got =
+            normalize_roots(&[&outer, &inner, &outer, &other], &[]).unwrap();
 
         assert_eq!(got, vec![other.clone(), outer.clone()]);
+    }
+
+    #[test]
+    fn normalize_roots_keeps_gone_paths_as_given() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let gone = base.join("gone");
+        let got =
+            normalize_roots::<&Path>(&[], &[gone.clone(), gone.join("x.txt")])
+                .unwrap();
+        assert_eq!(got, vec![gone]);
+    }
+
+    #[test]
+    fn normalize_roots_rejects_a_missing_root() {
+        let dir = tempdir().unwrap();
+        assert!(normalize_roots(&[dir.path().join("missing")], &[]).is_err());
+    }
+
+    fn dictionary_count(store: &Store, label: &str) -> i64 {
+        let sql = format!(
+            "SELECT COUNT(*) FROM read_parquet('{}/**/*.parquet', hive_partitioning=true) WHERE label = '{}'",
+            store.tags_dir().display(),
+            label
+        );
+        store.conn.query_row(&sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn run_with_gone_drops_a_removed_link_from_the_tag_dictionary() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (x, y) = (base.join("x"), base.join("y"));
+        std::fs::create_dir_all(&x).unwrap();
+        std::fs::create_dir_all(&y).unwrap();
+        std::fs::write(x.join("f.txt"), "f").unwrap();
+        let link = y.join("glink.txt");
+        std::fs::hard_link(x.join("f.txt"), &link).unwrap();
+        let registry = TagRegistry::with_standard();
+        let store = Store::open(base.join("db")).unwrap();
+        let indexer = Indexer::new(&store, &registry);
+        indexer.initialize_tables().unwrap();
+        indexer.run(&[&x], None, false).unwrap();
+        indexer.run(&[&link], None, false).unwrap();
+        assert!(dictionary_count(&store, "glink.txt") > 0);
+        std::fs::remove_file(&link).unwrap();
+
+        indexer
+            .run_with_gone::<&Path>(&[], &[link], None, false)
+            .unwrap();
+
+        assert_eq!(dictionary_count(&store, "glink.txt"), 0);
+    }
+
+    #[test]
+    fn run_with_gone_reflects_a_deleted_directory() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let r = base.join("r");
+        std::fs::create_dir_all(&r).unwrap();
+        std::fs::write(r.join("a.txt"), "a").unwrap();
+        let registry = TagRegistry::with_standard();
+        let store = Store::open(base.join("db")).unwrap();
+        let indexer = Indexer::new(&store, &registry);
+        indexer.initialize_tables().unwrap();
+        indexer.run(&[&r], None, false).unwrap();
+        std::fs::remove_dir_all(&r).unwrap();
+
+        indexer
+            .run_with_gone::<&Path>(&[], &[r.clone()], None, false)
+            .unwrap();
+
+        let found = |q: &str| {
+            crate::search::search_nowarn(
+                &store,
+                &registry,
+                q,
+                crate::SearchOptions::default(),
+            )
+            .unwrap()
+            .results
+            .len()
+        };
+        assert_eq!(found("filename:a.txt"), 0);
     }
 
     #[test]

@@ -240,10 +240,12 @@ pub fn edit_with_prompt(
     let parsed = edit_query
         .map(|q| parse::parse_edit_query(q, query_type, registry))
         .transpose()?;
-    fs_operate::check_location_tag(
-        &static_tag_types(parsed.as_ref()),
-        registry,
-    )?;
+    if query_type != QueryType::Untag {
+        fs_operate::check_location_tag(
+            &static_tag_types(parsed.as_ref()),
+            registry,
+        )?;
+    }
     let item_edits = search_and_apply_captures::search_and_apply_captures(
         store,
         registry,
@@ -299,6 +301,9 @@ pub fn edit_with_prompt(
     }
     for a in &outcome.attrs_set {
         processed_items.insert(a.item.clone());
+    }
+    for d in &outcome.deleted {
+        processed_items.insert(d.item.clone());
     }
     let resp = write::write_and_refresh(
         store,
@@ -494,7 +499,8 @@ fn plan(
             )?);
         }
     }
-    let fs_plan = fs_operate::plan_fs(registry, fs_inputs, query_type)?;
+    let mut fs_plan = fs_operate::plan_fs(registry, fs_inputs, query_type)?;
+    fs_operate::mark_outside_index(store, registry, &mut fs_plan)?;
     Ok((fs_plan, actions, cast_summary))
 }
 

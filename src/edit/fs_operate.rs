@@ -1,9 +1,11 @@
 use crate::edit::modify::ResolvedNode;
 use crate::edit::QueryType;
+use crate::indexing::indexer::top_level;
 use crate::response::Item;
 use crate::tag::{EditStrategy, FileAttr, TagRegistry};
 use crate::types::{ItemId, Label, PathComponents, SType, TagType};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashSet;
 use std::fmt::{self, Formatter};
 use std::path::{Path, PathBuf};
 
@@ -58,6 +60,7 @@ pub struct FsMove {
     pub from: PathBuf,
     pub to: PathBuf,
     pub crossed: bool,
+    pub(super) index_dir: PathBuf,
 }
 
 pub struct FsAttr {
@@ -66,12 +69,20 @@ pub struct FsAttr {
     pub attr: FileAttr,
 }
 
+#[derive(Clone, Debug)]
+pub struct FsDelete {
+    pub item: ItemId,
+    pub path: PathBuf,
+}
+
 #[derive(Default)]
 pub struct FsPlan {
     pub moves: Vec<FsMove>,
     pub attrs: Vec<FsAttr>,
+    pub deletes: Vec<FsDelete>,
     pub mkdirs: Vec<PathBuf>,
     pub issues: Vec<FsIssue>,
+    pub outside_index: HashSet<PathBuf>,
 }
 
 impl FsPlan {
@@ -80,25 +91,26 @@ impl FsPlan {
         sink: &mut dyn crate::query::error::WarningSink,
     ) -> bool {
         let mut skipped = false;
-        self.issues.retain(|i| match i {
-            FsIssue::UntagPathUnsupported(_)
-            | FsIssue::CreateUnsupported(_) => {
+        self.issues.retain(|i| {
+            let unsupported = matches!(i, FsIssue::CreateUnsupported(_));
+            if unsupported {
                 sink.warn(crate::query::error::Warning(format!(
                     "{i} (not performed)"
                 )));
                 skipped = true;
-                false
             }
-            _ => true,
+            !unsupported
         });
         skipped
     }
 }
 
+#[derive(Debug)]
 pub struct Moved {
     pub item: ItemId,
     pub to: PathBuf,
     pub crossed: bool,
+    index_dir: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,10 +119,11 @@ pub struct AttrSet {
     pub path: PathBuf,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct FsOutcome {
     pub moved: Vec<Moved>,
     pub attrs_set: Vec<AttrSet>,
+    pub deleted: Vec<FsDelete>,
 }
 
 impl FsOutcome {
@@ -119,11 +132,11 @@ impl FsOutcome {
     }
 
     pub fn count(&self) -> usize {
-        self.moved.len() + self.attrs_set.len()
+        self.moved.len() + self.attrs_set.len() + self.deleted.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.moved.is_empty() && self.attrs_set.is_empty()
+        self.count() == 0
     }
 }
 
@@ -136,7 +149,7 @@ pub enum FsIssue {
     MultipleLocations(ItemId, Vec<PathBuf>, Vec<FsMove>),
     NoLocation(ItemId),
     CreateUnsupported(ItemId),
-    UntagPathUnsupported(ItemId),
+    DirectoryNotEmpty(ItemId, PathBuf),
     NotEnoughSpace(PathBuf, u64),
 }
 
@@ -162,8 +175,8 @@ impl fmt::Display for FsIssue {
             Self::CreateUnsupported(i) => {
                 write!(f, "{i}: creating a file is not implemented yet")
             }
-            Self::UntagPathUnsupported(i) => {
-                write!(f, "{i}: deleting a file is not implemented yet")
+            Self::DirectoryNotEmpty(i, p) => {
+                write!(f, "{i}: directory {p:?} is not empty")
             }
             Self::NotEnoughSpace(d, n) => write!(f, "{d:?}: needs {n} bytes"),
         }
@@ -238,22 +251,103 @@ fn device_of(path: &Path) -> Result<u64> {
     }
 }
 
+fn is_real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+}
+
+fn canonicalize_lenient(p: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(p)?;
+    let anchor = existing_parent(&abs);
+    let mut canonical = anchor
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {anchor:?}"))?;
+    canonical.extend(abs.strip_prefix(anchor)?);
+    Ok(canonical)
+}
+
+fn canonical_location(p: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(p).ok()?;
+    let name = abs.file_name()?;
+    Some(canonicalize_lenient(abs.parent()?).ok()?.join(name))
+}
+
+fn delete_targets(item: &Item, nodes: &[ResolvedNode]) -> Vec<PathBuf> {
+    let paths = location_paths(item);
+    let mut seen = HashSet::new();
+    nodes
+        .iter()
+        .flat_map(|n| match &n.label {
+            None => paths.clone(),
+            Some(l) => {
+                let target = canonical_location(Path::new(&l.as_str()));
+                paths
+                    .iter()
+                    .filter(|p| target.as_ref() == Some(*p))
+                    .cloned()
+                    .collect()
+            }
+        })
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
+}
+
+fn plan_delete(plan: &mut FsPlan, item: ItemId, path: PathBuf) -> Result<()> {
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            plan.issues.push(FsIssue::SourceMissing(item, path));
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("cannot inspect {path:?}"))
+        }
+        Ok(_) => {}
+    }
+    let parent = path.parent().unwrap_or(Path::new("")).to_path_buf();
+    if !writable(&parent) {
+        plan.issues.push(FsIssue::TargetNotWritable(item, parent));
+        return Ok(());
+    }
+    plan.deletes.push(FsDelete { item, path });
+    Ok(())
+}
+
+fn check_deleted_dirs_empty(plan: &mut FsPlan) -> Result<()> {
+    let targets: HashSet<&PathBuf> =
+        plan.deletes.iter().map(|d| &d.path).collect();
+    let mut issues = Vec::new();
+    for d in plan.deletes.iter().filter(|d| is_real_dir(&d.path)) {
+        let entries = std::fs::read_dir(&d.path)
+            .with_context(|| format!("cannot read {:?}", d.path))?;
+        for entry in entries {
+            if !targets.contains(&entry?.path()) {
+                issues.push(FsIssue::DirectoryNotEmpty(
+                    d.item.clone(),
+                    d.path.clone(),
+                ));
+                break;
+            }
+        }
+    }
+    plan.issues.extend(issues);
+    Ok(())
+}
+
 pub fn plan_fs(
     registry: &TagRegistry,
     inputs: Vec<(Item, Vec<ResolvedNode>)>,
     query_type: QueryType,
 ) -> Result<FsPlan> {
+    if query_type == QueryType::Untag {
+        return plan_deletes(inputs);
+    }
     let mut plan = FsPlan::default();
     for (item, nodes) in inputs {
         if nodes.is_empty() {
             continue;
         }
         check_location_tag(&types_of(&nodes), registry)?;
-        if query_type == QueryType::Untag {
-            plan.issues
-                .push(FsIssue::UntagPathUnsupported(item.id.clone()));
-            continue;
-        }
         let paths = location_paths(&item);
         if paths.len() > 1 && writes_path(&nodes) {
             let mut candidate_moves = Vec::new();
@@ -266,31 +360,13 @@ pub fn plan_fs(
                         apply_node(&mut parts, comps, &label.as_str());
                     }
                 }
-                let to = parts.join();
-                if !from.exists() {
-                    plan.issues.push(FsIssue::SourceMissing(
-                        item.id.clone(),
-                        from.clone(),
-                    ));
-                    continue;
-                }
-                if to == *from {
-                    continue;
-                }
-                let parent = to.parent().unwrap_or(Path::new("")).to_path_buf();
-                if parent.exists() && !writable(&parent) {
-                    plan.issues
-                        .push(FsIssue::TargetNotWritable(item.id.clone(), to));
-                    continue;
-                }
-                let target_dev_dir = existing_parent(&parent);
-                let crossed = device_of(from)? != device_of(target_dev_dir)?;
-                candidate_moves.push(FsMove {
-                    item: item.id.clone(),
-                    from: from.clone(),
-                    to,
-                    crossed,
-                });
+                let checked = checked_move(
+                    &mut plan.issues,
+                    item.id.clone(),
+                    from.clone(),
+                    parts.join(),
+                )?;
+                candidate_moves.extend(checked);
             }
             plan.issues.push(FsIssue::MultipleLocations(
                 item.id.clone(),
@@ -334,35 +410,61 @@ pub fn plan_fs(
     Ok(plan)
 }
 
+fn plan_deletes(inputs: Vec<(Item, Vec<ResolvedNode>)>) -> Result<FsPlan> {
+    let mut plan = FsPlan::default();
+    for (item, nodes) in inputs {
+        for path in delete_targets(&item, &nodes) {
+            plan_delete(&mut plan, item.id.clone(), path)?;
+        }
+    }
+    plan.deletes.sort_by(|a, b| b.path.cmp(&a.path));
+    check_deleted_dirs_empty(&mut plan)?;
+    Ok(plan)
+}
+
+fn checked_move(
+    issues: &mut Vec<FsIssue>,
+    item: ItemId,
+    from: PathBuf,
+    to: PathBuf,
+) -> Result<Option<FsMove>> {
+    if !from.exists() {
+        issues.push(FsIssue::SourceMissing(item, from));
+        return Ok(None);
+    }
+    if to == from {
+        return Ok(None);
+    }
+    let parent = to.parent().unwrap_or(Path::new(""));
+    if parent.exists() && !writable(parent) {
+        issues.push(FsIssue::TargetNotWritable(item, to));
+        return Ok(None);
+    }
+    let crossed = device_of(&from)? != device_of(existing_parent(parent))?;
+    let index_dir = canonical_index_dir(&to)?;
+    Ok(Some(FsMove {
+        item,
+        from,
+        to,
+        crossed,
+        index_dir,
+    }))
+}
+
 fn verify(
     plan: &mut FsPlan,
     item: ItemId,
     from: PathBuf,
     to: PathBuf,
 ) -> Result<()> {
-    if !from.exists() {
-        plan.issues.push(FsIssue::SourceMissing(item, from));
+    let Some(m) = checked_move(&mut plan.issues, item, from, to)? else {
         return Ok(());
-    }
-    if to == from {
-        return Ok(());
-    }
-    let parent = to.parent().unwrap_or(Path::new("")).to_path_buf();
-    if parent.exists() && !writable(&parent) {
-        plan.issues.push(FsIssue::TargetNotWritable(item, to));
-        return Ok(());
-    }
+    };
+    let parent = m.to.parent().unwrap_or(Path::new(""));
     if !parent.exists() {
-        plan.mkdirs.push(parent.clone());
+        plan.mkdirs.push(parent.to_path_buf());
     }
-    let target_dev_dir = existing_parent(&parent);
-    let crossed = device_of(&from)? != device_of(target_dev_dir)?;
-    plan.moves.push(FsMove {
-        item,
-        from,
-        to,
-        crossed,
-    });
+    plan.moves.push(m);
     Ok(())
 }
 
@@ -516,21 +618,119 @@ fn rebind(store: &crate::db::Store, outcome: &FsOutcome) -> Result<()> {
     )
 }
 
-impl FsOutcome {
-    fn touched_dirs(&self, plan: &FsPlan) -> Vec<PathBuf> {
-        self.moved
-            .iter()
-            .map(|m| m.to.clone())
-            .chain(plan.moves.iter().map(|m| m.from.clone()))
-            .chain(self.attrs_set.iter().map(|a| a.path.clone()))
-            .filter_map(|p| p.parent().map(Path::to_path_buf))
-            .fold(Vec::new(), |mut dirs, d| {
-                if !dirs.contains(&d) {
-                    dirs.push(d);
-                }
-                dirs
-            })
+fn index_dir_of(to: &Path) -> PathBuf {
+    let parent = to.parent().unwrap_or(Path::new(""));
+    let anchor = existing_parent(parent);
+    match parent
+        .strip_prefix(anchor)
+        .ok()
+        .and_then(|rest| rest.components().next())
+    {
+        Some(first) => anchor.join(first),
+        None => parent.to_path_buf(),
     }
+}
+
+fn canonical_index_dir(to: &Path) -> Result<PathBuf> {
+    canonicalize_lenient(&index_dir_of(&std::path::absolute(to)?))
+}
+
+pub fn mark_outside_index(
+    store: &crate::db::Store,
+    registry: &TagRegistry,
+    plan: &mut FsPlan,
+) -> Result<()> {
+    let candidates = plan.issues.iter().flat_map(|i| match i {
+        FsIssue::MultipleLocations(_, _, moves) => moves.as_slice(),
+        _ => &[],
+    });
+    let anchors: Vec<(&Path, &Path)> = plan
+        .moves
+        .iter()
+        .chain(candidates)
+        .map(|m| (m.index_dir.as_path(), existing_parent(&m.index_dir)))
+        .collect();
+    let parents: Vec<&Path> = anchors.iter().map(|(_, a)| *a).collect();
+    let indexed = crate::indexing::indexer::Indexer::new(store, registry)
+        .indexed_paths(&parents)?;
+    let outside = anchors
+        .iter()
+        .filter(|(_, anchor)| !indexed.contains(*anchor))
+        .map(|(dir, _)| dir.to_path_buf())
+        .collect();
+    plan.outside_index = outside;
+    Ok(())
+}
+
+fn delete_path(path: &Path) -> Result<()> {
+    if is_real_dir(path) {
+        std::fs::remove_dir(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn indexed_parent(p: &Path, indexed: &HashSet<PathBuf>) -> Option<PathBuf> {
+    p.parent()
+        .filter(|q| indexed.contains(*q))
+        .map(Path::to_path_buf)
+}
+
+fn vacated_ranges(
+    vacated: Vec<&Path>,
+    indexed: &HashSet<PathBuf>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut parents, mut gone) = (Vec::new(), Vec::new());
+    for p in top_level(vacated) {
+        match indexed_parent(p, indexed) {
+            Some(q) if !parents.contains(&q) => parents.push(q),
+            Some(_) => {}
+            None => gone.push(p.to_path_buf()),
+        }
+    }
+    (parents, gone)
+}
+
+fn attr_root(path: PathBuf, indexed: &HashSet<PathBuf>) -> PathBuf {
+    indexed_parent(&path, indexed).unwrap_or(path)
+}
+
+fn vacated<'a>(plan: &'a FsPlan, outcome: &'a FsOutcome) -> Vec<&'a Path> {
+    plan.moves
+        .iter()
+        .map(|m| m.from.as_path())
+        .chain(outcome.deleted.iter().map(|d| d.path.as_path()))
+        .collect()
+}
+
+fn attr_paths(outcome: &FsOutcome) -> Vec<PathBuf> {
+    outcome
+        .attrs_set
+        .iter()
+        .map(|a| canonical_location(&a.path).unwrap_or_else(|| a.path.clone()))
+        .collect()
+}
+
+fn reindex_ranges(
+    plan: &FsPlan,
+    outcome: &FsOutcome,
+    indexed: &HashSet<PathBuf>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (parents, gone) = vacated_ranges(vacated(plan, outcome), indexed);
+    let attr_roots = attr_paths(outcome)
+        .into_iter()
+        .map(|p| attr_root(p, indexed));
+    let mut dirs: Vec<PathBuf> = outcome
+        .moved
+        .iter()
+        .map(|m| m.index_dir.clone())
+        .chain(attr_roots)
+        .chain(parents)
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    (dirs, gone)
 }
 
 fn reindex(
@@ -543,11 +743,16 @@ fn reindex(
         return Ok(());
     }
     rebind(store, outcome)?;
-    crate::indexing::indexer::Indexer::new(store, registry).run(
-        &outcome.touched_dirs(plan),
-        None,
-        false,
-    )?;
+    let parents: Vec<PathBuf> = top_level(vacated(plan, outcome))
+        .into_iter()
+        .map(Path::to_path_buf)
+        .chain(attr_paths(outcome))
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect();
+    let indexer = crate::indexing::indexer::Indexer::new(store, registry);
+    let indexed = indexer.indexed_paths(&parents)?;
+    let (dirs, gone) = reindex_ranges(plan, outcome, &indexed);
+    indexer.run_with_gone(&dirs, &gone, None, false)?;
     Ok(())
 }
 
@@ -564,11 +769,53 @@ fn abort(
         .moved
         .iter()
         .map(|m| format!("{:?}", m.to))
+        .chain(
+            outcome
+                .deleted
+                .iter()
+                .map(|d| format!("{:?} (deleted)", d.path)),
+        )
         .collect();
     bail!(
         "failed on {failed:?}: {cause}\ncompleted before the failure:\n{}",
         done.join("\n")
     )
+}
+
+fn move_path(m: &FsMove) -> Result<()> {
+    if m.crossed {
+        copy_and_delete(&m.from, &m.to)
+    } else {
+        std::fs::rename(&m.from, &m.to).map_err(Into::into)
+    }
+}
+
+fn perform(
+    plan: &FsPlan,
+    outcome: &mut FsOutcome,
+) -> std::result::Result<(), (PathBuf, anyhow::Error)> {
+    for m in &plan.moves {
+        move_path(m).map_err(|e| (m.from.clone(), e))?;
+        outcome.moved.push(Moved {
+            item: m.item.clone(),
+            to: m.to.clone(),
+            crossed: m.crossed,
+            index_dir: m.index_dir.clone(),
+        });
+    }
+    for a in &plan.attrs {
+        let path = outcome.target_of(&a.item).unwrap_or(&a.from).clone();
+        set_attr(&path, &a.attr).map_err(|e| (path.clone(), e))?;
+        outcome.attrs_set.push(AttrSet {
+            item: a.item.clone(),
+            path,
+        });
+    }
+    for d in &plan.deletes {
+        delete_path(&d.path).map_err(|e| (d.path.clone(), e))?;
+        outcome.deleted.push(d.clone());
+    }
+    Ok(())
 }
 
 pub fn apply(
@@ -580,32 +827,8 @@ pub fn apply(
         std::fs::create_dir_all(dir)?;
     }
     let mut outcome = FsOutcome::default();
-    for m in &plan.moves {
-        let res = if m.crossed {
-            copy_and_delete(&m.from, &m.to)
-        } else {
-            std::fs::rename(&m.from, &m.to).map_err(Into::into)
-        };
-        match res {
-            Ok(()) => outcome.moved.push(Moved {
-                item: m.item.clone(),
-                to: m.to.clone(),
-                crossed: m.crossed,
-            }),
-            Err(e) => {
-                return abort(store, registry, &plan, outcome, &m.from, e)
-            }
-        }
-    }
-    for a in &plan.attrs {
-        let path = outcome.target_of(&a.item).unwrap_or(&a.from).clone();
-        match set_attr(&path, &a.attr) {
-            Ok(()) => outcome.attrs_set.push(AttrSet {
-                item: a.item.clone(),
-                path,
-            }),
-            Err(e) => return abort(store, registry, &plan, outcome, &path, e),
-        }
+    if let Err((failed, cause)) = perform(&plan, &mut outcome) {
+        return abort(store, registry, &plan, outcome, &failed, cause);
     }
     reindex(store, registry, &plan, &outcome)?;
     Ok(outcome)
@@ -614,6 +837,169 @@ pub fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{Bitical, Intrinsic, Origin, Rank, Tags, TypedTag};
+
+    fn located_item(id: i64, paths: &[&Path]) -> Item {
+        let mut tags = Tags::new();
+        for p in paths {
+            tags.push(
+                TypedTag::new(
+                    TagType::Base(SType::Path),
+                    Bitical::String(p.to_string_lossy().to_string()),
+                ),
+                Origin::File,
+            );
+        }
+        Item {
+            id: ItemId::Stored(id),
+            item_kind: crate::ItemKind::File,
+            representative: vec![].into(),
+            rank: Rank::default(),
+            intrinsic: Intrinsic::default(),
+            tags,
+            item_count: None,
+        }
+    }
+
+    fn untag_path(label: Option<&Path>) -> Vec<ResolvedNode> {
+        vec![ResolvedNode {
+            tag_type: TagType::Base(SType::Path),
+            label: label.map(|p| Label::from(p.to_string_lossy().as_ref())),
+            strategy: EditStrategy::Relocate,
+        }]
+    }
+
+    fn delete_paths(plan: &FsPlan) -> Vec<PathBuf> {
+        plan.deletes.iter().map(|d| d.path.clone()).collect()
+    }
+
+    #[test]
+    fn test_plan_fs_untag_path_deletes_every_location_or_the_labelled_one() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (a, b) = (base.join("a.txt"), base.join("b.txt"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let item = located_item(1, &[&a, &b]);
+
+        let all = plan_fs(
+            &reg,
+            vec![(item.clone(), untag_path(None))],
+            QueryType::Untag,
+        )
+        .unwrap();
+        assert_eq!(delete_paths(&all), vec![b.clone(), a.clone()]);
+        assert!(all.issues.is_empty());
+
+        let one = plan_fs(
+            &reg,
+            vec![(item.clone(), untag_path(Some(&b)))],
+            QueryType::Untag,
+        )
+        .unwrap();
+        assert_eq!(delete_paths(&one), vec![b]);
+
+        let other = base.join("other.txt");
+        let none = plan_fs(
+            &reg,
+            vec![(item, untag_path(Some(&other)))],
+            QueryType::Untag,
+        )
+        .unwrap();
+        assert!(delete_paths(&none).is_empty() && none.issues.is_empty());
+    }
+
+    #[test]
+    fn test_plan_fs_untag_path_deletes_a_path_listed_twice_once() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (a, b) = (base.join("a.txt"), base.join("b.txt"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let nodes: Vec<ResolvedNode> = [untag_path(None), untag_path(Some(&b))]
+            .into_iter()
+            .flatten()
+            .collect();
+        let plan = plan_fs(
+            &reg,
+            vec![(located_item(1, &[&a, &b]), nodes)],
+            QueryType::Untag,
+        )
+        .unwrap();
+        assert_eq!(delete_paths(&plan), vec![b, a]);
+    }
+
+    #[test]
+    fn test_canonicalize_lenient_appends_the_missing_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        assert_eq!(canonicalize_lenient(dir.path()).unwrap(), base);
+        assert_eq!(
+            canonicalize_lenient(&dir.path().join("x/y")).unwrap(),
+            base.join("x/y")
+        );
+    }
+
+    #[test]
+    fn test_plan_fs_untag_path_rejects_a_directory_left_non_empty() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("d");
+        let (c, x) = (d.join("c.txt"), d.join("x.txt"));
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(&c, "c").unwrap();
+        std::fs::write(&x, "x").unwrap();
+        let input = |items: Vec<Item>| {
+            items
+                .into_iter()
+                .map(|i| (i, untag_path(None)))
+                .collect::<Vec<_>>()
+        };
+
+        let partial = plan_fs(
+            &reg,
+            input(vec![located_item(1, &[&d]), located_item(2, &[&c])]),
+            QueryType::Untag,
+        )
+        .unwrap();
+        assert_eq!(
+            partial.issues,
+            vec![FsIssue::DirectoryNotEmpty(ItemId::Stored(1), d.clone())]
+        );
+
+        let whole = plan_fs(
+            &reg,
+            input(vec![
+                located_item(1, &[&d]),
+                located_item(2, &[&c]),
+                located_item(3, &[&x]),
+            ]),
+            QueryType::Untag,
+        )
+        .unwrap();
+        assert!(whole.issues.is_empty());
+        assert_eq!(delete_paths(&whole), vec![x, c, d]);
+    }
+
+    #[test]
+    fn test_plan_fs_untag_path_reports_a_missing_source() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone.txt");
+        let plan = plan_fs(
+            &reg,
+            vec![(located_item(1, &[&gone]), untag_path(None))],
+            QueryType::Untag,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.issues,
+            vec![FsIssue::SourceMissing(ItemId::Stored(1), gone)]
+        );
+        assert!(plan.deletes.is_empty());
+    }
 
     #[test]
     fn test_check_location_tag_duplicates() {
@@ -712,29 +1098,11 @@ mod tests {
 
     #[test]
     fn test_plan_fs_basic_rename() {
-        use crate::types::{Bitical, Intrinsic, Origin, Rank, Tags, TypedTag};
         let reg = TagRegistry::with_standard();
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         std::fs::write(&p, "hello").unwrap();
-
-        let mut tags = Tags::new();
-        tags.push(
-            TypedTag::new(
-                TagType::Base(SType::Path),
-                Bitical::String(p.to_string_lossy().to_string()),
-            ),
-            Origin::File,
-        );
-        let item = Item {
-            id: ItemId::Stored(1),
-            item_kind: crate::ItemKind::File,
-            representative: vec![].into(),
-            rank: Rank::default(),
-            intrinsic: Intrinsic::default(),
-            tags,
-            item_count: None,
-        };
+        let item = located_item(1, &[&p]);
 
         let nodes = vec![ResolvedNode {
             tag_type: TagType::Base(SType::Stem),
@@ -769,10 +1137,13 @@ mod tests {
                 from: p.clone(),
                 to: to.clone(),
                 crossed: true,
+                index_dir: dir.path().join("sub"),
             }],
             attrs: vec![],
+            deletes: vec![],
             mkdirs: vec![dir.path().join("sub")],
             issues: vec![],
+            outside_index: HashSet::new(),
         };
 
         let store = open_test_store(dir.path(), &reg);
@@ -798,8 +1169,10 @@ mod tests {
                 from: p.clone(),
                 attr: FileAttr::Mtime(crate::types::FileTimestamp(1577836800)),
             }],
+            deletes: vec![],
             mkdirs: vec![],
             issues: vec![],
+            outside_index: HashSet::new(),
         };
 
         let store = open_test_store(dir.path(), &reg);
@@ -816,5 +1189,217 @@ mod tests {
         let meta = std::fs::metadata(&p).unwrap();
         let ft = filetime::FileTime::from_last_modification_time(&meta);
         assert_eq!(ft.unix_seconds(), 1577836800);
+    }
+
+    #[test]
+    fn test_index_dir_of_is_the_parent_or_the_topmost_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        assert_eq!(index_dir_of(&base.join("a.txt")), base);
+        assert_eq!(index_dir_of(&base.join("x/y/a.txt")), base.join("x"));
+    }
+
+    #[test]
+    fn test_apply_deletes_files_and_directories() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("d");
+        let c = d.join("c.txt");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(&c, "x").unwrap();
+        let plan = FsPlan {
+            deletes: vec![
+                FsDelete {
+                    item: ItemId::Stored(2),
+                    path: c.clone(),
+                },
+                FsDelete {
+                    item: ItemId::Stored(1),
+                    path: d.clone(),
+                },
+            ],
+            ..FsPlan::default()
+        };
+        let store = open_test_store(dir.path(), &reg);
+        let outcome = apply(&store, &reg, plan).unwrap();
+        assert_eq!(outcome.count(), 2);
+        assert!(!d.exists());
+    }
+
+    #[test]
+    fn test_apply_deletes_a_symlink_but_not_its_target() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let (target, link) =
+            (dir.path().join("t.txt"), dir.path().join("l.txt"));
+        std::fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let plan = FsPlan {
+            deletes: vec![FsDelete {
+                item: ItemId::Stored(1),
+                path: link.clone(),
+            }],
+            ..FsPlan::default()
+        };
+        let store = open_test_store(dir.path(), &reg);
+        apply(&store, &reg, plan).unwrap();
+        assert!(link.symlink_metadata().is_err());
+        assert!(target.exists());
+    }
+
+    #[test]
+    fn test_apply_stops_at_a_failed_deletion_reflecting_completed_ones() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path().canonicalize().unwrap().join("f");
+        let (c, gone) = (files.join("c.txt"), files.join("gone.txt"));
+        std::fs::create_dir(&files).unwrap();
+        std::fs::write(&c, "x").unwrap();
+        let store = open_test_store(&dir.path().join("db"), &reg);
+        crate::indexing::indexer::Indexer::new(&store, &reg)
+            .run(&[&files], None, false)
+            .unwrap();
+        let plan = FsPlan {
+            deletes: vec![
+                FsDelete {
+                    item: ItemId::Stored(1),
+                    path: c.clone(),
+                },
+                FsDelete {
+                    item: ItemId::Stored(2),
+                    path: gone.clone(),
+                },
+            ],
+            ..FsPlan::default()
+        };
+        let err = apply(&store, &reg, plan).unwrap_err().to_string();
+        assert!(!c.exists());
+        assert!(err.contains("gone.txt"));
+        assert!(err.contains(&format!("{c:?} (deleted)")));
+        let found = crate::search::search_nowarn(
+            &store,
+            &reg,
+            "filename:c.txt",
+            crate::SearchOptions::default(),
+        )
+        .unwrap();
+        assert!(found.results.is_empty());
+    }
+
+    #[test]
+    fn test_vacated_ranges_keep_siblings_sharing_a_name_prefix_apart() {
+        let vacated = ["/r/ab", "/r/a/x", "/r/a"].map(Path::new).to_vec();
+        assert_eq!(
+            top_level(vacated.clone()),
+            ["/r/a", "/r/ab"].map(Path::new).to_vec()
+        );
+        let (parents, gone) = vacated_ranges(vacated, &HashSet::new());
+        assert!(parents.is_empty());
+        assert_eq!(gone, ["/r/a", "/r/ab"].map(PathBuf::from).to_vec());
+    }
+
+    #[test]
+    fn test_vacated_ranges_use_an_indexed_parent_or_the_path_itself() {
+        let vacated = ["/r/d/c.txt", "/r/d", "/r/x.txt", "/top"]
+            .map(Path::new)
+            .to_vec();
+        let indexed = HashSet::from([PathBuf::from("/r")]);
+        let (parents, gone) = vacated_ranges(vacated, &indexed);
+        assert_eq!(parents, vec![PathBuf::from("/r")]);
+        assert_eq!(gone, vec![PathBuf::from("/top")]);
+    }
+
+    fn planned_move(from: &str, to: &str, index_dir: &str) -> FsMove {
+        FsMove {
+            item: ItemId::Stored(1),
+            from: PathBuf::from(from),
+            to: PathBuf::from(to),
+            crossed: false,
+            index_dir: PathBuf::from(index_dir),
+        }
+    }
+
+    fn moved(m: &FsMove) -> Moved {
+        Moved {
+            item: m.item.clone(),
+            to: m.to.clone(),
+            crossed: m.crossed,
+            index_dir: m.index_dir.clone(),
+        }
+    }
+
+    fn indexed(paths: &[&str]) -> HashSet<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn test_reindex_ranges_index_an_indexed_source_parent() {
+        let m = planned_move("/r/a.txt", "/s/a.txt", "/s");
+        let outcome = FsOutcome {
+            moved: vec![moved(&m)],
+            ..FsOutcome::default()
+        };
+        let plan = FsPlan {
+            moves: vec![m],
+            ..FsPlan::default()
+        };
+        let (dirs, gone) =
+            reindex_ranges(&plan, &outcome, &indexed(&["/r", "/s"]));
+        assert_eq!(dirs, ["/r", "/s"].map(PathBuf::from).to_vec());
+        assert!(gone.is_empty());
+    }
+
+    #[test]
+    fn test_reindex_ranges_drop_a_moved_indexing_directory() {
+        let m = planned_move("/r", "/s/r", "/s");
+        let outcome = FsOutcome {
+            moved: vec![moved(&m)],
+            ..FsOutcome::default()
+        };
+        let plan = FsPlan {
+            moves: vec![m],
+            ..FsPlan::default()
+        };
+        let (dirs, gone) = reindex_ranges(&plan, &outcome, &indexed(&["/s"]));
+        assert_eq!(dirs, vec![PathBuf::from("/s")]);
+        assert_eq!(gone, vec![PathBuf::from("/r")]);
+    }
+
+    #[test]
+    fn test_reindex_ranges_index_an_attr_path_whose_parent_is_not_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("x.txt");
+        let outcome = FsOutcome {
+            attrs_set: vec![AttrSet {
+                item: ItemId::Stored(1),
+                path: path.clone(),
+            }],
+            ..FsOutcome::default()
+        };
+        let (dirs, gone) =
+            reindex_ranges(&FsPlan::default(), &outcome, &HashSet::new());
+        assert_eq!(dirs, vec![path]);
+        assert!(gone.is_empty());
+    }
+
+    #[test]
+    fn test_reindex_ranges_index_the_parent_of_a_deleted_path() {
+        let outcome = FsOutcome {
+            deleted: vec![
+                FsDelete {
+                    item: ItemId::Stored(1),
+                    path: PathBuf::from("/r/a.txt"),
+                },
+                FsDelete {
+                    item: ItemId::Stored(2),
+                    path: PathBuf::from("/top"),
+                },
+            ],
+            ..FsOutcome::default()
+        };
+        let (dirs, gone) =
+            reindex_ranges(&FsPlan::default(), &outcome, &indexed(&["/r"]));
+        assert_eq!(dirs, vec![PathBuf::from("/r")]);
+        assert_eq!(gone, vec![PathBuf::from("/top")]);
     }
 }

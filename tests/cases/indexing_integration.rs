@@ -15,7 +15,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use crate::cases::has_item_tags;
+use crate::cases::{find, has_item_tags};
 use file_id::get_file_id;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -24,10 +24,8 @@ use ttfm::{
     db::{Store, TargetTable},
     edit::{edit, QueryType, WriteOptions},
     indexing::Indexer,
-    response::Item,
     tag::TagRegistry,
     types::ItemId,
-    SearchOptions,
 };
 
 fn setup(files: &[&str]) -> (Store, TagRegistry, TempDir, PathBuf) {
@@ -49,12 +47,6 @@ fn index(store: &Store, registry: &TagRegistry, roots: &[&Path]) {
     Indexer::new(store, registry)
         .run(roots, None, false)
         .unwrap();
-}
-
-fn find(store: &Store, registry: &TagRegistry, q: &str) -> Vec<Item> {
-    ttfm::search::search_nowarn(store, registry, q, SearchOptions::default())
-        .unwrap()
-        .results
 }
 
 fn tag(store: &Store, registry: &TagRegistry, q: &str, e: &str) {

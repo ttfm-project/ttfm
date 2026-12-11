@@ -14,7 +14,7 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
 - **`ttfm untag <SearchQuery> <TagQuery> <TagCondition>`**: `TagQuery` にマッチしたエントリのうち、
   エントリ自身のメタ属性 (`tagged_at`、タグ自身の `rank` 等) が `TagCondition` を満たすものだけを削除する。
   例: `untag '*:*' 'project:X' 'tagged_at:>T'` → `project:X` エントリのうち `tagged_at > T` のものだけ除去。
-- **`ttfm replace <OLD> <NEW>`**: `OLD` (SearchQuery) にマッチするアイテムの終端タグを `NEW` へ付け替える。`tag` + 条件付き `untag` の糖衣 (第6章)。
+- **`ttfm replace <OLD> <NEW>`**: `OLD` (SearchQuery) にマッチするアイテムのReplace対象を `NEW` へ付け替える。`tag` + 条件付き `untag` の糖衣 (第6章)。
 - **`ttfm decal <From> <To>`**: `From` のアイテムが持つタグ群を `To` のアイテムへ転写する (第9章)。
 
 **`SearchQuery` が編集対象アイテムを解決**し、**`EditQuery` が適用するラベル (新しい値) を解決**する。
@@ -47,6 +47,7 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
 - 登録されているが**編集不可**なら **Forbidden** (即エラー)。**Forbidden は untag (`untag`/`TagQuery`)
   にも適用される** — `edit()` が `None` の type は付与も削除もできない。判定は「`edit()` が
   `Some` か否か」の一本の規則で行う (戦略の値そのものは untag 側では見ない)。
+- **編集可能**だが削除出来ないtypeも存在する。
 - 未登録のユーザー定義型なら、デフォルトで **Append** (重複可で追記)。
 
 ### 2.1 型定義と Tag Cast (物理型変更)
@@ -291,21 +292,25 @@ Stored / Volatile の定義は ITEM.md §3 を参照。
 
 `ttfm replace <OLD> <NEW>` の **`OLD`** は編集対象を絞る検索式
   - トップレベルで使えるのは`&` / `-` / `TypedTag` / `()`  のみ
-  - `&`で繋がれている最後のTypedTagか、あるいは単独のTypedTagをReplace対象とする
-  - `()`内は通常のTTQLに従うが、StoredItemを返さない場合はエラー
+      - トップレベルは「それ以上外側にタグが無いレベル」であり、`()`の外側にタグが無い場合もトップレベルとなる
+  - トップレベルにあるタグのうち、最後のタグをReplace対象とする。(`-` の右辺含む)
+  - トップレベルより下となる`()`内は通常のTTQLに従うが、StoredItemを返さない場合はエラー
 
-### 6.1 展開 (NEW の戦略で分岐)
-`tag` ステップを **NEW の `EditStrategy`** でディスパッチし、`untag` は **NEW が `Append` のときだけ**走らせる。
+### 6.1 展開
+Replace対象(Target)と`NEW`の組み合わせによって、以下の通り展開する
 
-| NEW の戦略 | 展開 | 理由 |
-|---|---|---|
-| `Append` (多値ユーザータグ) | `tag <OLD> <NEW>` → `untag <NEW> <Replace対象>` | NEW は併存追記なので Replace対象を別途除去 |
-| `Replace` / `Relocate` / `SetFileAttr` (単一値) | `tag <OLD> <NEW>` のみ (untag なし) | `tag` が単一値を上書き |
-| Forbidden | エラー | §2 ディスパッチで弾く |
+| Targetの戦略 | NEW の戦略 | Target/NewのTypeの同異 | 展開 | 補足 |
+|---|---|---|---|---|
+| `Append` / `Replace` | `Append` | 問わず | `tag <OLD> <NEW>` -> `untag <NEW> <Replace対象>` |  |
+| `Replace` / `Relocate` / `SetFileAttr` | 全て | 同じ | `tag <OLD> <NEW>` -> `untag <NEW> <Replace対象>` | Labelの更新 |
+| `Append` / `Replace` | `Replace` / `Relocate` / `SetFileAttr` | 違う | `tag <OLD> <NEW>` -> `untag <NEW> <Replace対象>` |  |
+| `Relocate` (`path`) | `Append` / `Replace` / `Relocate` / `SetFileAttr` | 違う | `tag <OLD> <NEW>` -> `untag <NEW> <Replace対象>` | 実ファイルの削除を伴う |
+| `Relocate` (`path`以外) / `SetFileAttr` (`mtime`) | 全て | 違う | エラー | 削除不可 |
+| `RemoveOnly` / `ModifyInjection` / Forbidden | 全て | 問わず | エラー | 編集不可 |
+| 全て | `RemoveOnly` / `ModifyInjection` / Forbidden | 問わず | エラー | 編集不可 |
 
 - 各操作は通常のディスパッチに乗り、`WriteAction` の `Add` / `Delete` に帰着する (§5.3)。
-- **単一値で untag を走らせない理由**は効率だけでなく**必須**でもある: 例えば `extension:txt` を untag しようとすると
-  system タグを user_tags から消そうとしてエラーになる。skip して初めて system typed tag の付け替えが成立する。
+- `NEW` がReplace対象と同じ型の単一値なら、一時的にでもReplace対象タグはuntagされてはいけない。(編集可能だが削除不可のTagもあるため)
 - **1 論理操作**: 内部で 2 ステップでも確認プロンプトは 1 回 (`OLD → NEW` と対象数を表示)、可能なら 1 トランザクションで
   原子的に適用する。`untag` ステップの対象は step1 で `NEW` が付いたアイテム集合 (item_id) をそのまま使うため、
   `<NEW>` を再クエリせず精密に「step1 の対象から `OLD`のReplace対象を除去」できる (キャプチャ参照の曖昧さも回避)。
@@ -314,8 +319,9 @@ Stored / Volatile の定義は ITEM.md §3 を参照。
 - `ttfm replace project:A status:A` (project:A → status:A。Append なので tag + untag)
 - `ttfm replace 'item_id:123 & project:A' project:B` (item#123 の project:A だけを project:B に。スコープ付き)
 - `ttfm replace 'project:*' 'proj:{1}'` (type を project → proj に一括。各 project:X → proj:X、§8.2 で複数ラベルも展開)
-- `ttfm replace extension:txt extension:md` (.txt → .md。Relocate でファイルリネーム + 再 index、untag なし)
-- `ttfm replace rank:5 rank:10` / `ttfm replace name:foo name:bar` (Replace、tag のみ)
+- `ttfm replace extension:txt extension:md` (.txt → .md。Relocate でファイルリネーム + 再 index)
+- `ttfm replace rank:5 rank:10` / `ttfm replace name:foo name:bar` (Replace)
+- `ttfm replace extension:txt project:A` (extensionをprojectに変更しようとしても、extensionは削除不可のためエラーとなる)
 
 ### 6.3 system / プラグイン由来タグ
 - **typed tag (label) の付け替えは可**: `extension:txt → extension:md` のように、型の `EditStrategy` (Relocate 等)
