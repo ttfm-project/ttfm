@@ -785,6 +785,54 @@ fn edit_untag_removes_user_tag() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn untag_user_name_by_label_restores_filename() -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup();
+    tag(&store, &registry, "filename:foo.txt", "name:renamed_foo")?;
+
+    let resp = untag(&store, &registry, "filename:foo.txt", "name:renamed_foo")?;
+
+    assert_eq!(resp.deleted, 1);
+    assert!(!resp.has_skipped);
+    let hits = search(&store, &registry, "filename:foo.txt");
+    assert_eq!(hits.len(), 1);
+    assert!(hits.find("foo.txt").is_some());
+    Ok(())
+}
+
+#[test]
+fn untag_filename_derived_name_by_label_is_skipped() -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup();
+
+    let resp = untag(&store, &registry, "filename:foo.txt", "name:foo.txt")?;
+
+    assert_eq!(resp.deleted, 0);
+    assert!(resp.has_skipped);
+    Ok(())
+}
+
+#[test]
+fn untag_type_the_item_lacks_deletes_nothing() -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup();
+
+    let resp = untag(&store, &registry, "filename:foo.txt", "project:")?;
+
+    assert_eq!(resp.deleted, 0);
+    assert!(resp.has_skipped);
+    Ok(())
+}
+
+#[test]
+fn untag_name_type_without_user_name_deletes_nothing() -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup();
+
+    let resp = untag(&store, &registry, "filename:foo.txt", "name:")?;
+
+    assert_eq!(resp.deleted, 0);
+    assert!(resp.has_skipped);
+    Ok(())
+}
+
 // edit → tag: 150 件（>旧仮実装の 100 件上限）を一括タグ付けし、全件に付与されることを確認。
 // 旧 unwrap_or(100) では先頭 100 件で切れて RED になる回帰テスト。
 #[test]

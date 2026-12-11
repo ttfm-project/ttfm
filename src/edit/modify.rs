@@ -21,13 +21,16 @@ enum Directive {
     DeleteTag(TypedTag),
 }
 
-fn append_actions(id: &ItemId, item: &Item, tag: TypedTag) -> Vec<WriteAction> {
-    let has_user_tag = item
-        .tags
+fn user_tags(item: &Item) -> impl Iterator<Item = &TypedTag> {
+    item.tags
         .entries
         .iter()
-        .any(|e| e.origin == Origin::User && e.typed_tag == tag);
-    if has_user_tag {
+        .filter(|e| e.origin == Origin::User)
+        .map(|e| &e.typed_tag)
+}
+
+fn append_actions(id: &ItemId, item: &Item, tag: TypedTag) -> Vec<WriteAction> {
+    if user_tags(item).any(|t| *t == tag) {
         return vec![];
     }
     vec![WriteAction::Add {
@@ -38,7 +41,6 @@ fn append_actions(id: &ItemId, item: &Item, tag: TypedTag) -> Vec<WriteAction> {
 
 impl Directive {
     // Tag/Untag × strategy の全分岐をここ1箇所で処理する。
-    // DeleteTag は item.tags に存在する場合のみ Delete を生成（存在しなければ no-op）。
     fn into_actions(
         self,
         id: &ItemId,
@@ -81,11 +83,18 @@ impl Directive {
                     ),
                 }
             }
-            Directive::DeleteType(tag_type) => vec![WriteAction::Delete {
-                item: id.clone(),
-                tags: vec![DeleteTarget::Type(tag_type)],
-            }],
-            Directive::DeleteTag(tag) => item.tags.entries.iter().any(|e| e.typed_tag == tag)
+            Directive::DeleteType(tag_type) => {
+                let deletes_item = tag_type == TagType::Base(SType::ItemId);
+                (deletes_item
+                    || user_tags(item).any(|t| t.tag_type() == tag_type))
+                .then(|| WriteAction::Delete {
+                    item: id.clone(),
+                    tags: vec![DeleteTarget::Type(tag_type)],
+                })
+                .into_iter()
+                .collect()
+            }
+            Directive::DeleteTag(tag) => user_tags(item).any(|t| *t == tag)
                 .then(|| WriteAction::Delete {
                     item: id.clone(),
                     tags: vec![DeleteTarget::Tag(tag)],
@@ -715,7 +724,8 @@ mod tests {
 
     #[test]
     fn modify_untag_projection() {
-        let item = make_item(1, vec![]);
+        let tag = TypedTag::new("project", Bitical::String("A".into()));
+        let item = make_item(1, vec![tag]);
         let actions = modify_query(
             &item,
             Some(&eq("project:", QueryType::Untag)),
@@ -727,6 +737,36 @@ mod tests {
         assert!(
             matches!(&actions[0], WriteAction::Delete { tags, .. } if matches!(&tags[0], DeleteTarget::Type(_)))
         );
+    }
+
+    #[test]
+    fn modify_untag_projection_the_item_lacks_is_noop() {
+        let item = make_item(1, vec![]);
+        let actions = modify_query(
+            &item,
+            Some(&eq("project:", QueryType::Untag)),
+            QueryType::Untag,
+            &registry(),
+        )
+        .unwrap();
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn modify_untag_ignores_tags_not_from_user() {
+        use crate::types::Origin;
+        let mut item = make_item(1, vec![]);
+        item.tags.push(TypedTag::new(SType::Name, "foo.txt"), Origin::File);
+        for q in ["name:", "name:foo.txt"] {
+            let actions = modify_query(
+                &item,
+                Some(&eq(q, QueryType::Untag)),
+                QueryType::Untag,
+                &registry(),
+            )
+            .unwrap();
+            assert!(actions.is_empty(), "{q}: {actions:?}");
+        }
     }
 
     #[test]
