@@ -234,6 +234,8 @@ fn detect_command_and_arg_start(raw_line: &str) -> Option<(&str, usize)> {
         ("t ", "t"),
         ("untag ", "u"),
         ("u ", "u"),
+        ("replace ", "r"),
+        ("r ", "r"),
         ("index ", "i"),
         ("i ", "i"),
         ("o ", "o"),
@@ -560,18 +562,19 @@ pub fn parse_completion_context(
     }
 
     let sub = &raw_line[..pos];
-    if matches!(cmd, "t" | "u") {
+    if matches!(cmd, "t" | "u" | "r") {
         if let Some(ctx) = parse_edit_context(sub, arg_start, pos, cmd == "u") {
             return ctx;
         }
     }
 
-    let query_sub =
-        if matches!(cmd, "t" | "u") && sub[arg_start..].starts_with('"') {
-            &sub[arg_start + 1..]
-        } else {
-            &sub[arg_start..]
-        };
+    let query_sub = if matches!(cmd, "t" | "u" | "r")
+        && sub[arg_start..].starts_with('"')
+    {
+        &sub[arg_start + 1..]
+    } else {
+        &sub[arg_start..]
+    };
 
     parse_query_context(query_sub, pos)
 }
@@ -1469,6 +1472,18 @@ pub fn fetch_candidates_for_result(
 #[cfg(test)]
 mod lexer_tests {
     use super::*;
+
+    #[test]
+    fn r_completes_old_as_search_and_new_as_edit() {
+        assert_eq!(
+            parse_completion_context("r \"proj", 7),
+            parse_completion_context("t \"proj", 7)
+        );
+        assert_eq!(
+            parse_completion_context("r \"x:1\" pro", 11),
+            parse_completion_context("t \"x:1\" pro", 11)
+        );
+    }
 
     #[test]
     fn test_context_expression_start() {

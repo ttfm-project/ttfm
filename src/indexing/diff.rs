@@ -38,6 +38,8 @@ pub(crate) fn run_diff(
     conn: &Connection,
     store: &Store,
     roots: &[PathBuf],
+    found_itemfile_ids: &[i64],
+    accessible_itemfile_dirs: &[PathBuf],
 ) -> Result<IndexDiff> {
     let scan_path = store.temp_scan_path();
     rediscover(conn, store, &scan_path)?;
@@ -52,13 +54,23 @@ pub(crate) fn run_diff(
     }
 
     // 1. 移動のみ (DirChanged) のエントリを特定
-    let dir_changed = auditor.query_dir_changed().fetch_with_ids(conn)?;
+    let dir_changed = if roots.is_empty() {
+        Vec::new()
+    } else {
+        auditor.query_dir_changed().fetch_with_ids(conn)?
+    };
 
     // 2. 今回スキャンされたエントリに対し、既存の Inode を持っていればその ID を特定 (DirChanged は除外)
-    let to_process = auditor.query_with_existing_ids().fetch_with_ids(conn)?;
+    let to_process = if roots.is_empty() {
+        Vec::new()
+    } else {
+        auditor.query_with_existing_ids().fetch_with_ids(conn)?
+    };
 
     // 3. 削除対象の特定（生存リストにも、今回のスキャン結果にも載っていない既存 ID）
-    let deleted_ids = auditor.query_deleted(roots).fetch_ids(conn)?;
+    let deleted_ids = auditor
+        .query_deleted(roots, found_itemfile_ids, accessible_itemfile_dirs)
+        .fetch_ids(conn)?;
 
     Ok(IndexDiff {
         to_process,
@@ -154,6 +166,7 @@ pub(crate) struct DiffAuditor {
     live: String,
     ents: String,
     locs: String,
+    base_tags: String,
 }
 
 impl DiffAuditor {
@@ -164,6 +177,7 @@ impl DiffAuditor {
             live: store.temp_live_path().to_string_lossy().into_owned(),
             ents: path(TargetTable::FileReferences),
             locs: path(TargetTable::Locations),
+            base_tags: path(TargetTable::BaseTags),
         }
     }
 
@@ -260,8 +274,13 @@ impl DiffAuditor {
     }
 
     /// 削除判定：生存リスト(live)にも、変更(scan)にも、roots 範囲外にも
-    /// location を持たない既存 ID
-    pub(crate) fn query_deleted(&self, roots: &[PathBuf]) -> SelectStatement {
+    /// location を持たず、アクセス可能な Itemfile でもない既存 ID
+    pub(crate) fn query_deleted(
+        &self,
+        roots: &[PathBuf],
+        found_itemfile_ids: &[i64],
+        accessible_itemfile_dirs: &[PathBuf],
+    ) -> SelectStatement {
         let mut q = Query::select();
         q.column(Col::ItemId).from_subquery(
             util::parquet_query(&self.ents),
@@ -291,9 +310,42 @@ impl DiffAuditor {
         let mut outside_q = Query::select();
         outside_q
             .column(Col::ItemId)
-            .from_subquery(util::parquet_query(&self.locs), Tbl::Locations)
-            .cond_where(in_scope(Col::Path, roots).not());
+            .from_subquery(util::parquet_query(&self.locs), Tbl::Locations);
+        if !roots.is_empty() {
+            outside_q.cond_where(in_scope(Col::Path, roots).not());
+        }
         q.union(sea_query::UnionType::Except, outside_q);
+
+        if !found_itemfile_ids.is_empty() {
+            let found_q = Query::select()
+                .column(Col::ItemId)
+                .from_subquery(
+                    util::parquet_query(&self.ents),
+                    Tbl::FileReferences,
+                )
+                .and_where(
+                    Expr::col(Col::ItemId).is_in(found_itemfile_ids.to_vec()),
+                )
+                .to_owned();
+            q.union(sea_query::UnionType::Except, found_q);
+        }
+
+        if Path::new(&self.base_tags).exists() {
+            let mut absent_if_q = Query::select();
+            absent_if_q
+                .column(Col::ItemId)
+                .from_subquery(
+                    util::parquet_query(&self.base_tags),
+                    Tbl::BaseTags,
+                )
+                .and_where(Expr::col(Col::Type).eq("itemfile"));
+            if !accessible_itemfile_dirs.is_empty() {
+                absent_if_q.cond_where(
+                    in_scope(Col::LabelStr, accessible_itemfile_dirs).not(),
+                );
+            }
+            q.union(sea_query::UnionType::Except, absent_if_q);
+        }
 
         q
     }
@@ -386,6 +438,66 @@ mod tests {
         let auditor = DiffAuditor::new(&store, &scan_path);
         let q = auditor.query_dir_changed();
         assert!(!q.to_string(PostgresQueryBuilder).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn test_query_deleted_protects_found_and_absent_villa_itemfiles(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let reg = crate::tag::TagRegistry::with_standard();
+        let store = Store::open(dir.path().join("db"))?;
+        crate::indexing::Indexer::new(&store, &reg).initialize_tables()?;
+
+        // Prepare empty scan/live parquets
+        crate::indexing::scan::run_scan(
+            &store.conn,
+            &store.db_dir,
+            &store.itemfile_dir(),
+            &[],
+            &store.villa_dir_name(),
+            &store.temp_scan_path(),
+            &store.temp_live_path(),
+            &[],
+            &rustc_hash::FxHashMap::default(),
+            None,
+            false,
+        )?;
+
+        let fr_path = store.path_for_target(TargetTable::FileReferences);
+        let bt_path = store.path_for_target(TargetTable::BaseTags);
+        let fr_sql = format!(
+            "COPY (SELECT 10::BIGINT AS item_id, 0::BIGINT AS rank, \
+             gen_random_uuid() AS file_id, 1::BIGINT AS size, \
+             1::BIGINT AS mtime, false AS is_dir \
+             UNION ALL SELECT 11, 0, gen_random_uuid(), 1, 1, false \
+             UNION ALL SELECT 12, 0, gen_random_uuid(), 1, 1, false) \
+             TO '{}' (FORMAT PARQUET)",
+            fr_path.to_string_lossy()
+        );
+        store.conn.execute(&fr_sql, [])?;
+        let bt_sql = format!(
+            "COPY (SELECT 10::BIGINT AS item_id, 'itemfile'::VARCHAR AS type, \
+             '/home/itemfile/10.itemfile'::VARCHAR AS label_str, \
+             NULL::BIGINT AS label_int, NULL::DOUBLE AS label_double, \
+             NULL::BOOLEAN AS label_bool \
+             UNION ALL SELECT 11, 'itemfile', '/mnt/absent/.ttfm_villa/itemfile/11.itemfile', NULL, NULL, NULL \
+             UNION ALL SELECT 12, 'itemfile', '/home/itemfile/12.itemfile', NULL, NULL, NULL) \
+             TO '{}' (FORMAT PARQUET)",
+            bt_path.to_string_lossy()
+        );
+        store.conn.execute(&bt_sql, [])?;
+
+        let auditor = DiffAuditor::new(&store, &store.temp_scan_path());
+        // 10 is found on disk, 11 is in absent villa, 12 is missing from accessible dir
+        let deleted = auditor
+            .query_deleted(
+                &[PathBuf::from("/files")],
+                &[10],
+                &[PathBuf::from("/home/itemfile")],
+            )
+            .fetch_ids(&store.conn)?;
+        assert_eq!(deleted, vec![ItemId::Stored(12)]);
         Ok(())
     }
 }

@@ -6,7 +6,7 @@ use crate::query::parser::{self, PestQueryParser, Rule};
 use crate::response::Item;
 use crate::search::SearchOptions;
 use crate::tag::{self, TagRegistry};
-use crate::types::TagType;
+use crate::types::{TagType, TypedTag};
 use anyhow::{anyhow, bail, Result};
 use pest::iterators::{Pair, Pairs};
 use pest::Parser as _;
@@ -62,7 +62,7 @@ enum Unit {
 }
 
 #[derive(Debug, PartialEq)]
-enum Pattern {
+pub(super) enum Pattern {
     Glob { text: String, numbers: Vec<usize> },
     Literal(String),
 }
@@ -88,7 +88,10 @@ fn pattern_text(pair: &Pair<Rule>) -> Result<String> {
     Ok(pair.as_str().to_string())
 }
 
-fn build_pattern(pair: Pair<Rule>, next: &mut usize) -> Result<Pattern> {
+pub(super) fn build_pattern(
+    pair: Pair<Rule>,
+    next: &mut usize,
+) -> Result<Pattern> {
     if pair.as_rule() == Rule::number {
         return Ok(Pattern::Literal(pair.as_str().to_string()));
     }
@@ -99,17 +102,18 @@ fn build_pattern(pair: Pair<Rule>, next: &mut usize) -> Result<Pattern> {
 
 /// `tag_type`/`tag_label` の中身（quoted_string/identifier/number/unquoted_tag_string）
 /// を取り出す。両ルールとも choice が1つだけ子として現れる。
-fn leaf(pair: Pair<Rule>) -> Pair<Rule> {
+pub(super) fn leaf(pair: Pair<Rule>) -> Pair<Rule> {
     pair.into_inner().next().unwrap()
 }
 
 fn walk(
     pairs: Pairs<Rule>,
-    units: &mut Vec<Unit>,
+    units: &mut Vec<(usize, Unit)>,
     next: &mut usize,
     sink: &mut dyn WarningSink,
 ) -> Result<()> {
     for pair in pairs {
+        let start = pair.as_span().start();
         match pair.as_rule() {
             Rule::eval_expr => {
                 let s = pair.as_str();
@@ -123,7 +127,7 @@ fn walk(
                 let mut inner = pair.into_inner();
                 let ty = build_pattern(leaf(inner.next().unwrap()), next)?;
                 let label = build_pattern(leaf(inner.next().unwrap()), next)?;
-                units.push(Unit::Pair { ty, label });
+                units.push((start, Unit::Pair { ty, label }));
             }
             Rule::pattern_projection => {
                 return Err(
@@ -135,14 +139,14 @@ fn walk(
                     leaf(pair.into_inner().next().unwrap()),
                     next,
                 )?;
-                units.push(Unit::Type(ty));
+                units.push((start, Unit::Type(ty)));
             }
             Rule::quoted_string
             | Rule::unquoted_string
             | Rule::unquoted_tag_string
             | Rule::item_id_literal
             | Rule::number => {
-                units.push(Unit::Label(build_pattern(pair, next)?));
+                units.push((start, Unit::Label(build_pattern(pair, next)?)));
             }
             _ => walk(pair.into_inner(), units, next, sink)?,
         }
@@ -150,16 +154,24 @@ fn walk(
     Ok(())
 }
 
-fn collect_units(
+fn placed_units(
     search_query: &str,
     sink: &mut dyn WarningSink,
-) -> Result<(Vec<Unit>, usize)> {
+) -> Result<(Vec<(usize, Unit)>, usize)> {
     let pairs = PestQueryParser::parse(Rule::query, search_query)
         .map_err(|e| anyhow!("{e}"))?;
     let mut units = Vec::new();
     let mut next = 1usize;
     walk(pairs, &mut units, &mut next, sink)?;
     Ok((units, next - 1))
+}
+
+fn collect_units(
+    search_query: &str,
+    sink: &mut dyn WarningSink,
+) -> Result<(Vec<Unit>, usize)> {
+    let (units, total) = placed_units(search_query, sink)?;
+    Ok((units.into_iter().map(|(_, u)| u).collect(), total))
 }
 
 #[cfg(test)]
@@ -169,10 +181,16 @@ fn collect_units_nowarn(search_query: &str) -> Result<(Vec<Unit>, usize)> {
 }
 
 impl Pattern {
-    fn numbers(&self) -> &[usize] {
+    pub(super) fn numbers(&self) -> &[usize] {
         match self {
             Pattern::Glob { numbers, .. } => numbers,
             Pattern::Literal(_) => &[],
+        }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Pattern::Glob { text, .. } | Pattern::Literal(text) => text,
         }
     }
 }
@@ -191,7 +209,7 @@ impl Unit {
     }
 }
 
-fn braced_parts(q: &EditQuery) -> impl Iterator<Item = &str> {
+pub(super) fn braced_parts(q: &EditQuery) -> impl Iterator<Item = &str> {
     q.nodes.iter().flat_map(|n| {
         n.tag_type
             .parts
@@ -279,26 +297,55 @@ fn fit_label(
     }
 }
 
+pub(super) fn matched_types(
+    reg: &TagRegistry,
+    item: &Item,
+    ty: &Pattern,
+    label: &Pattern,
+) -> Vec<TagType> {
+    candidate_types(reg, item, ty)
+        .into_iter()
+        .filter(|t| !fit_label(reg, label, t, item).is_empty())
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 struct Binding(Vec<(usize, String)>);
 
+fn pair_hits(
+    reg: &TagRegistry,
+    item: &Item,
+    ty: &Pattern,
+    label: &Pattern,
+    types: Vec<TagType>,
+) -> Vec<Vec<String>> {
+    types
+        .into_iter()
+        .filter_map(|t| fit_type(ty, &t).map(|head| (t, head)))
+        .flat_map(|(t, head)| {
+            fit_label(reg, label, &t, item)
+                .into_iter()
+                .map(|tail| head.iter().cloned().chain(tail).collect())
+                .collect::<Vec<Vec<String>>>()
+        })
+        .collect()
+}
+
+fn bindings_of(unit: &Unit, raw: Vec<Vec<String>>) -> Vec<Binding> {
+    let numbers = unit.numbers();
+    if raw.is_empty() {
+        return vec![Binding(Vec::new())];
+    }
+    raw.into_iter()
+        .map(|values| Binding(numbers.iter().copied().zip(values).collect()))
+        .collect()
+}
+
 fn hits_for_unit(reg: &TagRegistry, item: &Item, unit: &Unit) -> Vec<Binding> {
     let raw: Vec<Vec<String>> = match unit {
-        Unit::Pair { ty, label } => candidate_types(reg, item, ty)
-            .into_iter()
-            .flat_map(|t| {
-                let head = fit_type(ty, &t).unwrap();
-                fit_label(reg, label, &t, item)
-                    .into_iter()
-                    .map(|tail| {
-                        head.iter()
-                            .cloned()
-                            .chain(tail)
-                            .collect::<Vec<String>>()
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect(),
+        Unit::Pair { ty, label } => {
+            pair_hits(reg, item, ty, label, candidate_types(reg, item, ty))
+        }
         Unit::Type(p) => candidate_types(reg, item, p)
             .into_iter()
             .filter_map(|t| fit_type(p, &t))
@@ -308,13 +355,7 @@ fn hits_for_unit(reg: &TagRegistry, item: &Item, unit: &Unit) -> Vec<Binding> {
             .flat_map(|t| fit_label(reg, p, &t, item))
             .collect(),
     };
-    let numbers = unit.numbers();
-    if raw.is_empty() {
-        return vec![Binding(Vec::new())];
-    }
-    raw.into_iter()
-        .map(|values| Binding(numbers.iter().copied().zip(values).collect()))
-        .collect()
+    bindings_of(unit, raw)
 }
 
 fn cartesian_bindings(axes: Vec<Vec<Binding>>) -> Vec<HashMap<usize, String>> {
@@ -367,7 +408,7 @@ fn has_unescaped_metachar(text: &str) -> bool {
 }
 
 // 捕捉値（Braced）は対象外。ユーザーが書いた Text だけを見る。
-fn reject_glob(parsed: &EditQuery) -> Result<()> {
+pub(super) fn reject_glob(parsed: &EditQuery) -> Result<()> {
     for node in &parsed.nodes {
         let leaves = std::iter::once(&node.tag_type).chain(node.label.iter());
         for leaf in leaves {
@@ -404,29 +445,28 @@ fn materialise(
     out
 }
 
-fn apply_captures(
-    item: &Item,
+fn is_axis(unit: &Unit, referenced: &HashSet<usize>) -> bool {
+    unit.numbers().iter().any(|n| referenced.contains(n))
+}
+
+fn expand(
     parsed: &EditQuery,
     units: &[Unit],
-    total: usize,
-    reg: &TagRegistry,
-) -> Result<EditQuery> {
-    let referenced = resolve_refs(parsed, total)?;
-    let axes: Vec<&Unit> = units
+    referenced: &HashSet<usize>,
+    hits: impl Fn(usize, &Unit) -> Vec<Binding>,
+) -> EditQuery {
+    let candidates: Vec<Vec<Binding>> = units
         .iter()
-        .filter(|u| u.numbers().iter().any(|n| referenced.contains(n)))
+        .enumerate()
+        .filter(|(_, u)| is_axis(u, referenced))
+        .map(|(i, u)| hits(i, u))
         .collect();
 
-    if axes.is_empty() {
-        return Ok(EditQuery {
+    if candidates.is_empty() {
+        return EditQuery {
             nodes: materialise(parsed, &HashMap::new()),
-        });
+        };
     }
-
-    let candidates: Vec<Vec<Binding>> = axes
-        .into_iter()
-        .map(|u| hits_for_unit(reg, item, u))
-        .collect();
 
     let mut out: Vec<EditQueryNode> = Vec::new();
     for bindings in cartesian_bindings(candidates) {
@@ -436,7 +476,77 @@ fn apply_captures(
             }
         }
     }
-    Ok(EditQuery { nodes: out })
+    EditQuery { nodes: out }
+}
+
+fn apply_captures(
+    item: &Item,
+    parsed: &EditQuery,
+    units: &[Unit],
+    total: usize,
+    reg: &TagRegistry,
+) -> Result<EditQuery> {
+    let referenced = resolve_refs(parsed, total)?;
+    Ok(expand(parsed, units, &referenced, |_, u| {
+        hits_for_unit(reg, item, u)
+    }))
+}
+
+pub(super) struct TargetCapture {
+    units: Vec<Unit>,
+    total: usize,
+    target: usize,
+}
+
+impl TargetCapture {
+    pub(super) fn new(search_query: &str, target_start: usize) -> Result<Self> {
+        let mut discard: Vec<crate::query::error::Warning> = Vec::new();
+        let (placed, total) = placed_units(search_query, &mut discard)?;
+        let target = placed
+            .iter()
+            .position(|(start, u)| {
+                *start == target_start && matches!(u, Unit::Pair { .. })
+            })
+            .ok_or_else(|| {
+                anyhow!("no TypedTag at {target_start} in '{search_query}'")
+            })?;
+        Ok(Self {
+            units: placed.into_iter().map(|(_, u)| u).collect(),
+            total,
+            target,
+        })
+    }
+
+    pub(super) fn new_from(
+        &self,
+        reg: &TagRegistry,
+        item: &Item,
+        parsed: &EditQuery,
+        tag: &TypedTag,
+    ) -> Result<Option<EditQuery>> {
+        let referenced = resolve_refs(parsed, self.total)?;
+        let target = &self.units[self.target];
+        let Unit::Pair { ty, label } = target else {
+            unreachable!("TargetCapture::new keeps only a Pair as the target")
+        };
+        if !is_axis(target, &referenced) {
+            return Ok(None);
+        }
+        let mut pinned = item.clone();
+        pinned.tags.entries.retain(|e| {
+            e.typed_tag.tag_type() != tag.tag_type() || e.typed_tag == *tag
+        });
+        Ok(Some(expand(parsed, &self.units, &referenced, |i, u| {
+            if i == self.target {
+                bindings_of(
+                    u,
+                    pair_hits(reg, &pinned, ty, label, vec![tag.tag_type()]),
+                )
+            } else {
+                hits_for_unit(reg, item, u)
+            }
+        })))
+    }
 }
 
 #[cfg(test)]
@@ -973,6 +1083,55 @@ mod tests {
         let out = apply_captures(&item, &parsed, &units, total, &reg).unwrap();
         assert_eq!(out.nodes.len(), 1);
         assert_eq!(out.nodes[0].label.as_ref().unwrap().value(), "*b");
+    }
+
+    fn new_from(
+        old: &str,
+        start: usize,
+        new: &str,
+        tag: TypedTag,
+    ) -> Option<Vec<String>> {
+        let item = item_with(vec![
+            TypedTag::new("project", "A"),
+            TypedTag::new("project", "B"),
+            TypedTag::new("status", "x"),
+            TypedTag::new("status", "y"),
+        ]);
+        TargetCapture::new(old, start)
+            .unwrap()
+            .new_from(&reg(), &item, &edit_query(new), &tag)
+            .unwrap()
+            .map(|q| q.nodes.iter().map(|n| n.to_string()).collect())
+    }
+
+    #[test]
+    fn new_from_a_target_label_uses_only_that_label() {
+        assert_eq!(
+            new_from("project:*", 0, "name:{1}", TypedTag::new("project", "B")),
+            Some(vec!["name:B".to_string()])
+        );
+        assert_eq!(
+            new_from(
+                "status:* & project:*",
+                11,
+                "name:{2}-{1}",
+                TypedTag::new("project", "A")
+            ),
+            Some(vec!["name:A-x".to_string(), "name:A-y".to_string()])
+        );
+    }
+
+    #[test]
+    fn new_without_the_target_captures_is_not_tied_to_a_label() {
+        assert_eq!(
+            new_from(
+                "status:* & project:A",
+                11,
+                "name:{1}",
+                TypedTag::new("project", "A")
+            ),
+            None
+        );
     }
 
     #[test]

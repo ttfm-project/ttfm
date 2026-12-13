@@ -790,7 +790,8 @@ fn untag_user_name_by_label_restores_filename() -> anyhow::Result<()> {
     let (store, registry, _dir) = setup();
     tag(&store, &registry, "filename:foo.txt", "name:renamed_foo")?;
 
-    let resp = untag(&store, &registry, "filename:foo.txt", "name:renamed_foo")?;
+    let resp =
+        untag(&store, &registry, "filename:foo.txt", "name:renamed_foo")?;
 
     assert_eq!(resp.deleted, 1);
     assert!(!resp.has_skipped);

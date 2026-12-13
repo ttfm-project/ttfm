@@ -910,15 +910,16 @@ mod tests {
         .unwrap();
         let results = Fetcher::new(&resolver, &conn).fetch(100, 0).unwrap();
 
-        let item = |id| {
-            results.iter().find(|r| r.id == ItemId::Stored(id)).unwrap()
-        };
+        let item =
+            |id| results.iter().find(|r| r.id == ItemId::Stored(id)).unwrap();
         let name_tags = |id| {
             item(id)
                 .tags
                 .entries
                 .iter()
-                .filter(|e| e.typed_tag.tag_type() == TagType::Base(SType::Name))
+                .filter(|e| {
+                    e.typed_tag.tag_type() == TagType::Base(SType::Name)
+                })
                 .map(|e| e.typed_tag.as_str())
                 .collect::<Vec<_>>()
         };

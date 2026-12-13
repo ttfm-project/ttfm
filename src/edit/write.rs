@@ -18,6 +18,21 @@ pub enum WriteAction {
     },
 }
 
+impl WriteAction {
+    pub(crate) fn replaced_tags(
+        &self,
+    ) -> impl Iterator<Item = (ItemId, &TypedTag)> {
+        let (item, ops) = match self {
+            WriteAction::Add { item, tags } => (*item, tags.as_slice()),
+            WriteAction::Delete { item, .. } => (*item, &[][..]),
+        };
+        ops.iter().filter_map(move |op| match op {
+            TagOp::Replace(t) => Some((item, t)),
+            TagOp::Append(_) => None,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TagOp {
     Append(TypedTag),
@@ -189,6 +204,38 @@ fn write_file_and_removed_ranks_set(
     Ok(())
 }
 
+fn count_changes(actions: &[WriteAction]) -> (usize, usize) {
+    use std::collections::HashSet;
+    let mut updated = 0;
+    let mut removed_tags = 0;
+    let mut removed_types: HashSet<(ItemId, &TagType)> = HashSet::new();
+    for action in actions {
+        match action {
+            WriteAction::Add { tags, .. } => updated += tags.len(),
+            WriteAction::Delete { item, tags } => {
+                for target in tags {
+                    match target {
+                        DeleteTarget::Tag(_) => removed_tags += 1,
+                        DeleteTarget::Type(t) => {
+                            removed_types.insert((*item, t));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let replaced: HashSet<(ItemId, TagType)> = actions
+        .iter()
+        .flat_map(WriteAction::replaced_tags)
+        .map(|(item, t)| (item, t.tag_type()))
+        .collect();
+    let removed_values = removed_types
+        .into_iter()
+        .filter(|(item, t)| !replaced.contains(&(*item, (*t).clone())))
+        .count();
+    (updated, removed_tags + removed_values)
+}
+
 // ──────────────────────────────────────────────
 // 公開 API
 // ──────────────────────────────────────────────
@@ -227,28 +274,7 @@ pub fn write(
     let (item_ranks, file_ranks) = resolve_target_ranks(registry, &resolved);
 
     // 3. カウント
-    let (updated, deleted) = {
-        let mut add: std::collections::HashMap<i64, usize> =
-            std::collections::HashMap::new();
-        let mut del: std::collections::HashMap<i64, usize> =
-            std::collections::HashMap::new();
-        for action in &resolved {
-            match action {
-                WriteAction::Add { item, tags } => {
-                    *add.entry(item.as_i64()).or_default() += tags.len()
-                }
-                WriteAction::Delete { item, tags } => {
-                    *del.entry(item.as_i64()).or_default() += tags.len()
-                }
-            }
-        }
-        let u: usize = add.values().sum::<usize>();
-        let d: usize = del
-            .iter()
-            .map(|(id, &n)| n.saturating_sub(*add.get(id).unwrap_or(&0)))
-            .sum();
-        (u, d)
-    };
+    let (updated, deleted) = count_changes(&resolved);
 
     // 4. 変更を収集
     type IrInsertRow = (i64, Option<i64>, Option<String>, String, String);
@@ -588,6 +614,25 @@ pub(super) fn existing_item_ids(
 // カスケード削除（File-origin）
 // ──────────────────────────────────────────────
 
+pub(crate) fn cascade_delete_file_tables(
+    store: &Store,
+    item_ids: &[ItemId],
+) -> Result<()> {
+    if item_ids.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = item_ids.iter().map(|id| id.as_i64()).collect();
+    for target in [
+        TargetTable::FileReferences,
+        TargetTable::Locations,
+        TargetTable::TagsByLocation,
+        TargetTable::BaseTags,
+    ] {
+        cascade_delete_from(store, target, &ids)?;
+    }
+    Ok(())
+}
+
 fn cascade_delete_from(
     store: &Store,
     target: TargetTable,
@@ -611,6 +656,69 @@ mod tests {
     use super::*;
     use crate::tag::TagRegistry;
     use crate::types::{SType, TagType};
+
+    fn add(id: i64, ops: Vec<TagOp>) -> WriteAction {
+        WriteAction::Add {
+            item: ItemId::Stored(id),
+            tags: ops,
+        }
+    }
+
+    fn del(id: i64, targets: Vec<DeleteTarget>) -> WriteAction {
+        WriteAction::Delete {
+            item: ItemId::Stored(id),
+            tags: targets,
+        }
+    }
+
+    #[test]
+    fn replaced_single_values_count_as_updates_only() {
+        let actions = [
+            del(1, vec![DeleteTarget::Type(TagType::from("name"))]),
+            add(1, vec![TagOp::Replace(TypedTag::new("name", "foo"))]),
+        ];
+        assert_eq!(count_changes(&actions), (1, 0));
+    }
+
+    #[test]
+    fn removed_tags_count_even_beside_additions() {
+        let actions = [
+            add(1, vec![TagOp::Append(TypedTag::new("status", "A"))]),
+            del(1, vec![DeleteTarget::Tag(TypedTag::new("project", "A"))]),
+            add(2, vec![TagOp::Replace(TypedTag::new("name", "foo"))]),
+            del(
+                2,
+                vec![
+                    DeleteTarget::Type(TagType::from("name")),
+                    DeleteTarget::Tag(TypedTag::new("project", "A")),
+                ],
+            ),
+        ];
+        assert_eq!(count_changes(&actions), (2, 2));
+    }
+
+    #[test]
+    fn a_type_replaced_once_counts_once_however_many_times_it_was_cleared() {
+        let actions = [
+            del(1, vec![DeleteTarget::Type(TagType::from("name"))]),
+            del(1, vec![DeleteTarget::Type(TagType::from("name"))]),
+            add(1, vec![TagOp::Replace(TypedTag::new("name", "A"))]),
+            del(1, vec![DeleteTarget::Tag(TypedTag::new("project", "A"))]),
+        ];
+        assert_eq!(count_changes(&actions), (1, 1));
+    }
+
+    #[test]
+    fn removed_types_without_additions_count_as_deletions() {
+        let actions = [del(
+            1,
+            vec![
+                DeleteTarget::Type(TagType::from("project")),
+                DeleteTarget::Type(SType::ItemId.into()),
+            ],
+        )];
+        assert_eq!(count_changes(&actions), (0, 2));
+    }
 
     #[test]
     fn write_action_variants_are_constructible() {
@@ -929,6 +1037,69 @@ mod tests {
         let labels = partition_labels(&store, "project");
         assert!(!labels.contains(&"orphan".to_string()), "{labels:?}");
     }
+
+    #[test]
+    fn test_cascade_delete_file_tables_keeps_user_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TagRegistry::with_standard();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        crate::indexing::Indexer::new(&store, &registry)
+            .initialize_tables()
+            .unwrap();
+        let id = Origin::File.block_lo() + 1;
+        write(
+            &store,
+            &registry,
+            vec![WriteAction::Add {
+                item: ItemId::Stored(id),
+                tags: vec![TagOp::Append(TypedTag::new("memo", "keep"))],
+            }],
+            None,
+        )
+        .unwrap();
+        let bt_p = store.path_for_target(TargetTable::BaseTags);
+        store
+            .conn
+            .execute(
+                &format!(
+                    "COPY (SELECT {}::BIGINT AS item_id, 'itemfile'::VARCHAR AS type, \
+                     '/tmp/1.itemfile'::VARCHAR AS label_str, \
+                     NULL::BIGINT AS label_int, NULL::DOUBLE AS label_double, \
+                     NULL::BOOLEAN AS label_bool) TO '{}' (FORMAT PARQUET)",
+                    id,
+                    bt_p.to_string_lossy()
+                ),
+                [],
+            )
+            .unwrap();
+
+        cascade_delete_file_tables(&store, &[ItemId::Stored(id)]).unwrap();
+        let bt_cnt: i64 = store
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM read_parquet('{}')",
+                    bt_p.to_string_lossy()
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bt_cnt, 0);
+        let ut_p = store.path_for_target(TargetTable::UserTags);
+        let ut_cnt: i64 = store
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT count(*) FROM read_parquet('{}')",
+                    ut_p.to_string_lossy()
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ut_cnt, 1);
+    }
 }
 
 pub(crate) fn collect_types_for_items(
@@ -1162,7 +1333,7 @@ fn extract_cascade_item_ids(actions: &[WriteAction]) -> Vec<ItemId> {
     ids
 }
 
-fn sync_tags_partitions(
+pub(crate) fn sync_tags_partitions(
     store: &Store,
     registry: &crate::tag::TagRegistry,
     modified_types: &rustc_hash::FxHashSet<String>,

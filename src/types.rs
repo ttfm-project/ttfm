@@ -1792,6 +1792,7 @@ pub enum SType {
     RemovedFileSize,
     RemovedFileMtime,
     RemovedFileIsDir,
+    Itemfile,
 }
 
 impl SType {
@@ -1846,6 +1847,7 @@ impl SType {
             Self::RemovedFileSize => "removed_file_size",
             Self::RemovedFileMtime => "removed_file_mtime",
             Self::RemovedFileIsDir => "removed_file_is_dir",
+            Self::Itemfile => "itemfile",
         }
     }
 
@@ -1909,6 +1911,7 @@ impl std::str::FromStr for SType {
             "removed_file_size" => Ok(Self::RemovedFileSize),
             "removed_file_mtime" => Ok(Self::RemovedFileMtime),
             "removed_file_is_dir" => Ok(Self::RemovedFileIsDir),
+            "itemfile" => Ok(Self::Itemfile),
             _ => Err(format!("Unknown SType: {}", s)),
         }
     }
@@ -1917,6 +1920,12 @@ impl std::str::FromStr for SType {
 #[cfg(test)]
 mod tests_types {
     use super::*;
+
+    #[test]
+    fn test_stype_itemfile_roundtrip() {
+        assert_eq!(SType::Itemfile.as_str(), "itemfile");
+        assert_eq!("itemfile".parse::<SType>().unwrap(), SType::Itemfile);
+    }
 
     #[test]
     fn test_date_time_utc_epoch_to_local_epoch_matches_chrono_local() {

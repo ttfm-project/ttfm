@@ -284,7 +284,7 @@ fn path_edit_onto_an_existing_file_aborts_without_moving() {
 }
 
 #[test]
-fn path_untag_deletes_the_file_and_keeps_the_tagged_item_as_removed_file() {
+fn path_untag_houses_the_file_in_itemfile_and_keeps_the_tagged_item() {
     let (store, registry, _d, root) = setup(&["a.txt"]);
     run(
         &store,
@@ -308,6 +308,7 @@ fn path_untag_deletes_the_file_and_keeps_the_tagged_item_as_removed_file() {
     assert!(!root.join("a.txt").exists());
     assert!(find(&store, &registry, "filename:a.txt").is_empty());
     assert_eq!(ids(find(&store, &registry, "project:A")), vec![id]);
+    assert_eq!(ids(find(&store, &registry, "itemfile:*")), vec![id]);
 }
 
 #[test]
@@ -346,21 +347,26 @@ fn path_untag_with_a_label_deletes_only_that_link() {
 }
 
 #[test]
-fn path_untag_without_a_label_deletes_every_link() {
+fn path_untag_without_a_label_houses_every_link() {
     let (store, registry, _d, root) = setup(&["a.txt"]);
     std::fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
     reindex(&store, &registry, &root);
-    let resp = run(
+    let resp = edit(
         &store,
         &registry,
         "filename:a.txt",
-        "path:",
+        Some("path:"),
         QueryType::Untag,
+        None,
+        WriteOptions::noconfirm()
+            .on_conflict(ttfm::config::ConflictPolicy::First),
+        &mut Vec::new(),
     )
     .unwrap();
-    assert_eq!(resp.fs_ops, 2);
+    assert_eq!(resp.fs_ops, 1);
     assert!(!root.join("a.txt").exists() && !root.join("b.txt").exists());
     assert!(find(&store, &registry, "filename:a.txt").is_empty());
+    assert_eq!(find(&store, &registry, "itemfile:*").len(), 1);
 }
 
 #[test]
@@ -406,7 +412,7 @@ fn path_untag_of_a_symlink_keeps_the_link_target() {
 }
 
 #[test]
-fn path_untag_without_a_label_deletes_a_symlink_and_its_target() {
+fn path_untag_without_a_label_unlinks_symlink_and_houses_target() {
     let (store, registry, _d, root) = setup(&["t/target.txt"]);
     std::os::unix::fs::symlink(
         root.join("t/target.txt"),
@@ -422,21 +428,32 @@ fn path_untag_without_a_label_deletes_a_symlink_and_its_target() {
         QueryType::Untag,
     )
     .unwrap();
-    assert_eq!(resp.fs_ops, 2);
+    assert_eq!(resp.fs_ops, 1);
     assert!(root.join("link.txt").symlink_metadata().is_err());
     assert!(!root.join("t/target.txt").exists());
+    assert_eq!(find(&store, &registry, "itemfile:*").len(), 1);
 }
 
 #[test]
-fn path_untag_deletes_an_empty_directory() {
+fn path_untag_on_directory_errors_while_item_id_deletes_empty_dir() {
     let (store, registry, _d, root) = setup(&["a.txt"]);
     std::fs::create_dir(root.join("empty")).unwrap();
     reindex(&store, &registry, &root);
-    let resp = run(
+    assert!(run(
         &store,
         &registry,
         &path_q(&root.join("empty")),
         "path:",
+        QueryType::Untag,
+    )
+    .is_err());
+    assert!(root.join("empty").exists());
+
+    let resp = run(
+        &store,
+        &registry,
+        &path_q(&root.join("empty")),
+        "item_id:",
         QueryType::Untag,
     )
     .unwrap();
@@ -445,28 +462,17 @@ fn path_untag_deletes_an_empty_directory() {
 }
 
 #[test]
-fn path_untag_of_a_non_empty_directory_aborts_without_deleting() {
+fn item_id_untag_of_a_non_empty_directory_aborts_non_interactively() {
     let (store, registry, _d, root) = setup(&["d/c.txt", "a.txt"]);
     let q = format!("{} | filename:a.txt", path_q(&root.join("d")));
     let err =
-        run(&store, &registry, &q, "path:", QueryType::Untag).unwrap_err();
+        run(&store, &registry, &q, "item_id:", QueryType::Untag).unwrap_err();
     assert!(err.to_string().contains("not empty"));
     assert!(root.join("d/c.txt").exists() && root.join("a.txt").exists());
 }
 
 #[test]
-fn path_untag_of_a_directory_with_all_its_contents_deletes_them_all() {
-    let (store, registry, _d, root) = setup(&["d/c.txt", "d/e/f.txt"]);
-    let d = root.join("d");
-    let q = format!("{} | {}/*", path_q(&d), path_q(&d));
-    let resp = run(&store, &registry, &q, "path:", QueryType::Untag).unwrap();
-    assert_eq!(resp.fs_ops, 4);
-    assert!(!d.exists());
-    assert!(find(&store, &registry, "filename:f.txt").is_empty());
-}
-
-#[test]
-fn path_untag_of_an_indexing_directory_leaves_its_parent_unindexed() {
+fn item_id_untag_of_an_indexing_directory_leaves_its_parent_unindexed() {
     let (store, registry, _d, root) = setup(&["a.txt"]);
     run(
         &store,
@@ -479,9 +485,23 @@ fn path_untag_of_an_indexing_directory_leaves_its_parent_unindexed() {
     let sibling = root.parent().unwrap().join("sibling");
     std::fs::create_dir(&sibling).unwrap();
     std::fs::write(sibling.join("s.txt"), "s").unwrap();
-    let q = format!("{} | {}/*", path_q(&root), path_q(&root));
-    let resp = run(&store, &registry, &q, "path:", QueryType::Untag).unwrap();
-    assert_eq!(resp.fs_ops, 2);
+    run(
+        &store,
+        &registry,
+        "filename:a.txt",
+        "path:",
+        QueryType::Untag,
+    )
+    .unwrap();
+    let resp = run(
+        &store,
+        &registry,
+        &path_q(&root),
+        "item_id:",
+        QueryType::Untag,
+    )
+    .unwrap();
+    assert_eq!(resp.fs_ops, 1);
     assert!(!root.exists());
     assert!(find(&store, &registry, "filename:s.txt").is_empty());
     assert!(find(&store, &registry, "filename:a.txt").is_empty());

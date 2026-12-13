@@ -49,7 +49,7 @@ impl EditQueryLeaf {
     }
 }
 
-fn drop_glob_escapes(s: &str) -> String {
+pub(super) fn drop_glob_escapes(s: &str) -> String {
     let mut result = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

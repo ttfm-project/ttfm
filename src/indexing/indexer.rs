@@ -49,6 +49,14 @@ pub struct TaggingResult {
     pub location_tags: Vec<TagRow>,
     pub scan_hash: ScanHash,
     pub basename_scan_hash: ScanHash,
+    pub is_itemfile: bool,
+}
+
+struct ItemfileScan {
+    accessible_dirs: Vec<PathBuf>,
+    found_ids: Vec<i64>,
+    to_process: Vec<(ItemId, PathBuf)>,
+    max_id: Option<i64>,
 }
 
 pub struct DynamicRow {
@@ -131,11 +139,37 @@ impl<'a> Indexer<'a> {
     where
         P: AsRef<Path>,
     {
+        self.run_with_gone_and_itemfiles(
+            roots,
+            gone,
+            true,
+            on_progress,
+            dry_run,
+        )
+    }
+
+    pub(crate) fn sync_itemfiles(&self) -> Result<usize> {
+        self.run_with_gone_and_itemfiles::<&Path>(&[], &[], true, None, false)
+    }
+
+    pub(crate) fn run_with_gone_and_itemfiles<P>(
+        &self,
+        roots: &[P],
+        gone: &[PathBuf],
+        sync_itemfiles: bool,
+        on_progress: Option<&(dyn Fn(IndexProgress) + Sync + Send)>,
+        dry_run: bool,
+    ) -> Result<usize>
+    where
+        P: AsRef<Path>,
+    {
         let roots = normalize_roots(roots, gone)?;
-        if roots.is_empty() {
+        if roots.is_empty() && !sync_itemfiles {
             return Ok(0);
         }
 
+        let villas = self.store.try_villa_paths()?;
+        let self_villa_name = self.store.villa_dir_name();
         // 既存のハッシュをロード
         let cache = self.load_metadata_cache()?;
 
@@ -143,6 +177,9 @@ impl<'a> Indexer<'a> {
         let count = scan::run_scan(
             &self.store.conn,
             &self.store.db_dir,
+            &self.store.itemfile_dir(),
+            &villas,
+            &self_villa_name,
             &self.store.temp_scan_path(),
             &self.store.temp_live_path(),
             &roots,
@@ -150,9 +187,19 @@ impl<'a> Indexer<'a> {
             on_progress,
             dry_run,
         )?;
+        let itemfile_scan = if sync_itemfiles {
+            self.scan_itemfiles(&villas)?
+        } else {
+            ItemfileScan {
+                accessible_dirs: Vec::new(),
+                found_ids: Vec::new(),
+                to_process: Vec::new(),
+                max_id: None,
+            }
+        };
 
         if dry_run {
-            return Ok(count);
+            return Ok(count + itemfile_scan.found_ids.len());
         }
 
         crate::search::clear_cache(&self.store.db_dir);
@@ -161,16 +208,33 @@ impl<'a> Indexer<'a> {
         if let Some(on_p) = on_progress {
             on_p(IndexProgress::Diffing);
         }
-        let diff = diff::run_diff(&self.store.conn, &self.store, &roots)?;
+        let diff = diff::run_diff(
+            &self.store.conn,
+            &self.store,
+            &roots,
+            &itemfile_scan.found_ids,
+            &itemfile_scan.accessible_dirs,
+        )?;
 
         // 3. Triage Phase
-        let (results, dir_changed_results) = triage::run_triage(
+        let existing_modified_ids: Vec<ItemId> = diff
+            .to_process
+            .iter()
+            .filter_map(|(id, _)| *id)
+            .chain(itemfile_scan.to_process.iter().map(|(id, _)| *id))
+            .collect();
+        let (mut results, dir_changed_results) = triage::run_triage(
             &self.store,
             self.registry,
             diff.to_process,
             diff.dir_changed,
+            itemfile_scan.max_id,
             on_progress,
         )?;
+        if !itemfile_scan.to_process.is_empty() {
+            let triager = triage::ItemTriager::new(self.registry);
+            results.extend(triager.triage_itemfiles(itemfile_scan.to_process)?);
+        }
 
         // 4. Merge Phase
         if let Some(on_p) = on_progress {
@@ -198,14 +262,16 @@ impl<'a> Indexer<'a> {
                 modified_types.insert(t.tag_type.clone());
             }
         }
-        if !diff.deleted_ids.is_empty() {
-            let del_types = crate::edit::write::collect_types_for_items(
+        let mut old_type_ids = diff.deleted_ids.clone();
+        old_type_ids.extend(existing_modified_ids);
+        if !old_type_ids.is_empty() {
+            let prev_types = crate::edit::write::collect_types_for_items(
                 &self.store.conn,
                 &self.store,
                 self.registry,
-                &diff.deleted_ids,
+                &old_type_ids,
             )?;
-            modified_types.extend(del_types);
+            modified_types.extend(prev_types);
         }
         if !gone.is_empty() {
             modified_types.extend(self.registry.location_tag_types());
@@ -253,7 +319,177 @@ impl<'a> Indexer<'a> {
             std::fs::File::create(&complete_path)?;
         }
 
-        Ok(count)
+        Ok(count + itemfile_scan.found_ids.len())
+    }
+
+    fn scan_itemfiles(&self, villas: &[PathBuf]) -> Result<ItemfileScan> {
+        use crate::util::SafeMetadata;
+        use path_slash::PathExt as _;
+
+        let home_if = self.store.itemfile_dir();
+        let db_hash = self.store.db_created_hash()?;
+        let scanned = crate::itemfile::scan_accessible_itemfiles(
+            &home_if, villas, &db_hash,
+        )?;
+        for (villa, gen_hash) in &scanned.stale_generations {
+            eprintln!(
+                "Warning: stale Villa generation '{}' found in '{}'; \
+                 run `ttfm clear --all {}` to remove it.",
+                gen_hash,
+                villa.display(),
+                gen_hash
+            );
+        }
+        for bad in &scanned.invalid_dirs {
+            eprintln!(
+                "Warning: skipping invalid itemfile directory {:?}; \
+                 expected a single regular file.",
+                bad
+            );
+        }
+        let mut accessible_dirs = scanned.accessible_dirs;
+        let home_canon = home_if.canonicalize().unwrap_or(home_if.clone());
+        if !accessible_dirs.contains(&home_if)
+            && !accessible_dirs.contains(&home_canon)
+        {
+            accessible_dirs.push(home_canon);
+        }
+
+        let disk_items = scanned.items;
+        let db_state = self.load_itemfile_db_state()?;
+        let live_locs = self.load_live_location_paths()?;
+
+        let mut seen_ids: FxHashMap<i64, PathBuf> = FxHashMap::default();
+        let mut found_ids = Vec::with_capacity(disk_items.len());
+        let mut to_process = Vec::new();
+        let mut max_id = None::<i64>;
+
+        for (id, path) in disk_items {
+            max_id = Some(max_id.map_or(id, |m| m.max(id)));
+            if let Some(prev) = seen_ids.get(&id) {
+                eprintln!(
+                    "Warning: duplicate itemfile id {id} at {:?} \
+                     (already seen at {:?}); skipping",
+                    path, prev
+                );
+                continue;
+            }
+            if Self::has_live_regular_file_conflict(&live_locs, id) {
+                eprintln!(
+                    "Warning: itemfile {:?} collides with live regular file \
+                     for item_id {id}; skipping",
+                    path
+                );
+                continue;
+            }
+            seen_ids.insert(id, path.clone());
+            found_ids.push(id);
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => SafeMetadata::new(&m),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => SafeMetadata::recovered(),
+            };
+            let path_str = path.to_slash_lossy().to_string();
+            let size = meta.len();
+            let mtime = meta.modified();
+            let unchanged = db_state.get(&id).is_some_and(|(p, s, m)| {
+                *p == path_str && *s == size && *m == mtime
+            });
+            if !unchanged {
+                to_process.push((ItemId::Stored(id), path));
+            }
+        }
+
+        Ok(ItemfileScan {
+            accessible_dirs,
+            found_ids,
+            to_process,
+            max_id,
+        })
+    }
+
+    fn load_live_location_paths(&self) -> Result<FxHashMap<i64, Vec<String>>> {
+        let locs_path = self.store.path_for_target(TargetTable::Locations);
+        if !locs_path.exists() {
+            return Ok(FxHashMap::default());
+        }
+        let sql = Query::select()
+            .columns([Col::ItemId, Col::Path])
+            .from_subquery(
+                util::parquet_query(&locs_path.to_string_lossy()),
+                Tbl::Locations,
+            )
+            .to_string(PostgresQueryBuilder);
+        let mut stmt = self.store.conn.prepare(&sql)?;
+        let mut map: FxHashMap<i64, Vec<String>> = FxHashMap::default();
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, p) = row?;
+            map.entry(id).or_default().push(p);
+        }
+        Ok(map)
+    }
+
+    fn has_live_regular_file_conflict(
+        live_locs: &FxHashMap<i64, Vec<String>>,
+        id: i64,
+    ) -> bool {
+        let Some(paths) = live_locs.get(&id) else {
+            return false;
+        };
+        paths.iter().any(|p| {
+            std::fs::symlink_metadata(std::path::Path::new(p))
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(false)
+        })
+    }
+
+    fn load_itemfile_db_state(
+        &self,
+    ) -> Result<FxHashMap<i64, (String, i64, i64)>> {
+        let fr_path = self.store.path_for_target(TargetTable::FileReferences);
+        let bt_path = self.store.path_for_target(TargetTable::BaseTags);
+        if !fr_path.exists() || !bt_path.exists() {
+            return Ok(FxHashMap::default());
+        }
+
+        let sql = Query::select()
+            .column((Tbl::FileReferences, Col::ItemId))
+            .column((Tbl::BaseTags, Col::LabelStr))
+            .column((Tbl::FileReferences, Col::Size))
+            .column((Tbl::FileReferences, Col::Mtime))
+            .from_subquery(
+                util::parquet_query(&fr_path.to_string_lossy()),
+                Tbl::FileReferences,
+            )
+            .join_subquery(
+                sea_query::JoinType::InnerJoin,
+                util::parquet_query(&bt_path.to_string_lossy()),
+                Tbl::BaseTags,
+                Expr::col((Tbl::FileReferences, Col::ItemId))
+                    .equals((Tbl::BaseTags, Col::ItemId)),
+            )
+            .and_where(Expr::col((Tbl::BaseTags, Col::Type)).eq("itemfile"))
+            .to_string(PostgresQueryBuilder);
+
+        let mut stmt = self.store.conn.prepare(&sql)?;
+        let mut map = FxHashMap::default();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            if let (id, Some(p), size, mtime) = row {
+                map.insert(id, (p, size, mtime));
+            }
+        }
+        Ok(map)
     }
 
     pub fn run_single<P>(
@@ -990,6 +1226,161 @@ mod tests {
         assert!(captured
             .iter()
             .any(|e| matches!(e, IndexProgress::Scanning { .. })));
+    }
+
+    #[test]
+    fn test_sync_itemfiles_preserves_item_id_after_clear() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join(".ttfm");
+        let if_dir = home.join("itemfile");
+        std::fs::create_dir_all(&if_dir).unwrap();
+        let reserved_id = crate::types::Origin::File.block_lo() + 5;
+        let slot_dir = if_dir.join(reserved_id.to_string());
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let if_path = slot_dir.join("restored.txt");
+        std::fs::write(&if_path, "itemfile body").unwrap();
+
+        let files = base.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("new.txt"), "new").unwrap();
+
+        let registry = TagRegistry::with_standard();
+        let store = Store::open(home.join("db")).unwrap();
+        let indexer = Indexer::new(&store, &registry);
+        indexer.initialize_tables().unwrap();
+        indexer.run(&[&files], None, false).unwrap();
+
+        let found_if = crate::search::search_nowarn(
+            &store,
+            &registry,
+            "itemfile:*",
+            crate::SearchOptions::default(),
+        )
+        .unwrap()
+        .results;
+        assert_eq!(found_if.len(), 1);
+        assert_eq!(found_if[0].id, ItemId::Stored(reserved_id));
+
+        let found_by_name = crate::search::search_nowarn(
+            &store,
+            &registry,
+            "name:restored.txt",
+            crate::SearchOptions::default(),
+        )
+        .unwrap()
+        .results;
+        assert_eq!(found_by_name.len(), 1);
+        assert_eq!(found_by_name[0].id, ItemId::Stored(reserved_id));
+
+        let found_new = crate::search::search_nowarn(
+            &store,
+            &registry,
+            "filename:new.txt",
+            crate::SearchOptions::default(),
+        )
+        .unwrap()
+        .results;
+        assert_eq!(found_new.len(), 1);
+        assert_ne!(found_new[0].id, ItemId::Stored(reserved_id));
+    }
+
+    #[test]
+    fn test_indexer_skips_duplicate_and_colliding_itemfiles_and_dry_run_count()
+    {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let home = base.join(".ttfm");
+        let if_dir = home.join("itemfile");
+        let custom_villa = base.join("villa1");
+        std::fs::create_dir_all(&if_dir).unwrap();
+        crate::config::Config::register_villa_path(
+            &home.join("ttfm.toml"),
+            &custom_villa,
+        )
+        .unwrap();
+
+        let files = base.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("live.txt"), "live").unwrap();
+
+        let registry = TagRegistry::with_standard();
+        let store = Store::open(home.join("db")).unwrap();
+        let db_hash = store.db_created_hash().unwrap();
+        std::fs::create_dir_all(custom_villa.join(&db_hash).join("itemfile"))
+            .unwrap();
+        let indexer = Indexer::new(&store, &registry);
+        indexer.initialize_tables().unwrap();
+        indexer.run(&[&files], None, false).unwrap();
+
+        let live_id = crate::search::search_nowarn(
+            &store,
+            &registry,
+            "filename:live.txt",
+            crate::SearchOptions::default(),
+        )
+        .unwrap()
+        .results[0]
+            .id;
+
+        // Place colliding itemfile with same id as live.txt, and duplicate valid itemfiles
+        let valid_id = crate::types::Origin::File.block_lo() + 99;
+        let collide_slot = if_dir.join(live_id.as_i64().to_string());
+        let valid_slot = if_dir.join(valid_id.to_string());
+        let dup_slot = custom_villa
+            .join(&db_hash)
+            .join(format!("itemfile/{valid_id}"));
+        std::fs::create_dir_all(&collide_slot).unwrap();
+        std::fs::create_dir_all(&valid_slot).unwrap();
+        std::fs::create_dir_all(&dup_slot).unwrap();
+        std::fs::write(collide_slot.join("live.txt"), "collide").unwrap();
+        std::fs::write(valid_slot.join("v1.txt"), "v1").unwrap();
+        std::fs::write(dup_slot.join("dup.txt"), "dup").unwrap();
+
+        let dry_count = indexer.run(&[&files], None, true).unwrap();
+        let real_count = indexer.run(&[&files], None, false).unwrap();
+        assert_eq!(real_count, dry_count);
+
+        // live.txt must still exist as a regular file, and only one valid itemfile loaded
+        assert_eq!(
+            crate::search::search_nowarn(
+                &store,
+                &registry,
+                "filename:live.txt",
+                crate::SearchOptions::default(),
+            )
+            .unwrap()
+            .results
+            .len(),
+            1
+        );
+        let ifs = crate::search::search_nowarn(
+            &store,
+            &registry,
+            "itemfile:*",
+            crate::SearchOptions::default(),
+        )
+        .unwrap()
+        .results;
+        assert_eq!(ifs.len(), 1);
+        assert_eq!(ifs[0].id, ItemId::Stored(valid_id));
+
+        // Broken symlink in live_locs does not block legitimate itemfile
+        #[cfg(unix)]
+        {
+            let broken_link = base.join("broken_link");
+            std::os::unix::fs::symlink(
+                base.join("nonexistent_target"),
+                &broken_link,
+            )
+            .unwrap();
+            let mut map = FxHashMap::default();
+            map.insert(
+                valid_id,
+                vec![broken_link.to_string_lossy().to_string()],
+            );
+            assert!(!Indexer::has_live_regular_file_conflict(&map, valid_id));
+        }
     }
 
     // #[test]

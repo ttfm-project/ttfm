@@ -42,6 +42,7 @@ pub(crate) fn run_triage(
     registry: &TagRegistry,
     to_process: Vec<(Option<ItemId>, TempScanEntry)>,
     dir_changed: Vec<(Option<ItemId>, TempScanEntry)>,
+    reserved_max_itemfile_id: Option<i64>,
     on_progress: Option<&(dyn Fn(IndexProgress) + Sync + Send)>,
 ) -> Result<(Vec<TaggingResult>, Vec<TaggingResult>)> {
     let triager = ItemTriager::new(registry);
@@ -65,7 +66,8 @@ pub(crate) fn run_triage(
         .collect();
     new_refs.sort();
     new_refs.dedup();
-    let new_ids = identifier::next(store, Origin::File, new_refs.len())?;
+    let new_ids =
+        allocate_file_ids(store, new_refs.len(), reserved_max_itemfile_id)?;
     let by_file_ref: FxHashMap<FileRef, i64> =
         new_refs.into_iter().zip(new_ids).collect();
 
@@ -83,6 +85,44 @@ pub(crate) fn run_triage(
         triager.assemble_records(raw_dir_changed, &FxHashMap::default())?;
 
     (results, dir_changed_results).to_ok()
+}
+
+fn allocate_file_ids(
+    store: &Store,
+    count: usize,
+    reserved_max_itemfile_id: Option<i64>,
+) -> Result<Vec<i64>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ids = identifier::next(store, Origin::File, count)?;
+    if let Some(max_if) = reserved_max_itemfile_id {
+        if Origin::within(max_if) != Origin::File {
+            anyhow::bail!(
+                "reserved itemfile id {max_if} is outside File origin block"
+            );
+        }
+        if let Some(&first) = ids.first() {
+            if first <= max_if {
+                let hi = Origin::File.block_hi();
+                let mut next_ids = Vec::with_capacity(count);
+                let mut cur = max_if;
+                for _ in 0..count {
+                    cur = cur.checked_add(1).ok_or_else(|| {
+                        anyhow::anyhow!("file item_id space overflow")
+                    })?;
+                    if cur >= hi {
+                        anyhow::bail!(
+                            "file item_id space exhausted beyond {hi}"
+                        );
+                    }
+                    next_ids.push(cur);
+                }
+                ids = next_ids;
+            }
+        }
+    }
+    Ok(ids)
 }
 
 // ========================================================
@@ -273,6 +313,43 @@ impl<'a> ItemTriager<'a> {
         res.basename_scan_hash = hashes.1;
         res
     }
+
+    pub(crate) fn triage_itemfiles(
+        &self,
+        entries: Vec<(ItemId, std::path::PathBuf)>,
+    ) -> Result<Vec<TaggingResult>> {
+        use path_slash::PathExt as _;
+        let columns = self.registry.get_all_columns();
+        let mut out = Vec::with_capacity(entries.len());
+        for (id, path) in entries {
+            let values = match self.registry.process_file_itemfile(&path) {
+                Ok(v) => v,
+                Err(err) if is_not_found(&err) => continue,
+                Err(err) => return Err(err),
+            };
+            let mut tr = self.triage_item(
+                id,
+                values,
+                Hashes(ScanHash(0), ScanHash(0)),
+                &columns,
+            );
+            tr.is_itemfile = true;
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                tr.tags.push(TagRow {
+                    item_id: id.as_i64(),
+                    tag_type: crate::types::SType::Name.as_str().to_string(),
+                    value: Bitical::String(name.to_string()),
+                });
+            }
+            tr.tags.push(TagRow {
+                item_id: id.as_i64(),
+                tag_type: crate::types::SType::Itemfile.as_str().to_string(),
+                value: Bitical::String(path.to_slash_lossy().to_string()),
+            });
+            out.push(tr);
+        }
+        Ok(out)
+    }
 }
 
 // ========================================================
@@ -358,6 +435,7 @@ impl TriageAccumulator {
             location_tags: self.location_tags,
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            is_itemfile: false,
         }
     }
 }
@@ -659,5 +737,49 @@ mod tests {
         assert!(res.tags.iter().any(|t| t.tag_type == "mtime"));
         assert!(res.tags.iter().any(|t| t.tag_type == "is_dir"));
         assert!(res.tags.iter().any(|t| t.tag_type == "file_id"));
+    }
+
+    #[test]
+    fn test_triage_itemfiles_omits_location_tags_and_adds_itemfile_tag() {
+        use tempfile::tempdir;
+        let dir = tempdir().unwrap();
+        let slot = dir.path().join("42");
+        std::fs::create_dir_all(&slot).unwrap();
+        let if_path = slot.join("report.txt");
+        std::fs::write(&if_path, "hello").unwrap();
+
+        let registry = TagRegistry::with_standard();
+        let triager = ItemTriager::new(&registry);
+        let res = triager
+            .triage_itemfiles(vec![(ItemId::Stored(42), if_path.clone())])
+            .unwrap();
+        assert_eq!(res.len(), 1);
+        let r = &res[0];
+        assert!(r.is_itemfile);
+        assert_eq!(r.entity_row.id, 42);
+        assert!(r.location_tags.is_empty());
+        assert!(r.tags.iter().any(|t| t.tag_type == "size"));
+        assert!(r.tags.iter().any(|t| {
+            t.tag_type == "name"
+                && t.value == Bitical::String("report.txt".into())
+        }));
+        assert!(r.tags.iter().any(|t| {
+            t.tag_type == "itemfile"
+                && t.value == Bitical::String(if_path.to_string_lossy().into())
+        }));
+    }
+
+    #[test]
+    fn test_allocate_file_ids_avoids_reserved_itemfile_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let reserved = Origin::File.block_lo() + 5;
+        let ids = allocate_file_ids(&store, 2, Some(reserved)).unwrap();
+        assert_eq!(ids, vec![reserved + 1, reserved + 2]);
+
+        let at_limit = Origin::File.block_hi() - 1;
+        assert!(allocate_file_ids(&store, 1, Some(at_limit)).is_err());
+        let non_file_max = allocate_file_ids(&store, 1, Some(i64::MAX));
+        assert!(non_file_max.is_err());
     }
 }

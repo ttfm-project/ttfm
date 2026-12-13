@@ -34,6 +34,7 @@ impl SystemRank {
     pub const FILENAME: Rank = 2;
     pub const DEFAULT: Rank = 0;
     pub const PATH: Rank = -1;
+    pub const ITEMFILE: Rank = -1;
 }
 
 /// TagRegistry の情報に基づき、ランク決定用の SQL 式を構築します。
@@ -255,5 +256,10 @@ mod tests {
 
         // Verify system defaults
         assert!(sql.contains(r#"WHEN ("content" = 'name') THEN 10"#));
+    }
+
+    #[test]
+    fn test_system_rank_itemfile_is_minus_one() {
+        assert_eq!(SystemRank::ITEMFILE, -1);
     }
 }

@@ -6,6 +6,7 @@ pub(crate) mod glob_capture;
 mod lens_schema;
 pub mod modify;
 pub mod parse;
+mod replace;
 mod search_and_apply_captures;
 pub(crate) mod sql;
 mod tag_filter;
@@ -25,6 +26,9 @@ pub use crate::config::{
 };
 pub use crate::tag::{Edit, EditStrategy};
 pub use fs_operate::FsMove;
+pub use replace::{
+    refresh_query, replace, replace_with_io, replace_with_prompt,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QueryType {
@@ -86,21 +90,18 @@ impl WriteOptions {
     }
 
     pub fn is_interactive(&self) -> bool {
-        match self.confirm {
-            ConfirmMode::Never => false,
-            ConfirmMode::Always => true,
-            ConfirmMode::Auto => {
-                self.on_conflict.is_none() && self.on_hardlink.is_none()
-            }
-        }
+        !matches!(self.confirm, ConfirmMode::Never)
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct EditResponse {
     pub updated: usize,
     pub deleted: usize,
     pub fs_ops: usize,
+    pub deleted_files: usize,
+    pub housed_items: Vec<ItemId>,
+    pub removed_location_tags: usize,
     pub new_items: usize,
     pub has_skipped: bool,
 }
@@ -191,10 +192,10 @@ pub fn edit_with_io<R: std::io::BufRead, W: std::io::Write>(
     )
 }
 
-fn retain_untaggable(
+fn retain_untaggable<T>(
     store: &Store,
-    item_edits: Vec<(Item, Option<parse::EditQuery>)>,
-) -> Result<Vec<(Item, Option<parse::EditQuery>)>> {
+    item_edits: Vec<(Item, T)>,
+) -> Result<Vec<(Item, T)>> {
     let is_builtin =
         |item: &Item| Origin::within(item.id.as_i64()) == Origin::Builtin;
     let builtin_ids: Vec<i64> = item_edits
@@ -265,7 +266,7 @@ pub fn edit_with_prompt(
         query_type,
         tag_condition,
     )?;
-    let has_skipped_unsupported = fs_plan.warn_unsupported(sink);
+    let has_skipped_unsupported = !fs_plan.warn_unsupported(sink).is_empty();
     let Some((fs_plan, actions)) = confirm::confirm_with_prompt(
         fs_plan,
         actions,
@@ -275,36 +276,42 @@ pub fn edit_with_prompt(
         prompt,
     )?
     else {
-        return Ok(EditResponse {
-            updated: 0,
-            deleted: 0,
-            fs_ops: 0,
-            new_items: 0,
-            has_skipped: false,
-        });
+        return Ok(EditResponse::default());
     };
+    if !options.is_interactive() {
+        fs_plan.warn_villa_fallbacks(sink);
+    }
+    apply_confirmed(
+        store,
+        registry,
+        fs_plan,
+        actions,
+        fs_operate::FsPlan::default(),
+        cast_summary,
+        item_edits.len(),
+        has_skipped_unsupported,
+    )
+}
 
-    let original_item_count = item_edits.len();
-    let mut processed_items = std::collections::HashSet::new();
-    for a in &actions {
-        match a {
+fn apply_confirmed(
+    store: &Store,
+    registry: &TagRegistry,
+    fs_plan: fs_operate::FsPlan,
+    actions: Vec<write::WriteAction>,
+    late_fs_plan: fs_operate::FsPlan,
+    cast_summary: Option<confirm::CastSummary>,
+    original_item_count: usize,
+    has_skipped_unsupported: bool,
+) -> Result<EditResponse> {
+    let mut processed_items: std::collections::HashSet<ItemId> = actions
+        .iter()
+        .map(|a| match a {
             write::WriteAction::Add { item, .. }
-            | write::WriteAction::Delete { item, .. } => {
-                processed_items.insert(item.clone());
-            }
-        }
-    }
-
+            | write::WriteAction::Delete { item, .. } => *item,
+        })
+        .collect();
+    let cascade_items = collect_cascade_delete_items(&actions);
     let outcome = fs_operate::apply(store, registry, fs_plan)?;
-    for m in &outcome.moved {
-        processed_items.insert(m.item.clone());
-    }
-    for a in &outcome.attrs_set {
-        processed_items.insert(a.item.clone());
-    }
-    for d in &outcome.deleted {
-        processed_items.insert(d.item.clone());
-    }
     let resp = write::write_and_refresh(
         store,
         registry,
@@ -313,21 +320,79 @@ pub fn edit_with_prompt(
             .filter(|c| c.count > 0)
             .map(|c| (c.tag_type, c.to_type)),
     )?;
-
-    if outcome.count() > 0 {
+    let late_outcome = fs_operate::apply(store, registry, late_fs_plan)?;
+    for o in [&outcome, &late_outcome] {
+        processed_items.extend(o.moved.iter().map(|m| m.item));
+        processed_items.extend(o.attrs_set.iter().map(|a| a.item));
+        processed_items.extend(o.deleted.iter().map(|d| d.item));
+        processed_items.extend(o.housed.iter().map(|h| h.item));
+        processed_items.extend(o.deleted_itemfiles.iter().map(|d| d.item));
+    }
+    let fs_ops = outcome.count() + late_outcome.count();
+    let (deleted_files, housed_items, removed_location_tags) =
+        summarize_fs_outcomes(&cascade_items, &[&outcome, &late_outcome]);
+    if fs_ops > 0 {
         crate::search::clear_cache(&store.db_dir);
     }
-
-    let has_skipped = has_skipped_unsupported
-        || (processed_items.len() < original_item_count);
-
     Ok(EditResponse {
         updated: resp.updated,
         deleted: resp.deleted,
-        fs_ops: outcome.count(),
+        fs_ops,
+        deleted_files,
+        housed_items,
+        removed_location_tags,
         new_items: resp.new_item_ids.len(),
-        has_skipped,
+        has_skipped: has_skipped_unsupported
+            || processed_items.len() < original_item_count,
     })
+}
+
+fn collect_cascade_delete_items(
+    actions: &[write::WriteAction],
+) -> std::collections::HashSet<ItemId> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            write::WriteAction::Delete { item, tags }
+                if tags.iter().any(|t| {
+                    matches!(
+                        t,
+                        write::DeleteTarget::Type(TagType::Base(SType::ItemId))
+                    )
+                }) =>
+            {
+                Some(*item)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn summarize_fs_outcomes(
+    cascade_items: &std::collections::HashSet<ItemId>,
+    outcomes: &[&fs_operate::FsOutcome],
+) -> (usize, Vec<ItemId>, usize) {
+    let mut deleted_files = 0usize;
+    let mut housed_items = Vec::new();
+    let mut removed_location_tags = 0usize;
+
+    for o in outcomes {
+        deleted_files += o.deleted.len() + o.deleted_itemfiles.len();
+        for h in &o.housed {
+            if !housed_items.contains(&h.item) {
+                housed_items.push(h.item);
+            }
+            removed_location_tags += 1 + h.symlinks.len();
+        }
+        removed_location_tags += o.deleted_itemfiles.len();
+        removed_location_tags += o
+            .deleted
+            .iter()
+            .filter(|d| !cascade_items.contains(&d.item))
+            .count();
+    }
+
+    (deleted_files, housed_items, removed_location_tags)
 }
 
 fn detect_type_casts(
@@ -466,42 +531,62 @@ fn plan(
         });
     }
 
+    let item_nodes = item_edits.into_iter().map(|(item, q)| {
+        let nodes = modify::resolve_nodes(q.as_ref(), query_type, registry)?;
+        Ok((item, nodes))
+    });
+    let (fs_plan, actions) =
+        plan_resolved(store, registry, item_nodes, query_type, tag_condition)?;
+    Ok((fs_plan, actions, cast_summary))
+}
+
+fn plan_resolved<I>(
+    store: &Store,
+    registry: &TagRegistry,
+    item_nodes: I,
+    query_type: QueryType,
+    tag_condition: Option<&str>,
+) -> Result<(fs_operate::FsPlan, Vec<write::WriteAction>)>
+where
+    I: IntoIterator<Item = Result<(Item, Vec<modify::ResolvedNode>)>>,
+{
     let condition = tag_condition
         .map(tag_filter::parse_tag_condition)
         .transpose()?;
-
     let mut fs_inputs = Vec::new();
     let mut actions = Vec::new();
-    for (item, tag_query) in item_edits {
-        let all_nodes =
-            modify::resolve_nodes(tag_query.as_ref(), query_type, registry)?;
-        let mut fs_nodes = Vec::new();
-        let mut tag_nodes = Vec::new();
-        for n in all_nodes {
-            if fs_operate::is_fs_strategy(n.strategy) {
-                fs_nodes.push(n);
-            } else {
-                tag_nodes.push(n);
-            }
-        }
+    for entry in item_nodes {
+        let (item, all_nodes) = entry?;
+        let fs_nodes: Vec<_> = all_nodes
+            .iter()
+            .filter(|n| fs_operate::is_fs_node(n, query_type))
+            .cloned()
+            .collect();
+        let tag_nodes: Vec<_> = all_nodes
+            .into_iter()
+            .filter(|n| {
+                !fs_operate::is_fs_strategy(n.strategy)
+                    && !(query_type == QueryType::Untag
+                        && n.tag_type == TagType::Base(SType::Itemfile))
+            })
+            .collect();
         if !fs_nodes.is_empty() {
             fs_inputs.push((item.clone(), fs_nodes));
         }
-        if let Some(ref node) = condition {
-            if tag_filter::eval_tag_predicate(node, None)? {
-                actions.extend(modify::modify(
-                    &item, &tag_nodes, query_type, registry,
-                )?);
-            }
-        } else {
+        let applies = match &condition {
+            Some(node) => tag_filter::eval_tag_predicate(node, None)?,
+            None => true,
+        };
+        if applies {
             actions.extend(modify::modify(
                 &item, &tag_nodes, query_type, registry,
             )?);
         }
     }
-    let mut fs_plan = fs_operate::plan_fs(registry, fs_inputs, query_type)?;
+    let mut fs_plan =
+        fs_operate::plan_fs(store, registry, fs_inputs, query_type)?;
     fs_operate::mark_outside_index(store, registry, &mut fs_plan)?;
-    Ok((fs_plan, actions, cast_summary))
+    Ok((fs_plan, actions))
 }
 
 #[cfg(test)]
@@ -558,12 +643,109 @@ mod tests {
         let never = WriteOptions::interactive().on_confirm(ConfirmMode::Never);
         assert!(!never.is_interactive());
 
-        let policy_bypass =
+        let with_conflict_policy =
             WriteOptions::interactive().on_conflict(ConflictPolicy::Serial);
-        assert!(!policy_bypass.is_interactive());
+        assert!(with_conflict_policy.is_interactive());
 
-        let hardlink_bypass =
+        let with_hardlink_policy =
             WriteOptions::interactive().on_hardlink(HardlinkPolicy::All);
-        assert!(!hardlink_bypass.is_interactive());
+        assert!(with_hardlink_policy.is_interactive());
+    }
+
+    fn dummy_house(item: ItemId, symlinks: usize) -> fs_operate::FsHouse {
+        fs_operate::FsHouse {
+            item,
+            real_path: std::path::PathBuf::from("/tmp/a.txt"),
+            symlinks: (0..symlinks)
+                .map(|i| std::path::PathBuf::from(format!("/tmp/l{i}")))
+                .collect(),
+            itemfile_path: std::path::PathBuf::from("/tmp/1.itemfile"),
+            crossed: false,
+            candidate_names: Vec::new(),
+            resolved_name: None,
+        }
+    }
+
+    fn dummy_delete(item: ItemId) -> fs_operate::FsDelete {
+        fs_operate::FsDelete {
+            item,
+            path: std::path::PathBuf::from("/tmp/d"),
+            is_itemfile: false,
+        }
+    }
+
+    #[test]
+    fn test_summarize_fs_outcomes() {
+        let f1 = ItemId::Stored(1);
+        let f2 = ItemId::Stored(2);
+        let d1 = ItemId::Stored(10);
+        let empty = std::collections::HashSet::new();
+
+        let single_house = fs_operate::FsOutcome {
+            housed: vec![dummy_house(f1, 0)],
+            ..Default::default()
+        };
+        assert_eq!(
+            summarize_fs_outcomes(&empty, &[&single_house]),
+            (0, vec![f1], 1)
+        );
+
+        let house_with_links = fs_operate::FsOutcome {
+            housed: vec![dummy_house(f1, 2)],
+            ..Default::default()
+        };
+        assert_eq!(
+            summarize_fs_outcomes(&empty, &[&house_with_links]),
+            (0, vec![f1], 3)
+        );
+
+        let del_itemfile = fs_operate::FsOutcome {
+            deleted_itemfiles: vec![fs_operate::FsDeleteItemfile {
+                item: f1,
+                path: std::path::PathBuf::from("/tmp/1.itemfile"),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            summarize_fs_outcomes(&empty, &[&del_itemfile]),
+            (1, vec![], 1)
+        );
+
+        let partial_unlink = fs_operate::FsOutcome {
+            deleted: vec![dummy_delete(f1)],
+            ..Default::default()
+        };
+        assert_eq!(
+            summarize_fs_outcomes(&empty, &[&partial_unlink]),
+            (1, vec![], 1)
+        );
+
+        let actions = vec![write::WriteAction::Delete {
+            item: f1,
+            tags: vec![write::DeleteTarget::Type(TagType::Base(SType::ItemId))],
+        }];
+        let cascade = collect_cascade_delete_items(&actions);
+        assert_eq!(
+            summarize_fs_outcomes(&cascade, &[&partial_unlink]),
+            (1, vec![], 0)
+        );
+
+        let dir_actions = vec![write::WriteAction::Delete {
+            item: d1,
+            tags: vec![write::DeleteTarget::Type(TagType::Base(SType::ItemId))],
+        }];
+        let dir_cascade = collect_cascade_delete_items(&dir_actions);
+        let dir_outcome = fs_operate::FsOutcome {
+            deleted: vec![dummy_delete(d1)],
+            ..Default::default()
+        };
+        let late_outcome = fs_operate::FsOutcome {
+            housed: vec![dummy_house(f1, 0), dummy_house(f2, 0)],
+            ..Default::default()
+        };
+        assert_eq!(
+            summarize_fs_outcomes(&dir_cascade, &[&dir_outcome, &late_outcome],),
+            (1, vec![f1, f2], 2)
+        );
     }
 }

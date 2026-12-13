@@ -337,8 +337,8 @@ impl InteractiveHinter {
         let (query, lead) = match trimmed {
             "t" => (self.searched_query.as_deref(), " "),
             "t " => (self.searched_query.as_deref(), ""),
-            "u" => (self.untag_query.as_deref(), " "),
-            "u " => (self.untag_query.as_deref(), ""),
+            "u" | "r" => (self.untag_query.as_deref(), " "),
+            "u " | "r " => (self.untag_query.as_deref(), ""),
             _ => return None,
         };
         let query = query?;
@@ -368,6 +368,7 @@ impl InteractiveHinter {
                 || trimmed == "i "
                 || trimmed == "t "
                 || trimmed == "u "
+                || trimmed == "r "
                 || trimmed == "o "
             {
                 self.with_state_mut(|s| {
@@ -479,6 +480,16 @@ impl Hinter for InteractiveHinter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_hinter_replace_trace_uses_untag_query() {
+        let mut h = InteractiveHinter::new();
+        h.set_untag_query(Some("project:x".to_string()));
+        assert_eq!(h.handle_line("r", 1), " \"project:x\" ");
+        assert_eq!(h.handle_line("r ", 2), "\"project:x\" ");
+        h.set_untag_query(None);
+        assert_eq!(h.handle_line("r", 1), "");
+    }
 
     #[test]
     fn test_hinter_ansi_coloring_applies_dimmed_style() {

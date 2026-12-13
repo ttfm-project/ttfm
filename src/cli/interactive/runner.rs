@@ -620,10 +620,10 @@ impl reedline::Completer for InteractiveCompleter {
                 }];
             }
 
-            if (trimmed == "t" || trimmed == "u")
-                && (line.trim() == "t" || line.trim() == "u")
+            if matches!(trimmed, "t" | "u" | "r")
+                && matches!(line.trim(), "t" | "u" | "r")
             {
-                let query_opt = if trimmed == "u" {
+                let query_opt = if matches!(trimmed, "u" | "r") {
                     self.untag_query_provider.as_ref().and_then(|p| (p)())
                 } else if let Some(ref p) = self.searched_query_provider {
                     (p)()
@@ -855,7 +855,7 @@ impl InteractiveEditMode {
         }
         let hinter = self.hinter.as_ref()?.lock().ok()?;
         let cmd = hinter.current_line().trim_start();
-        if !matches!(cmd, "s" | "t" | "u" | "i")
+        if !matches!(cmd, "s" | "t" | "u" | "r" | "i")
             || !hinter.complete_hint().is_empty()
         {
             return None;
@@ -1709,7 +1709,7 @@ mod runner_state_tests {
                 reedline::KeyCode::Enter,
             )
             .unwrap();
-        for cmd in ["s", "t", "u", "i"] {
+        for cmd in ["s", "t", "u", "r", "i"] {
             let hinter = Arc::new(Mutex::new(InteractiveHinter::new()));
             hinter
                 .lock()

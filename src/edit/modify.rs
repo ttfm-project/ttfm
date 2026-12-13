@@ -48,16 +48,7 @@ impl Directive {
     ) -> Result<Vec<WriteAction>> {
         match self {
             Directive::Tag(tag, strategy) => {
-                let effective_strategy = if is_type_item(item)
-                    && matches!(
-                        tag.tag_type().as_str(),
-                        "display_unit" | "strategy" | "bitical_type"
-                    ) {
-                    EditStrategy::Replace
-                } else {
-                    strategy
-                };
-                match effective_strategy {
+                match effective_strategy(item, &tag.tag_type(), strategy) {
                     EditStrategy::Append => append_actions(id, item, tag),
                     EditStrategy::Replace => vec![
                         WriteAction::Delete {
@@ -94,13 +85,28 @@ impl Directive {
                 .into_iter()
                 .collect()
             }
-            Directive::DeleteTag(tag) => user_tags(item).any(|t| *t == tag)
-                .then(|| WriteAction::Delete {
-                    item: id.clone(),
-                    tags: vec![DeleteTarget::Tag(tag)],
-                })
-                .into_iter()
-                .collect(),
+            Directive::DeleteTag(tag) => {
+                if tag.tag_type() == TagType::Base(SType::ItemId) {
+                    return matches_item_id(id, &tag.label)
+                        .then(|| WriteAction::Delete {
+                            item: id.clone(),
+                            tags: vec![DeleteTarget::Type(TagType::Base(
+                                SType::ItemId,
+                            ))],
+                        })
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .to_ok();
+                }
+                user_tags(item)
+                    .any(|t| *t == tag)
+                    .then(|| WriteAction::Delete {
+                        item: id.clone(),
+                        tags: vec![DeleteTarget::Tag(tag)],
+                    })
+                    .into_iter()
+                    .collect()
+            }
         }
         .to_ok()
     }
@@ -138,6 +144,34 @@ impl QueryType {
 // ──────────────────────────────────────────────
 // ヘルパー
 // ──────────────────────────────────────────────
+
+pub(crate) fn matches_item_id(id: &ItemId, label: &Label) -> bool {
+    let target = match label.value() {
+        crate::types::Bitical::Integer(n) => n,
+        _ => match crate::db::identifier::parse(&label.as_str()) {
+            Ok(n) => n,
+            Err(_) => return false,
+        },
+    };
+    *id == ItemId::Stored(target)
+}
+
+pub(crate) fn effective_strategy(
+    item: &Item,
+    tag_type: &TagType,
+    strategy: EditStrategy,
+) -> EditStrategy {
+    if is_type_item(item)
+        && matches!(
+            tag_type.as_str(),
+            "display_unit" | "strategy" | "bitical_type"
+        )
+    {
+        EditStrategy::Replace
+    } else {
+        strategy
+    }
+}
 
 pub(crate) fn is_type_item(item: &Item) -> bool {
     item.item_kind == crate::types::ItemKind::Type
@@ -221,6 +255,7 @@ fn validate_display_unit(
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct ResolvedNode {
     pub tag_type: TagType,
     pub label: Option<Label>,
@@ -495,6 +530,42 @@ mod tests {
         modify(item, &nodes, query_type, registry)
     }
 
+    fn make_type_item(name: &str) -> Item {
+        use crate::types::{Intrinsic, Rank};
+        Item {
+            id: ItemId::Stored(10),
+            item_kind: ItemKind::Type,
+            representative: vec![TypedTag::new(SType::Type, name)].into(),
+            rank: Rank::default(),
+            intrinsic: Intrinsic::default(),
+            tags: Tags::new(),
+            item_count: None,
+        }
+    }
+
+    #[test]
+    fn type_config_tags_on_type_items_are_single_valued() {
+        let type_item = make_type_item("project");
+        let file_item = make_item(1, vec![]);
+        let bt = TagType::from("bitical_type");
+        assert_eq!(
+            effective_strategy(&type_item, &bt, EditStrategy::Append),
+            EditStrategy::Replace
+        );
+        assert_eq!(
+            effective_strategy(&file_item, &bt, EditStrategy::Append),
+            EditStrategy::Append
+        );
+        assert_eq!(
+            effective_strategy(
+                &type_item,
+                &TagType::from("memo"),
+                EditStrategy::Append
+            ),
+            EditStrategy::Append
+        );
+    }
+
     fn make_volatile_item(stype: SType, repr_value: &str) -> Item {
         use crate::types::{Bitical, Intrinsic, Rank};
         let repr_label = TypedTag::new(
@@ -756,7 +827,8 @@ mod tests {
     fn modify_untag_ignores_tags_not_from_user() {
         use crate::types::Origin;
         let mut item = make_item(1, vec![]);
-        item.tags.push(TypedTag::new(SType::Name, "foo.txt"), Origin::File);
+        item.tags
+            .push(TypedTag::new(SType::Name, "foo.txt"), Origin::File);
         for q in ["name:", "name:foo.txt"] {
             let actions = modify_query(
                 &item,
@@ -1192,5 +1264,31 @@ mod tests {
         assert!(err
             .to_string()
             .contains("cannot untag 'bitical_type' on type definition"));
+    }
+
+    #[test]
+    fn test_untag_specific_item_id_only_deletes_matching_item() {
+        let reg = registry();
+        let fid = Origin::File.block_lo();
+        let make_item = |id: i64| Item {
+            id: ItemId::Stored(id),
+            item_kind: ItemKind::File,
+            representative: vec![].into(),
+            rank: 0,
+            intrinsic: crate::types::Intrinsic::default(),
+            tags: Tags::new(),
+            item_count: None,
+        };
+        let nodes = vec![ResolvedNode {
+            tag_type: TagType::Base(SType::ItemId),
+            label: Some(Label::other(crate::types::Bitical::Integer(fid))),
+            strategy: EditStrategy::RemoveOnly,
+        }];
+        let hit =
+            modify(&make_item(fid), &nodes, QueryType::Untag, &reg).unwrap();
+        assert_eq!(hit.len(), 1);
+        let miss = modify(&make_item(fid + 1), &nodes, QueryType::Untag, &reg)
+            .unwrap();
+        assert!(miss.is_empty());
     }
 }

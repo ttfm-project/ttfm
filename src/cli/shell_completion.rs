@@ -225,8 +225,8 @@ pub fn query_arg_role(args: &[String]) -> Option<TtqlRole> {
     let sub_pos = args.iter().position(|a| a == subcommand)?;
     let rest = positionals(&args[sub_pos + 1..], &value_options(subcommand))?;
     match (subcommand, rest.len()) {
-        ("search" | "tag" | "untag", 0) => Some(TtqlRole::Search),
-        ("tag", 1) => Some(TtqlRole::Edit { is_untag: false }),
+        ("search" | "tag" | "untag" | "replace", 0) => Some(TtqlRole::Search),
+        ("tag" | "replace", 1) => Some(TtqlRole::Edit { is_untag: false }),
         ("untag", 1) => Some(TtqlRole::Edit { is_untag: true }),
         _ => None,
     }
@@ -688,6 +688,15 @@ mod tests {
             query_arg_role(&args("ttfm tag --on-conflict=skip q")),
             Some(TtqlRole::Edit { is_untag: false })
         );
+        assert_eq!(
+            query_arg_role(&args("ttfm replace")),
+            Some(TtqlRole::Search)
+        );
+        assert_eq!(
+            query_arg_role(&args("ttfm replace --on-conflict first q")),
+            Some(TtqlRole::Edit { is_untag: false })
+        );
+        assert_eq!(query_arg_role(&args("ttfm replace q n")), None);
     }
 
     fn setup_test_store_with_files(

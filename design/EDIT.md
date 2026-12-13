@@ -9,11 +9,12 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
 - **`ttfm tag <SearchQuery> <EditQuery>`**: マッチしたアイテムに編集を適用する (付与 / mv)。
 - **`ttfm tag <SearchQuery>`** 結果を加工せずそのまま登録する (検索結果の Stored 化 / 結果を note として残す。§5.7)。
 - **`ttfm untag <SearchQuery> <TagQuery>`**: マッチしたアイテムからタグを削除する。
-  `TagQuery` には projection も指定できる (`project:` = その type のタグ全てを除去する **type 指定の Delete**。
-  ラベル値の解決は不要)。 `untag <Q> item_id:` は各 item の `item_id` ラベル除去 = **item 削除**を表す (§5.1)。
+  - `TagQuery` には projection も指定できる (`project:` = その type のタグ全てを除去する **type 指定の Delete**。
+  ラベル値の解決は不要)。 
+  - `untag <Q> item_id:` は各 item の `item_id` ラベル除去 = **item 削除**を表す (§5.1。`file_id` を持つ場合は実ファイルも削除、§7)。
 - **`ttfm untag <SearchQuery> <TagQuery> <TagCondition>`**: `TagQuery` にマッチしたエントリのうち、
-  エントリ自身のメタ属性 (`tagged_at`、タグ自身の `rank` 等) が `TagCondition` を満たすものだけを削除する。
-  例: `untag '*:*' 'project:X' 'tagged_at:>T'` → `project:X` エントリのうち `tagged_at > T` のものだけ除去。
+  - エントリ自身のメタ属性 (`tagged_at`、タグ自身の `rank` 等) が `TagCondition` を満たすものだけを削除する。
+  - 例: `untag '*:*' 'project:X' 'tagged_at:>T'` → `project:X` エントリのうち `tagged_at > T` のものだけ除去。
 - **`ttfm replace <OLD> <NEW>`**: `OLD` (SearchQuery) にマッチするアイテムのReplace対象を `NEW` へ付け替える。`tag` + 条件付き `untag` の糖衣 (第6章)。
 - **`ttfm decal <From> <To>`**: `From` のアイテムが持つタグ群を `To` のアイテムへ転写する (第9章)。
 
@@ -33,8 +34,8 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
 - **ディスパッチ**: EditQuery に記載されたタグの type に設定された `EditStrategy` で実際の操作が決まる (第2章)。
 
 ### 1.3 確認プロンプト(tag / untag / replace / decal 共通)
-- マッチ件数に加え、**編集操作の総数 (対象アイテム数 × EditQuery 解決ラベル数)** を表示し、
-  ユーザーに確認を求める。`-y` / `--yes` グローバルフラグ及びポリシーフラグでバイパス可能 (スクリプト・パイプ用途)。
+- マッチ件数に加え、**編集操作の総数 (対象アイテム数 × EditQuery 解決ラベル数)** を表示し、ユーザーに確認を求める。
+  - `-y` / `--yes` グローバルフラグでバイパス可能 (スクリプト・パイプ用途)。
 
 ## 2. 編集ディスパッチ
 
@@ -121,12 +122,14 @@ pub enum EditStrategy {
 ### 3.3 組み込みタグの戦略割当
 | タグ | 戦略 |
 |---|---|
-| `path` / `filename` / `parentdir` / `extension` / `stem` | `Relocate` |
+| `path` | `Relocate` |
+| `filename` / `parentdir` / `extension` / `stem` | `Relocate` (書き換え専用) |
 | `mtime` | `SetFileAttr` (Windows/Unix 両対応) |
 | `rank` | `Replace` |
 | `name` | `Replace` |
 | `item_kind` / `content` | `ModifyInjection` (ユーザー不可。Volatile 登録時に `inject()` で内部注入) |
-| `item_id` | `RemoveOnly` (付与不可。`untag <Q> item_id:` による item 削除 §5.1 のみ許可) |
+| `itemfile` | `RemoveOnly` (§7) |
+| `item_id` | `RemoveOnly` (§5.1, §7) |
 | `size` / `hash` / `file_id` / `origin` / `is_dir` | Forbidden |
 | `directory:` 等の Composite (複合タグ) | Forbidden |
 | `type` / `tag` (定義アイテムのメタ編集) | EditQuery の型に従う (リネーム/再分類は §6 の合成) |
@@ -241,7 +244,7 @@ Lens を通じて適用する。
 `write` の作用は **DB に限定**される。
 
 - 対象 item の解決 (action 列の構築) は呼び出し側の責務。
-- fs 操作 (`Relocate` / `SetFileAttr`) は `fs_operate` (第7章) の担当。
+- fs 操作 (`Relocate` / `SetFileAttr`) および `item_id`, `itemfile` 削除に伴う実ファイル削除は `fs_operate` (第7章) の担当。
 - `write` 自身は `search` / `index` / `fs::rename` を呼ばない。
 
 これにより `write` はテスト容易な単位に保たれる。
@@ -297,17 +300,32 @@ Stored / Volatile の定義は ITEM.md §3 を参照。
   - トップレベルより下となる`()`内は通常のTTQLに従うが、StoredItemを返さない場合はエラー
 
 ### 6.1 展開
-Replace対象(Target)と`NEW`の組み合わせによって、以下の通り展開する
+Replace対象(Target)と`NEW`の組み合わせによって、以下の通り展開・判定する。
 
-| Targetの戦略 | NEW の戦略 | Target/NewのTypeの同異 | 展開 | 補足 |
+#### 戦略ごとの展開
+
+| Targetの戦略 | NEWの戦略 | Target/NEWのTypeの同異 | 展開 | 補足 |
 |---|---|---|---|---|
 | `Append` / `Replace` | `Append` | 問わず | `tag <OLD> <NEW>` -> `untag <NEW> <Replace対象>` |  |
-| `Replace` / `Relocate` / `SetFileAttr` | 全て | 同じ | `tag <OLD> <NEW>` -> `untag <NEW> <Replace対象>` | Labelの更新 |
+| `Replace` / `Relocate` / `SetFileAttr` | 全て | 同じ | `tag <OLD> <NEW>` | Labelの更新 |
 | `Append` / `Replace` | `Replace` / `Relocate` / `SetFileAttr` | 違う | `tag <OLD> <NEW>` -> `untag <NEW> <Replace対象>` |  |
-| `Relocate` (`path`) | `Append` / `Replace` / `Relocate` / `SetFileAttr` | 違う | `tag <OLD> <NEW>` -> `untag <NEW> <Replace対象>` | 実ファイルの削除を伴う |
-| `Relocate` (`path`以外) / `SetFileAttr` (`mtime`) | 全て | 違う | エラー | 削除不可 |
+| `Relocate` / `SetFileAttr` | 全て | 違う | エラー | 削除不可（`path` の特例は下記） |
 | `RemoveOnly` / `ModifyInjection` / Forbidden | 全て | 問わず | エラー | 編集不可 |
 | 全て | `RemoveOnly` / `ModifyInjection` / Forbidden | 問わず | エラー | 編集不可 |
+
+#### 組み込み`Type`の制約
+
+| TargetのType | NEWのType | Target/NEWのTypeの同異 | 判定 | 補足 |
+|---|---|---|---|---|
+| `path` | `path` | 同じ | 可 | 移動 |
+| `path` | `name` / User / Plugin | 違う | 可 | 置換が発生する場合、Itemfile への移動を伴う |
+| `path` | (`name` / User / Plugin)以外 | 違う | エラー | 変換不可 |
+| パス成分 / `mtime` | パス成分 / `mtime` | 同じ | 可 | Labelの更新 |
+| パス成分 / `mtime` | 全て | 違う | エラー | 削除不可 |
+| `name` / `rank` | `name` / `rank` | 同じ | 可 | Labelの更新 |
+| `name` / `rank` | 全て | 違う | エラー | 変換不可 |
+
+- パス成分: `filename` / `parentdir` / `extension` / `stem`
 
 - 各操作は通常のディスパッチに乗り、`WriteAction` の `Add` / `Delete` に帰着する (§5.3)。
 - `NEW` がReplace対象と同じ型の単一値なら、一時的にでもReplace対象タグはuntagされてはいけない。(編集可能だが削除不可のTagもあるため)
@@ -335,12 +353,13 @@ Replace対象(Target)と`NEW`の組み合わせによって、以下の通り展
 
 ## 7. ファイルシステム操作 (`fs_operate`)
 
-`fs_operate` は実ファイルを変更する戦略 (`Relocate` / `SetFileAttr`) を実行し、結果を DB へ反映する
-(§4 で `edit` が `split_by_strategy` により fs 系をここへ振り分ける)。`SetFileAttr` (mtime 設定) は単純なため
-DB 反映 (§7.5) のみで、衝突・ハードリンク・cross-device を伴う `Relocate` (仮想 mv) が本章の主題となる。
+`fs_operate` は実ファイルを変更する操作 (`Relocate` / `SetFileAttr`、および `item_id`・`itemfile` 削除に伴う実ファイル削除) を実行し、結果を DB へ反映する
+(§4 で `edit` が fs 系をここへ振り分ける)。`SetFileAttr` (mtime 設定) は単純なため
+DB 反映 (§7.5) のみで、衝突・ハードリンク・cross-device を伴う `Relocate` (仮想 mv) および `Itemfile` 収容・実ファイル削除 (§7.6) が本章の主題となる。
 
-`Relocate` では `path` / `filename` / `parentdir` / `extension` が1つのフルパスの射影であり、
+`Relocate` では `path` / `filename` / `parentdir` / `extension` / `stem` が1つのフルパスの射影であり、
 いずれか1成分を編集すると新しいフルパスを導出し、実ファイルを移動/リネームする。
+`path`を削除した場合は、ファイルを`itemfile`に移動し、上記のフルパスの射影のタグは削除される。
 
 ### 7.1 Relocate の実行フロー (2フェーズ)
 1. **計画フェーズ**: マッチした全アイテムの新ターゲットパスを算出し、以下を**厳格に事前検証**する。
@@ -371,8 +390,8 @@ DB 反映 (§7.5) のみで、衝突・ハードリンク・cross-device を伴�
 - スキップ / 移動する / キャンセル (および「以降全て」)
 
 ### 7.4 非対話モード (`-y`)
-- プロンプトを出せないため、既定では**衝突または複数 location (ハードリンク) を検出した時点で
-  error 中断**し、何も適用しない (どちらも人の選択を要するため)。ハードリンクで中断する場合、
+- プロンプトを出せないため、既定では**衝突・複数 location (ハードリンク)・中身ありディレクトリへの `untag item_id:` を検出した時点で
+  error 中断**し、何も適用しない (いずれも人の選択を要するため)。ハードリンクで中断する場合、
   エラーメッセージに**当該アイテムの全実パスを列挙**する。
 - 対話で決めるはずの解決は、**関心ごとのポリシーフラグ**で事前宣言すれば -y でも一括適用できる
   (対話の「以降全て」を CLI で先出しするのと同義):
@@ -382,8 +401,8 @@ DB 反映 (§7.5) のみで、衝突・ハードリンク・cross-device を伴�
   - `--on-hardlink <abort|skip|all>` — 複数 location 時 (§7.3)。`abort`=中断 (既定) /
     `skip`=ハードリンクのアイテムを飛ばす / `all`=全リンクを移動。
 - フラグを与えない -y は従来どおり安全側 (abort) のまま。
-- 例外: **親ディレクトリ不在は -y でも中断せず自動作成する** (`skip/serial` や
-  `which link?` のような多択でなく単純な yes/no で、作成が明らかな既定のため。§7.1)。
+- 例外: **親ディレクトリ不在および未登録ドライブでの TTFM Villa 新規作成は -y でも中断せず自動作成・実行する** (`skip/serial` や
+  `which link?` のような多択でなく単純な yes/no の確認であるため。§7.1, §7.6)。
 
 ### 7.5 DB への反映
 DB への反映方法は、編集が**実ファイルを変更するか / DB のみを書き換えるか**で分かれる。
@@ -406,6 +425,20 @@ DB への反映方法は、編集が**実ファイルを変更するか / DB の
   タグの付け替え (`ttfm replace`, 第6章) も`Add/Delete`の合成なので、
   個々のコマンドが上記に帰着する。書き換え後`OneView::recreate` を行う。
 - 更新後は、未インデックスのディレクトリへファイルを移動した場合、そのディレクトリ配下もIndexing対称に含める
+
+### 7.6 Itemfile 収容・復帰と実ファイル削除
+- **Itemfile 収容 (`untag path`)**:
+  - ハードリンクの一部 `path:<パス>` 削除は `unlink` のみで移動しない。
+  - `path`の最後の1本または全削除時は、`$item_id/<filename>` として TTFM Home または同一ドライブの CurrentVilla 配下の `itemfile/`へ移動する。
+    - 未登録ドライブの場合は警告・確認の上でドライブ直下への作成を試し、権限不可なら警告付きで移動元の親ディレクトリに作成して `ttfm.toml` へ追記する。
+  - 確認プロンプトで「実体は削除されず TTFM 管理下に残る」旨を警告・案内する。
+  - シンボリックリンクを含む全削除はリンクを `unlink` し実体を移動する。ディレクトリへの `untag path` はエラーとする。
+  - 元の `filename` をそのまま収容ファイル名 `<filename>` として保持し、ユーザー定義の `name` は自動付与しない（複数ハードリンクで異なる `filename` がある場合は確認プロンプトで `<filename>` を選択する）。
+- **Itemfile からの復帰 (`tag path:<フルパス>`)**:
+  - `Itemfile` 収容済みアイテムへ `path:<フルパス>` を付与すると、`itemfile/$item_id/<filename>` から指定パスへ移動して空の `$item_id/` ディレクトリを削除し、通常ファイルへ復帰する（`mtime:` の変更も実体があるため可。不在 Villa のアイテムはエラー）。ユーザー定義の `name` が未設定の場合は、復帰先パスの新しい `filename` が `name` となる。
+- **実ファイル削除 (`untag itemfile:` / `untag item_id:`)**:
+  - `untag itemfile:`: `$item_id/<filename>` の実ファイル本体のみを警告の上で削除して空の `$item_id/` ディレクトリも取り除き、Item とユーザータグは `removed_files` へ移して保持する（不在 Villa のアイテムはエラー）。
+  - `untag item_id:`: `file_id` を持つ Item は全ハードリンク・Itemfile を含め実ファイルごと警告の上で削除する（不在 Villa のアイテムはエラー）。中身のあるディレクトリは確認プロンプトで3択（ディレクトリごと削除／配下のインデックス済みファイルを再帰的に `Itemfile` へ移行し空ディレクトリを削除／キャンセル）とし、未インデックスファイルが混在する場合および非対話時はエラー中断とする。
 
 ## 8. キャプチャと参照
 

@@ -24,11 +24,12 @@ use ttfm::{
     edit::{
         confirm::{
             ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
-            ReplaceChoice, TargetConflict,
+            NonEmptyDirChoice, ReplaceChoice, TargetConflict,
         },
-        edit, edit_with_io, edit_with_prompt, EditResponse, QueryType,
-        WriteOptions,
+        edit, edit_with_io, edit_with_prompt, replace_with_prompt,
+        EditResponse, QueryType, WriteOptions,
     },
+    itemfile::PlannedVilla,
     tag::TagRegistry,
     types::{ItemId, Label, TagType},
 };
@@ -61,6 +62,7 @@ struct MockPrompt {
     recorded_summary: Option<ConfirmSummary>,
     index_answer: bool,
     index_asked: Vec<PathBuf>,
+    confirmations: usize,
 }
 
 impl Default for MockPrompt {
@@ -74,6 +76,7 @@ impl Default for MockPrompt {
             recorded_summary: None,
             index_answer: true,
             index_asked: Vec::new(),
+            confirmations: 0,
         }
     }
 }
@@ -83,6 +86,7 @@ impl ConfirmPrompt for MockPrompt {
         &mut self,
         summary: &ConfirmSummary,
     ) -> anyhow::Result<bool> {
+        self.confirmations += 1;
         self.recorded_summary = Some(summary.clone());
         Ok(self.answer)
     }
@@ -127,6 +131,22 @@ impl ConfirmPrompt for MockPrompt {
         self.index_asked.push(dir.to_path_buf());
         Ok(self.index_answer)
     }
+
+    fn ask_villa_confirmation(
+        &mut self,
+        _villa: &PlannedVilla,
+    ) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
+    fn ask_non_empty_dir_delete(
+        &mut self,
+        _item: &ItemId,
+        _dir: &Path,
+        _file_count: usize,
+    ) -> anyhow::Result<NonEmptyDirChoice> {
+        Ok(NonEmptyDirChoice::Cancel)
+    }
 }
 
 #[test]
@@ -157,9 +177,11 @@ fn prompt_yes_applies_changes_with_structured_summary() {
             tag_ops: 0,
             deleted_items: 0,
             deleted_files: 0,
+            housed_files: 0,
             is_registration: false,
             skipped_types: Vec::new(),
             cast_info: None,
+            replacing: None,
         })
     );
 }
@@ -705,9 +727,11 @@ fn path_untag_prompt_warns_the_file_count_and_no_keeps_the_files() {
     .unwrap();
     let summary = prompt.recorded_summary.unwrap();
     assert_eq!(summary.fs_ops, 2);
+    assert_eq!(summary.housed_files, 2);
+    assert_eq!(summary.deleted_files, 0);
     assert!(summary
         .to_string()
-        .contains("[WARNING: 2 files will be deleted]"));
+        .contains("[WARNING: 2 files will be housed into itemfile]"));
     assert_eq!(res.fs_ops, 0);
     assert!(root.join("a.txt").exists() && root.join("b.txt").exists());
 }
@@ -846,4 +870,103 @@ fn path_edit_through_a_symlink_to_the_index_does_not_ask_to_index() {
     assert!(prompt.index_asked.is_empty());
     assert_eq!(res.fs_ops, 1);
     assert!(root.join("b.txt").exists());
+}
+
+#[test]
+fn replace_asks_once_with_old_and_new() {
+    let (store, registry, _d, _root) = setup(&["a.txt"]);
+    tag_item(&store, &registry, "filename:a.txt", "project:A");
+    let mut prompt = MockPrompt::default();
+    let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
+    replace_with_prompt(
+        &store,
+        &registry,
+        "project:A",
+        "status:A",
+        opts,
+        &mut Vec::new(),
+        &mut prompt,
+    )
+    .unwrap();
+    assert_eq!(prompt.confirmations, 1);
+    let summary = prompt.recorded_summary.unwrap();
+    assert!(summary
+        .to_string()
+        .starts_with("Replace project:A → status:A\n"));
+    assert_eq!(summary.tag_ops, 2);
+}
+
+#[test]
+fn replace_choice_deletes_only_the_old_label_behind_the_chosen_new() {
+    let (store, registry, _d, _root) = setup(&["a.txt"]);
+    tag_item(&store, &registry, "filename:a.txt", "project:A project:B");
+    let mut prompt = MockPrompt {
+        replace_answer: Some(ReplaceChoice {
+            label: Label::from("B"),
+            for_all: false,
+        }),
+        ..MockPrompt::default()
+    };
+    let res = replace_with_prompt(
+        &store,
+        &registry,
+        "project:*",
+        "name:{1}",
+        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+        &mut Vec::new(),
+        &mut prompt,
+    )
+    .unwrap();
+    assert_eq!((res.updated, res.deleted), (1, 1));
+    assert_eq!(find(&store, &registry, "name:B & project:A").len(), 1);
+    assert!(find(&store, &registry, "project:B").is_empty());
+}
+
+#[test]
+fn replace_prompt_warns_that_files_will_be_deleted() {
+    let (store, registry, _d, root) = setup(&["a.txt"]);
+    let mut prompt = MockPrompt {
+        answer: false,
+        ..MockPrompt::default()
+    };
+    replace_with_prompt(
+        &store,
+        &registry,
+        &path_q(&root.join("a.txt")),
+        "project:A",
+        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+        &mut Vec::new(),
+        &mut prompt,
+    )
+    .unwrap();
+    let summary = prompt.recorded_summary.unwrap();
+    assert_eq!(summary.housed_files, 1);
+    assert_eq!(summary.deleted_files, 0);
+    assert!(summary
+        .to_string()
+        .contains("[WARNING: 1 files will be housed into itemfile]"));
+    assert!(root.join("a.txt").exists());
+}
+
+#[test]
+fn replace_prompt_names_the_target_under_old_and_new() {
+    let (store, registry, _d, _root) = setup(&["a.txt"]);
+    tag_item(&store, &registry, "filename:a.txt", "project:A status:wip");
+    let mut prompt = MockPrompt {
+        answer: false,
+        ..MockPrompt::default()
+    };
+    replace_with_prompt(
+        &store,
+        &registry,
+        "project:A & status:wip",
+        "status:done",
+        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+        &mut Vec::new(),
+        &mut prompt,
+    )
+    .unwrap();
+    assert!(prompt.recorded_summary.unwrap().to_string().starts_with(
+        "Replace project:A & status:wip → status:done\nTarget: status:wip\n"
+    ));
 }

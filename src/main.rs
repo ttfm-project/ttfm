@@ -19,13 +19,14 @@ use clap::Parser;
 use std::io::IsTerminal;
 use ttfm::cli::args::{build_write_options, Cli, Commands};
 use ttfm::cli::format::{
-    format_tag_result, format_untag_result, print_results_with_options,
-    print_simple_results, ColorWarningSink, FormatOptions,
+    format_replace_result, format_tag_result, format_untag_result,
+    print_results_with_options, print_simple_results, ColorWarningSink,
+    FormatOptions,
 };
 use ttfm::cli::progress::MultiStageProgressView;
 use ttfm::config::Config;
 use ttfm::db::Store;
-use ttfm::edit::{edit, QueryType};
+use ttfm::edit::{edit, replace, QueryType};
 use ttfm::safe_println;
 use ttfm::tag::TagRegistry;
 
@@ -49,10 +50,65 @@ fn open_store_and_initialize(
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(Commands::Clear { all: true }) = cli.command {
+    if let Some(Commands::Clear { all: true, target }) = &cli.command {
         let home = ttfm::get_ttfm_home()?;
-        Store::delete_database(home.join("db").as_path())?;
-        safe_println!("Database cleared successfully.");
+        let config = Config::try_load_from_dir(&home)?;
+        let write_opts = build_write_options(&cli, &config);
+        let clear_target = ttfm::itemfile::resolve_clear_all_for_home(
+            &home,
+            target.as_deref(),
+        )?;
+        let plan = ttfm::itemfile::inspect_clear_all(&home, clear_target)?;
+        let hint_hash = plan
+            .delete_db
+            .then_some(plan.current_db_hash.as_deref())
+            .flatten();
+        {
+            let mut stderr = std::io::stderr();
+            let mut sink = ColorWarningSink {
+                writer: &mut stderr,
+            };
+            ttfm::itemfile::warn_absent_villas_for_clear(
+                &plan.absent_villas,
+                hint_hash,
+                &mut sink,
+            );
+        }
+        let has_prompt_work = plan.itemfile_count > 0
+            || !plan.absent_villas.is_empty()
+            || (!plan.delete_db && !plan.villa_gen_dirs.is_empty());
+        if write_opts.confirm != ttfm::config::ConfirmMode::Never
+            && has_prompt_work
+        {
+            let warn = ttfm::itemfile::format_clear_all_warning(
+                plan.itemfile_count,
+                &plan.absent_villas,
+                hint_hash,
+            );
+            if plan.delete_db {
+                eprint!(
+                    "{warn} Clear entire database including itemfiles? [y/N]: "
+                );
+            } else {
+                eprint!("{warn} Delete selected villa generation? [y/N]: ");
+            }
+            use std::io::Write as _;
+            std::io::stderr().flush()?;
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let ans = line.trim().to_lowercase();
+            if ans != "y" && ans != "yes" {
+                safe_println!("Cancelled.");
+                return Ok(());
+            }
+        }
+        ttfm::itemfile::execute_clear_all_itemfiles(&plan)?;
+        if plan.delete_db {
+            Store::delete_database(home.join("db").as_path())?;
+            safe_println!("Database cleared successfully.");
+        } else {
+            safe_println!("Villa generation cleared successfully.");
+        }
         return Ok(());
     }
 
@@ -128,7 +184,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    if let Some(Commands::Clear { all: false }) = cli.command {
+    if let Some(Commands::Clear { all: false, .. }) = cli.command {
         let home = ttfm::get_ttfm_home()?;
         let store = Store::open(home.join("db"))?;
         store.clear_index()?;
@@ -316,8 +372,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 safe_println!("{}", format_untag_result(&resp));
             }
-            Commands::Replace { old: _, new_tag: _ } => {
-                return Err("replace は未実装です".into());
+            Commands::Replace { old, new_tag } => {
+                let mut stdout = std::io::stdout();
+                let resp = replace(
+                    &store,
+                    &registry,
+                    old,
+                    new_tag,
+                    write_opts,
+                    &mut ColorWarningSink {
+                        writer: &mut stdout,
+                    },
+                )?;
+                safe_println!("{}", format_replace_result(&resp));
             }
             Commands::Decal { from: _, to: _ } => {
                 return Err("decal は未実装です".into());

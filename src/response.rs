@@ -456,6 +456,7 @@ impl Item {
             .or_else(|| self.get_tag_value("content"))
             .or_else(|| self.get_tag_value("value"))
             .or_else(|| self.get_tag_value("filename"))
+            .or_else(|| self.get_tag_value("itemfile"))
     }
 
     /// アイテム自身の由来 (Origin, 小分類) を解決します。
@@ -993,5 +994,22 @@ mod tests {
             nvalue: None,
         };
         assert_eq!(repr.display_short(&registry), "docs");
+    }
+
+    #[test]
+    fn test_item_primary_value_falls_back_to_itemfile_when_unnamed() {
+        use crate::types::{Origin, SType, TypedTag};
+        let mut item = Item::new_empty(
+            ItemId::Stored(Origin::File.block_lo() + 1),
+            ItemKind::File,
+        );
+        item.apply_tag(
+            TypedTag::new(SType::Itemfile, "/home/.ttfm/itemfile/1/a.txt"),
+            Origin::File,
+        );
+        assert_eq!(
+            item.primary_value().as_deref(),
+            Some("/home/.ttfm/itemfile/1/a.txt")
+        );
     }
 }

@@ -658,8 +658,30 @@ pub fn format_tag_result(resp: &EditResponse) -> String {
 }
 
 pub fn format_untag_result(resp: &EditResponse) -> String {
-    let mut msg =
-        format!("Deleted tags: {}, files: {}.", resp.deleted, resp.fs_ops);
+    let deleted_tags = resp.deleted + resp.removed_location_tags;
+    let mut msg = format!(
+        "Deleted (tags: {}, files: {})",
+        deleted_tags, resp.deleted_files
+    );
+    if !resp.housed_items.is_empty() {
+        msg.push_str(&format!(", Housed (files: {})", resp.housed_items.len()));
+    }
+    msg.push('.');
+    if resp.has_skipped {
+        msg.push_str(" (Some items skipped)");
+    }
+    msg
+}
+
+pub fn format_replace_result(resp: &EditResponse) -> String {
+    let mut msg = format!(
+        "Updated tags: {}, deleted tags: {}, files: {}",
+        resp.updated, resp.deleted, resp.fs_ops
+    );
+    if resp.new_items > 0 {
+        msg.push_str(&format!(", Add Items: {}", resp.new_items));
+    }
+    msg.push('.');
     if resp.has_skipped {
         msg.push_str(" (Some items skipped)");
     }
@@ -672,6 +694,22 @@ mod tests {
     use crate::response::Representative;
     use crate::types::{ItemId, ItemKind, Origin, SType, TypedTag};
     use std::sync::Mutex;
+
+    #[test]
+    fn replace_result_reports_updated_deleted_and_files() {
+        let resp = EditResponse {
+            updated: 1,
+            deleted: 1,
+            fs_ops: 0,
+            new_items: 0,
+            has_skipped: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_replace_result(&resp),
+            "Updated tags: 1, deleted tags: 1, files: 0. (Some items skipped)"
+        );
+    }
 
     static COLUMNS_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -936,6 +974,7 @@ mod tests {
             fs_ops: 2,
             new_items: 0,
             has_skipped: false,
+            ..Default::default()
         };
         assert_eq!(format_tag_result(&resp), "Updated tags: 1, files: 2.");
 
@@ -945,6 +984,7 @@ mod tests {
             fs_ops: 1,
             new_items: 0,
             has_skipped: false,
+            ..Default::default()
         };
         assert_eq!(format_tag_result(&resp_zero), "Updated tags: 0, files: 1.");
 
@@ -954,6 +994,7 @@ mod tests {
             fs_ops: 0,
             new_items: 1,
             has_skipped: false,
+            ..Default::default()
         };
         assert_eq!(
             format_tag_result(&resp_new),
@@ -964,13 +1005,44 @@ mod tests {
     #[test]
     fn test_format_untag_result() {
         let resp = EditResponse {
-            updated: 0,
             deleted: 3,
-            fs_ops: 0,
-            new_items: 0,
-            has_skipped: false,
+            ..Default::default()
         };
-        assert_eq!(format_untag_result(&resp), "Deleted tags: 3, files: 0.");
+        assert_eq!(format_untag_result(&resp), "Deleted (tags: 3, files: 0).");
+
+        let housed_resp = EditResponse {
+            removed_location_tags: 1,
+            housed_items: vec![ItemId::Stored(1)],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_untag_result(&housed_resp),
+            "Deleted (tags: 1, files: 0), Housed (files: 1)."
+        );
+
+        let itemfile_del_resp = EditResponse {
+            removed_location_tags: 1,
+            deleted_files: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_untag_result(&itemfile_del_resp),
+            "Deleted (tags: 1, files: 1)."
+        );
+
+        let combined_resp = EditResponse {
+            deleted: 1,
+            removed_location_tags: 2,
+            deleted_files: 1,
+            housed_items: vec![ItemId::Stored(1), ItemId::Stored(2)],
+            has_skipped: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_untag_result(&combined_resp),
+            "Deleted (tags: 3, files: 1), Housed (files: 2). \
+             (Some items skipped)"
+        );
     }
 
     #[test]
