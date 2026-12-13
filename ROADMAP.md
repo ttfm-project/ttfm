@@ -142,7 +142,10 @@ Remaining features, optimizations, and long-term vision.
 - [ ] **File Removal / Trash Operations**: Support physical deletion or safe trashing of files matching a query (e.g., `ttfm rm <QUERY>`), including automated cleanup of file references in the database and interactive confirmation.
 
 ### Search & UI Enhancements
-- [ ] **Sorting**: Sort results by Size, Date Modified, or Name.
+- [x] **Sorting**: Sort results by Size, Date Modified, or Namem or Random.
+- [ ] **Projection Sorting Keys**: Sort projection results by values other than the label itself.
+    - Aggregated value per label (e.g., `extension: &: count()` ordered by count).
+    - Tags attached to the tag that each label refers to (e.g., `project:` ordered by the `milestone` of each project tag).
 - [ ] **Output Formats**: Support JSON output.
 - [ ] **Rank Display Scaling**: Decimal representation of BigInt ranks.
 - [ ] **Rank Management by Category**: Manage rank by category and order search results by category first, so that `*:*` shows the items the user works with ahead of definition items.

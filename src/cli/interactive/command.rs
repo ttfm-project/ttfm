@@ -20,20 +20,28 @@ use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use crate::cli::format::{
-    format_tag_result, format_untag_result, print_results_with_options,
-    ColorWarningSink, FormatOptions,
+    format_replace_result, format_tag_result, format_untag_result,
+    print_results_with_options, ColorWarningSink, FormatOptions,
 };
 use crate::cli::interactive::prompt_input::is_prompt_cancelled;
 use crate::cli::interactive::state::State;
 use crate::cli::progress::MultiStageProgressView;
 use crate::config::Config;
 use crate::db::Store;
-use crate::edit::{edit_with_io, QueryType, WriteOptions};
+use crate::edit::{
+    edit_with_io, refresh_query, replace_with_io, QueryType, WriteOptions,
+};
 use crate::indexing::Indexer;
+use crate::query::error::OrderKeyNotApplicable;
+use crate::response::SearchResponse;
 use crate::search::{search, SearchOptions};
 use crate::tag::TagRegistry;
+use crate::types::{ItemId, Order, SType, Seed, TypedTag};
 
 pub const INTERACTIVE_PAGE_SIZE: usize = 20;
+const MAX_HOUSED_REFRESH_IDS: usize = 20;
+
+const REORDER_GUIDE: &str = "Use 'o default' to return to the default order, or 'o <order>' to choose another.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -46,12 +54,18 @@ pub enum Command {
         search_query: String,
         edit_query: String,
     },
+    Replace {
+        old: String,
+        new: String,
+    },
     Index(Vec<PathBuf>),
     ClearIndex {
         all: bool,
+        target: Option<String>,
     },
     Next,
     Prev,
+    Order(Vec<Order>),
     NextCols,
     PrevCols,
     Help,
@@ -67,6 +81,7 @@ pub enum CommandParseError {
     DisabledInSearched(String),
     QuoteRequired(String),
     MissingArgument(String),
+    InvalidOrder(String),
 }
 
 impl fmt::Display for CommandParseError {
@@ -92,13 +107,17 @@ impl fmt::Display for CommandParseError {
                 )
             }
             CommandParseError::QuoteRequired(cmd) => {
+                let (first, second) = argument_names(cmd);
                 write!(
                     f,
-                    "First argument to '{cmd}' must be enclosed in double quotes: {cmd} \"<search_query>\" <edit_query>"
+                    "First argument to '{cmd}' must be enclosed in double quotes: {cmd} \"<{first}>\" <{second}>"
                 )
             }
             CommandParseError::MissingArgument(arg) => {
                 write!(f, "Missing required argument: {arg}")
+            }
+            CommandParseError::InvalidOrder(msg) => {
+                write!(f, "Invalid order: {msg}")
             }
         }
     }
@@ -114,10 +133,57 @@ pub fn parse_paths(rest: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+fn parse_clear_args(rest: &str) -> Result<Command, CommandParseError> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Ok(Command::ClearIndex {
+            all: false,
+            target: None,
+        });
+    }
+    let (head, tail) = match trimmed.split_once(char::is_whitespace) {
+        Some((h, t)) => (h, t.trim()),
+        None => (trimmed, ""),
+    };
+    if head != "all" && head != "--all" {
+        return Err(CommandParseError::UnknownCommand(format!(
+            "clear {trimmed}"
+        )));
+    }
+    if tail.is_empty() {
+        return Ok(Command::ClearIndex {
+            all: true,
+            target: None,
+        });
+    }
+    let unquoted = strip_matching_quotes(tail);
+    Ok(Command::ClearIndex {
+        all: true,
+        target: Some(unquoted.to_string()),
+    })
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    for q in ['\'', '"'] {
+        if let Some(inner) = s.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            return inner;
+        }
+    }
+    s
+}
+
+fn argument_names(cmd_name: &str) -> (&'static str, &'static str) {
+    match cmd_name {
+        "r" => ("old", "new"),
+        _ => ("search_query", "edit_query"),
+    }
+}
+
 pub fn parse_quoted_search_and_rest(
     rest: &str,
     cmd_name: &str,
 ) -> Result<(String, String), CommandParseError> {
+    let (first, second) = argument_names(cmd_name);
     let trimmed = rest.trim_start();
     if !trimmed.starts_with('"') {
         return Err(CommandParseError::QuoteRequired(cmd_name.to_string()));
@@ -145,20 +211,16 @@ pub fn parse_quoted_search_and_rest(
         let raw_search_query = &after_open[..idx];
         let search_query = raw_search_query.replace("\\\"", "\"");
         if search_query.trim().is_empty() {
-            return Err(CommandParseError::MissingArgument(
-                "search_query".to_string(),
-            ));
+            return Err(CommandParseError::MissingArgument(first.to_string()));
         }
         let remaining = after_open[idx + 1..].trim();
         if remaining.is_empty() {
-            return Err(CommandParseError::MissingArgument(
-                "edit_query".to_string(),
-            ));
+            return Err(CommandParseError::MissingArgument(second.to_string()));
         }
         let edit_query = if remaining == "\"\"" {
-            if cmd_name == "u" {
+            if matches!(cmd_name, "u" | "r") {
                 return Err(CommandParseError::MissingArgument(
-                    "edit_query".to_string(),
+                    second.to_string(),
                 ));
             }
             String::new()
@@ -239,6 +301,13 @@ pub fn parse_command(
                 edit_query,
             })
         }
+        "r" => {
+            if !is_searched {
+                return Err(CommandParseError::DisabledInInit('r'));
+            }
+            let (old, new) = parse_quoted_search_and_rest(rest, "r")?;
+            Ok(Command::Replace { old, new })
+        }
         "i" => {
             if is_searched {
                 return Err(CommandParseError::DisabledInSearched(
@@ -267,6 +336,19 @@ pub fn parse_command(
                 Ok(Command::Prev)
             }
         }
+        "o" => {
+            if !is_searched {
+                return Err(CommandParseError::DisabledInInit('o'));
+            }
+            if rest.is_empty() {
+                return Err(CommandParseError::MissingArgument(
+                    "order".to_string(),
+                ));
+            }
+            Order::parse_list(rest)
+                .map(Command::Order)
+                .map_err(CommandParseError::InvalidOrder)
+        }
         "h" | "help" => Ok(Command::Help),
         ">" => {
             if !is_searched {
@@ -286,8 +368,7 @@ pub fn parse_command(
             if is_searched {
                 Err(CommandParseError::DisabledInSearched("clear".to_string()))
             } else {
-                let all = rest == "all" || rest == "--all";
-                Ok(Command::ClearIndex { all })
+                parse_clear_args(rest)
             }
         }
         "m" => Ok(Command::Menu),
@@ -321,6 +402,10 @@ fn render_response<W: Write>(
             wide: false,
             col_offset: cur_col_offset,
             current_offset: cur_offset,
+            search: crate::search::SearchOptions {
+                order: state.order().to_vec(),
+                ..Default::default()
+            },
         },
     );
     state.set_next_col_offset(if paging.has_next {
@@ -339,13 +424,21 @@ fn render_current_page<W: Write, E: Write>(
     output: &mut W,
     err_out: &mut E,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (query, cid, page_start) = match state {
+    let (query, cid, page_start, order, seed) = match state {
         State::Searched {
             query,
             cid,
             page_start,
+            order,
+            seed,
             ..
-        } => (query.clone(), cid.clone(), *page_start),
+        } => (
+            query.clone(),
+            cid.clone(),
+            *page_start,
+            order.clone(),
+            *seed,
+        ),
         _ => return Ok(()),
     };
     let opts = SearchOptions {
@@ -353,7 +446,8 @@ fn render_current_page<W: Write, E: Write>(
         offset: Some(page_start),
         cid,
         cache: true,
-        order: Vec::new(),
+        order,
+        seed,
         short: false,
     };
     let mut sink = ColorWarningSink { writer: err_out };
@@ -361,7 +455,128 @@ fn render_current_page<W: Write, E: Write>(
     render_response(&resp, &query, state, store, registry, output)
 }
 
-fn execute_search_and_render<W: Write, E: Write>(
+fn housed_refresh_query(housed_items: &[ItemId]) -> Option<String> {
+    if housed_items.is_empty() {
+        return None;
+    }
+    if housed_items.len() > MAX_HOUSED_REFRESH_IDS {
+        return Some("itemfile:*".to_string());
+    }
+    let parts: Vec<String> = housed_items
+        .iter()
+        .map(|id| {
+            let label = TypedTag::new(SType::ItemId, id.as_i64()).as_str();
+            format!("item_id:{label}")
+        })
+        .collect();
+    Some(parts.join(" | "))
+}
+
+fn report_refresh_error<W: Write, E: Write>(
+    err: &(dyn std::error::Error + 'static),
+    state: &mut State,
+    output: &mut W,
+    err_out: &mut E,
+) -> Result<(), Box<dyn std::error::Error>> {
+    writeln!(err_out, "Error refreshing search: {err}")?;
+    if err.downcast_ref::<OrderKeyNotApplicable>().is_some() {
+        writeln!(
+            err_out,
+            "The list above is from before the edit. {REORDER_GUIDE}"
+        )?;
+    } else {
+        state.clear();
+    }
+    print_menu(output, state)?;
+    Ok(())
+}
+
+fn refresh_after_edit<W: Write, E: Write>(
+    search_query: &str,
+    state: &mut State,
+    store: &Store,
+    registry: &TagRegistry,
+    output: &mut W,
+    err_out: &mut E,
+) -> Result<(), Box<dyn std::error::Error>> {
+    refresh_after_edit_with_fallback(
+        search_query,
+        None,
+        state,
+        store,
+        registry,
+        output,
+        err_out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_after_edit_with_fallback<W: Write, E: Write>(
+    search_query: &str,
+    fallback_query: Option<&str>,
+    state: &mut State,
+    store: &Store,
+    registry: &TagRegistry,
+    output: &mut W,
+    err_out: &mut E,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let State::Searched { cid, .. } = state {
+        *cid = None;
+    }
+    let (order, seed) = (state.order().to_vec(), state.seed());
+    let opts = SearchOptions {
+        n: Some(INTERACTIVE_PAGE_SIZE),
+        offset: Some(0),
+        cid: None,
+        cache: true,
+        order: order.clone(),
+        seed,
+        short: false,
+    };
+    let search_res = {
+        let mut sink = ColorWarningSink {
+            writer: &mut *err_out,
+        };
+        search(store, registry, search_query, opts, &mut sink).map_err(
+            |e| -> Box<dyn std::error::Error> {
+                e.reallocate_into_boxed_dyn_error_without_backtrace()
+            },
+        )
+    };
+    let resp = match search_res {
+        Ok(resp) => resp,
+        Err(e) => {
+            report_refresh_error(&*e, state, output, err_out)?;
+            return Ok(());
+        }
+    };
+    let render_res = if let Some(fb) =
+        fallback_query.filter(|_| resp.results.is_empty())
+    {
+        execute_search_and_render(
+            fb, 0, None, order, seed, state, store, registry, output, err_out,
+        )
+    } else {
+        render_search_response(
+            search_query,
+            0,
+            order,
+            seed,
+            resp,
+            state,
+            store,
+            registry,
+            output,
+        )
+    };
+    if let Err(e) = render_res {
+        report_refresh_error(&*e, state, output, err_out)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_page_or_guide_reorder<W: Write, E: Write>(
     query: &str,
     page_start: usize,
     cid: Option<String>,
@@ -371,16 +586,33 @@ fn execute_search_and_render<W: Write, E: Write>(
     output: &mut W,
     err_out: &mut E,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let opts = SearchOptions {
-        n: Some(INTERACTIVE_PAGE_SIZE),
-        offset: Some(page_start),
-        cid: cid.clone(),
-        cache: true,
-        order: Vec::new(),
-        short: false,
-    };
-    let mut sink = ColorWarningSink { writer: err_out };
-    let resp = search(store, registry, query, opts, &mut sink)?;
+    let (order, seed) = (state.order().to_vec(), state.seed());
+    match execute_search_and_render(
+        query, page_start, cid, order, seed, state, store, registry, output,
+        err_out,
+    ) {
+        Err(e) if e.downcast_ref::<OrderKeyNotApplicable>().is_some() => {
+            writeln!(err_out, "Error: {e}")?;
+            writeln!(err_out, "{REORDER_GUIDE}")?;
+            print_menu(output, state)?;
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_search_response<W: Write>(
+    query: &str,
+    page_start: usize,
+    order: Vec<Order>,
+    seed: Seed,
+    resp: SearchResponse,
+    state: &mut State,
+    store: &Store,
+    registry: &TagRegistry,
+    output: &mut W,
+) -> Result<(), Box<dyn std::error::Error>> {
     if page_start > 0 && resp.results.is_empty() {
         writeln!(output, "No more items.")?;
         if let State::Searched {
@@ -395,24 +627,66 @@ fn execute_search_and_render<W: Write, E: Write>(
         print_menu(output, state)?;
         return Ok(());
     }
-    let returns_items = match state {
+    let shape = match state {
         State::Searched {
-            query: q,
-            returns_items,
-            ..
-        } if q == query => *returns_items,
-        _ => crate::search::returns_items(store, registry, query)?,
+            query: q, shape, ..
+        } if q == query => shape.clone(),
+        _ => crate::search::result_shape(store, registry, query)?,
+    };
+    let (order, carried_seed) = if shape.applies_order {
+        let carried_seed = match (seed, resp.seed) {
+            (Seed::Default, _) | (_, None) => seed,
+            (_, Some(v)) => Seed::Value(v),
+        };
+        (order, carried_seed)
+    } else {
+        (Vec::new(), Seed::Default)
     };
     state.to_searched_at_page(
         query.to_string(),
-        returns_items,
+        shape,
         resp.cid.clone(),
+        order,
+        carried_seed,
         page_start,
         resp.results.len(),
         resp.total_count,
         resp.has_more,
     );
     render_response(&resp, query, state, store, registry, output)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_search_and_render<W: Write, E: Write>(
+    query: &str,
+    page_start: usize,
+    cid: Option<String>,
+    order: Vec<Order>,
+    seed: Seed,
+    state: &mut State,
+    store: &Store,
+    registry: &TagRegistry,
+    output: &mut W,
+    err_out: &mut E,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let opts = SearchOptions {
+        n: Some(INTERACTIVE_PAGE_SIZE),
+        offset: Some(page_start),
+        cid: cid.clone(),
+        cache: true,
+        order: order.clone(),
+        seed,
+        short: false,
+    };
+    let mut sink = ColorWarningSink { writer: err_out };
+    let resp = search(store, registry, query, opts, &mut sink).map_err(
+        |e| -> Box<dyn std::error::Error> {
+            e.reallocate_into_boxed_dyn_error_without_backtrace()
+        },
+    )?;
+    render_search_response(
+        query, page_start, order, seed, resp, state, store, registry, output,
+    )
 }
 
 pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
@@ -433,7 +707,16 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
     match cmd {
         Command::Search(q) => {
             execute_search_and_render(
-                &q, 0, None, state, store, registry, output, err_out,
+                &q,
+                0,
+                None,
+                Vec::new(),
+                Seed::Default,
+                state,
+                store,
+                registry,
+                output,
+                err_out,
             )?;
         }
         Command::Tag {
@@ -476,23 +759,14 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             writeln!(output, "{}", format_tag_result(&resp))?;
 
             if resp.updated > 0 || resp.deleted > 0 || resp.fs_ops > 0 {
-                if let State::Searched { cid, .. } = state {
-                    *cid = None;
-                }
-                if let Err(e) = execute_search_and_render(
+                refresh_after_edit(
                     &search_query,
-                    0,
-                    None,
                     state,
                     store,
                     registry,
                     output,
                     err_out,
-                ) {
-                    writeln!(err_out, "Error refreshing search: {e}")?;
-                    state.clear();
-                    print_menu(output, state)?;
-                }
+                )?;
             }
         }
         Command::Untag {
@@ -534,24 +808,56 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             };
             writeln!(output, "{}", format_untag_result(&resp))?;
 
+            let fallback = housed_refresh_query(&resp.housed_items);
             if resp.updated > 0 || resp.deleted > 0 || resp.fs_ops > 0 {
-                if let State::Searched { cid, .. } = state {
-                    *cid = None;
-                }
-                if let Err(e) = execute_search_and_render(
+                refresh_after_edit_with_fallback(
                     &search_query,
-                    0,
-                    None,
+                    fallback.as_deref(),
                     state,
                     store,
                     registry,
                     output,
                     err_out,
-                ) {
-                    writeln!(err_out, "Error refreshing search: {e}")?;
+                )?;
+            }
+        }
+        Command::Replace { old, new } => {
+            let resp = match replace_with_io(
+                store,
+                registry,
+                &old,
+                &new,
+                write_options,
+                &mut sink,
+                input,
+                output,
+            ) {
+                Ok(r) => r,
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(is_prompt_cancelled) =>
+                {
+                    writeln!(output, "Cancelled.")?;
+                    print_menu(output, state)?;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    writeln!(err_out, "Error: {e}")?;
                     state.clear();
                     print_menu(output, state)?;
+                    return Ok(true);
                 }
+            };
+            writeln!(output, "{}", format_replace_result(&resp))?;
+            if resp.updated > 0 || resp.deleted > 0 || resp.fs_ops > 0 {
+                refresh_after_edit(
+                    &refresh_query(&old, &new, registry),
+                    state,
+                    store,
+                    registry,
+                    output,
+                    err_out,
+                )?;
             }
         }
         Command::Next => {
@@ -561,7 +867,7 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                 } => (query.clone(), cid.clone(), *offset),
                 _ => return Ok(true),
             };
-            execute_search_and_render(
+            render_page_or_guide_reorder(
                 &query, offset, cid, state, store, registry, output, err_out,
             )?;
         }
@@ -581,7 +887,7 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             } else {
                 let prev_offset =
                     page_start.saturating_sub(INTERACTIVE_PAGE_SIZE);
-                execute_search_and_render(
+                render_page_or_guide_reorder(
                     &query,
                     prev_offset,
                     cid,
@@ -591,6 +897,30 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                     output,
                     err_out,
                 )?;
+            }
+        }
+        Command::Order(order) => {
+            let (query, cid) = match state {
+                State::Searched {
+                    query, cid, shape, ..
+                } if shape.applies_order => (query.clone(), cid.clone()),
+                State::Searched { .. } => {
+                    print_menu(output, state)?;
+                    return Ok(true);
+                }
+                _ => return Ok(true),
+            };
+            let seed = if order.iter().any(Order::is_random) {
+                Seed::Rand
+            } else {
+                Seed::Default
+            };
+            if let Err(e) = execute_search_and_render(
+                &query, 0, cid, order, seed, state, store, registry, output,
+                err_out,
+            ) {
+                writeln!(err_out, "Error: {e}")?;
+                print_menu(output, state)?;
             }
         }
         Command::NextCols => {
@@ -650,14 +980,52 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                 *last_indexed_path = first.to_string_lossy().to_string();
             }
         }
-        Command::ClearIndex { all } => {
+        Command::ClearIndex { all, target } => {
             let should_prompt =
                 write_options.confirm != crate::config::ConfirmMode::Never;
+            let home = store.home_dir();
+            let clear_plan = if all {
+                let resolved = crate::itemfile::resolve_clear_all_for_home(
+                    &home,
+                    target.as_deref(),
+                )?;
+                let plan = crate::itemfile::inspect_clear_all(&home, resolved)?;
+                let hint_hash = plan
+                    .delete_db
+                    .then_some(plan.current_db_hash.as_deref())
+                    .flatten();
+                crate::itemfile::warn_absent_villas_for_clear(
+                    &plan.absent_villas,
+                    hint_hash,
+                    &mut sink,
+                );
+                Some(plan)
+            } else {
+                None
+            };
             let proceed = if should_prompt {
-                let prompt_msg = if all {
-                    "Clear entire database including user tags? [y/N]: "
+                let prompt_msg = if let Some(ref plan) = clear_plan {
+                    let hint_hash = plan
+                        .delete_db
+                        .then_some(plan.current_db_hash.as_deref())
+                        .flatten();
+                    let warn = crate::itemfile::format_clear_all_warning(
+                        plan.itemfile_count,
+                        &plan.absent_villas,
+                        hint_hash,
+                    );
+                    let base_q = if plan.delete_db {
+                        "Clear entire database including user tags?"
+                    } else {
+                        "Delete selected villa generation?"
+                    };
+                    if warn.is_empty() {
+                        format!("{base_q} [y/N]: ")
+                    } else {
+                        format!("{base_q} {warn} [y/N]: ")
+                    }
                 } else {
-                    "Clear indexed files? [y/N]: "
+                    "Clear indexed files? [y/N]: ".to_string()
                 };
                 write!(output, "{prompt_msg}")?;
                 output.flush()?;
@@ -674,10 +1042,18 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                 true
             };
             if proceed {
-                if all {
-                    store.clear()?;
-                    Indexer::new(store, registry).initialize_tables()?;
-                    writeln!(output, "Database cleared successfully.")?;
+                if let Some(plan) = clear_plan {
+                    crate::itemfile::execute_clear_all_itemfiles(&plan)?;
+                    if plan.delete_db {
+                        store.clear()?;
+                        Indexer::new(store, registry).initialize_tables()?;
+                        writeln!(output, "Database cleared successfully.")?;
+                    } else {
+                        writeln!(
+                            output,
+                            "Villa generation cleared successfully."
+                        )?;
+                    }
                 } else {
                     store.clear_index()?;
                     Indexer::new(store, registry).initialize_tables()?;
@@ -715,15 +1091,18 @@ Commands:
   s <query>                 \x1b[2m# Search with TTQL query\x1b[0m          p \x1b[2m# Previous page of search results\x1b[0m
   t \"<search_query>\" <edit> \x1b[2m# Add or update tags (empty store)\x1b[0m n \x1b[2m# Next page of search results\x1b[0m
   u \"<search_query>\" <tag>  \x1b[2m# Remove tags from matched items\x1b[0m  < \x1b[2m# Show left columns (horizontal scroll)\x1b[0m
+  r \"<old>\" <new>           \x1b[2m# Replace the last tag of <old>\x1b[0m
   i <paths>...              \x1b[2m# Index directories (Init only)\x1b[0m   > \x1b[2m# Show right columns (horizontal scroll)\x1b[0m
-  clear [all]               \x1b[2m# Clear file index or database\x1b[0m    h \x1b[2m# Show this help\x1b[0m / m \x1b[2m# Show menu\x1b[0m
+  clear [all [<id> | *]]     \x1b[2m# Clear file index or database\x1b[0m    h \x1b[2m# Show this help\x1b[0m / m \x1b[2m# Show menu\x1b[0m
   q                         \x1b[2m# Clear search context / Quit\x1b[0m
+  o <order>                 \x1b[2m# Sort: <type>: [::desc], random\x1b[0m
 
 Syntax & Examples:
 Basic Tags (type:label):                                              Show types/labels/tags definitions & Storing:
   s extension:rs \x1b[2m# Search items by tag\x1b[0m                                  s extension: \x1b[2m# List distinct labels of type\x1b[0m
   t \"extension:rs\" project:alpha \x1b[2m# Add tag to matched items\x1b[0m             s label: \x1b[2m# List all labels across indexed items\x1b[0m
   u \"extension:rs\" status:draft \x1b[2m# Remove tag from matched items\x1b[0m         s type:* \x1b[2m# List all type definitions\x1b[0m
+  r \"project:A\" project:B \x1b[2m# Replace a tag on matched items\x1b[0m
                                                                         s type: \x1b[2m# List distinct types across indexed items\x1b[0m
 Set Operations (&, |, -):                                               s tag: \x1b[2m# List all tags across indexed items\x1b[0m
   s extension:rs & project:ttfm \x1b[2m# Intersection (AND)\x1b[0m                    u \"extension:rs\" project: \x1b[2m# Remove all tags of type\x1b[0m
@@ -743,9 +1122,11 @@ Comparisons & Ranges:
   s mtime:today \x1b[2m# Relative date search\x1b[0m                                  s path:^/mnt/*/: &: sum(size:) \x1b[2m# Pattern group with sum\x1b[0m
   t \"size:>1GB\" tag:huge \x1b[2m# Tag comparison match\x1b[0m                         s parentdir: &: count() :> 10 \x1b[2m# Filter groups\x1b[0m
                                                                         t \"parentdir: &: count() :> 10\" status:busy \x1b[2m# Tag groups\x1b[0m
-Eval (q()):
-  s q(milestone:m1) & extension:rs \x1b[2m# Expand definition tags\x1b[0m
-  t \"q(milestone:m1)\" status:ready \x1b[2m# Tag from definition\x1b[0m
+Eval (q()):                                                           Ordering (o):
+  s q(milestone:m1) & extension:rs \x1b[2m# Expand definition tags\x1b[0m             o size: ::desc \x1b[2m# Sort by a type, descending\x1b[0m
+  t \"q(milestone:m1)\" status:ready \x1b[2m# Tag from definition\x1b[0m                o extension:, size: ::desc \x1b[2m# Multiple keys (asc by default)\x1b[0m
+                                                                        o random \x1b[2m# Random order with a new seed\x1b[0m
+                                                                        o default \x1b[2m# Back to the default order\x1b[0m
 
 Key bindings:
   Tab                 Show / cycle completion candidates (dynamic paging)
@@ -773,9 +1154,13 @@ pub fn print_menu<W: Write>(out: &mut W, state: &State) -> std::io::Result<()> {
             writeln!(out, "  h : Help")?;
             writeln!(out, "  m : Show menu")?;
             writeln!(out, "  q : Quit")?;
-            writeln!(out, "  clear : Clear indexed files (or `clear all`)")?;
+            writeln!(
+                out,
+                "  clear : Clear indexed files (or `clear all [<id> | *]`)"
+            )?;
         }
         State::Searched {
+            shape,
             page_start,
             has_more,
             next_col_offset,
@@ -786,7 +1171,11 @@ pub fn print_menu<W: Write>(out: &mut W, state: &State) -> std::io::Result<()> {
                 "s \x1b[2msearch\x1b[0m".to_string(),
                 "t \x1b[2mtag\x1b[0m".to_string(),
                 "u \x1b[2muntag\x1b[0m".to_string(),
+                "r \x1b[2mreplace\x1b[0m".to_string(),
             ];
+            if shape.applies_order {
+                items.push("o \x1b[2morder\x1b[0m".to_string());
+            }
             if *page_start > 0 {
                 items.push("p \x1b[2mprev\x1b[0m".to_string());
             }
@@ -810,6 +1199,52 @@ pub fn print_menu<W: Write>(out: &mut W, state: &State) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn searched_state() -> State {
+        let mut state = State::new();
+        state.to_searched(
+            "foo".to_string(),
+            crate::search::ResultShape::ITEMS,
+            None,
+            0,
+            Some(10),
+            false,
+        );
+        state
+    }
+
+    #[test]
+    fn r_parses_quoted_old_and_new() {
+        assert_eq!(
+            parse_command("r \"project:A & status:wip\" \"status:done\"", true)
+                .unwrap(),
+            Command::Replace {
+                old: "project:A & status:wip".into(),
+                new: "status:done".into(),
+            }
+        );
+        assert_eq!(
+            parse_command("r \"project:A\" status:A", false),
+            Err(CommandParseError::DisabledInInit('r'))
+        );
+        assert_eq!(
+            parse_command("r project:A status:A", true),
+            Err(CommandParseError::QuoteRequired("r".into()))
+        );
+        assert_eq!(
+            parse_command("r \"project:A\" \"\"", true),
+            Err(CommandParseError::MissingArgument("new".into()))
+        );
+    }
+
+    #[test]
+    fn searched_menu_lists_r() {
+        let mut out = Vec::new();
+        print_menu(&mut out, &searched_state()).unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("r \x1b[2mreplace\x1b[0m"));
+    }
 
     #[test]
     fn test_parse_quotes_with_internal_quotes_and_requirements() {
@@ -1117,16 +1552,40 @@ mod tests {
     fn test_parse_clear_command() {
         assert_eq!(
             parse_command("clear", false).unwrap(),
-            Command::ClearIndex { all: false }
+            Command::ClearIndex {
+                all: false,
+                target: None,
+            }
         );
         assert_eq!(
             parse_command("clear all", false).unwrap(),
-            Command::ClearIndex { all: true }
+            Command::ClearIndex {
+                all: true,
+                target: None,
+            }
         );
         assert_eq!(
             parse_command("clear --all", false).unwrap(),
-            Command::ClearIndex { all: true }
+            Command::ClearIndex {
+                all: true,
+                target: None,
+            }
         );
+        assert_eq!(
+            parse_command("clear all db_12345678", false).unwrap(),
+            Command::ClearIndex {
+                all: true,
+                target: Some("db_12345678".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_command("clear all '*'", false).unwrap(),
+            Command::ClearIndex {
+                all: true,
+                target: Some("*".to_string()),
+            }
+        );
+        assert!(parse_command("clear db_12345678", false).is_err());
         assert!(matches!(
             parse_command("clear", true),
             Err(CommandParseError::DisabledInSearched(ref s)) if s == "clear"
@@ -1148,7 +1607,10 @@ mod tests {
         let mut err_out = Vec::new();
 
         let cont = dispatch_command(
-            Command::ClearIndex { all: false },
+            Command::ClearIndex {
+                all: false,
+                target: None,
+            },
             &mut state,
             &store,
             &registry,
@@ -1167,7 +1629,10 @@ mod tests {
         let mut input_yes = std::io::Cursor::new(b"y\n");
         let mut output_yes = Vec::new();
         let cont = dispatch_command(
-            Command::ClearIndex { all: false },
+            Command::ClearIndex {
+                all: false,
+                target: None,
+            },
             &mut state,
             &store,
             &registry,
@@ -1213,7 +1678,7 @@ mod tests {
         let mut searched_state = State::new();
         searched_state.to_searched(
             "foo".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             None,
             0,
             Some(10),
@@ -1233,8 +1698,10 @@ mod tests {
         let mut st_first = State::new();
         st_first.to_searched_at_page(
             "foo".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             None,
+            Vec::new(),
+            Seed::Default,
             0,
             20,
             None,
@@ -1252,8 +1719,10 @@ mod tests {
         let mut st_second = State::new();
         st_second.to_searched_at_page(
             "foo".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             None,
+            Vec::new(),
+            Seed::Default,
             20,
             10,
             None,
@@ -1283,7 +1752,7 @@ mod tests {
         let mut searched_state = State::new();
         searched_state.to_searched(
             "foo".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             Some("cid".to_string()),
             0,
             Some(10),
@@ -1356,7 +1825,10 @@ mod tests {
         let mut err_out = Vec::new();
 
         let cont = dispatch_command(
-            Command::ClearIndex { all: false },
+            Command::ClearIndex {
+                all: false,
+                target: None,
+            },
             &mut state,
             &store,
             &registry,
@@ -1394,7 +1866,14 @@ mod tests {
         let write_opts = WriteOptions::default();
         let mut path = ".".to_string();
         let mut state = State::new();
-        state.to_searched("dummy".to_string(), true, None, 0, Some(0), false);
+        state.to_searched(
+            "dummy".to_string(),
+            crate::search::ResultShape::ITEMS,
+            None,
+            0,
+            Some(0),
+            false,
+        );
 
         // next_col_offset is None initially
         let mut out_next = Vec::new();
@@ -1446,8 +1925,10 @@ mod tests {
         let mut state = State::new();
         state.to_searched_at_page(
             "ext:rs".to_string(),
-            true,
+            crate::search::ResultShape::ITEMS,
             None,
+            Vec::new(),
+            Seed::Default,
             0,
             5,
             Some(5),
@@ -1457,7 +1938,15 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         execute_search_and_render(
-            "ext:rs", 20, None, &mut state, &store, &registry, &mut out,
+            "ext:rs",
+            20,
+            None,
+            Vec::new(),
+            Seed::Default,
+            &mut state,
+            &store,
+            &registry,
+            &mut out,
             &mut err,
         )
         .unwrap();
@@ -1499,6 +1988,41 @@ mod tests {
         // Verify that strip_ansi_codes completely strips ANSI escapes
         let stripped = console::strip_ansi_codes(HELP_TEXT);
         assert!(!stripped.contains("\x1b["));
+    }
+
+    #[test]
+    fn help_command_lines_fit_left_column() {
+        let stripped = console::strip_ansi_codes(HELP_TEXT);
+        let lines: Vec<&str> = stripped.lines().collect();
+        let right_col = lines
+            .iter()
+            .find(|l| l.starts_with("  s <query>"))
+            .and_then(|l| l.find("p #"))
+            .unwrap();
+        for prefix in ["  q ", "  o <order>"] {
+            let line = lines.iter().find(|l| l.starts_with(prefix)).unwrap();
+            assert!(line.trim_end().len() < right_col, "{line}");
+        }
+    }
+
+    #[test]
+    fn help_shows_order_examples() {
+        let stripped = console::strip_ansi_codes(HELP_TEXT);
+        let col = |needle: &str| {
+            stripped
+                .lines()
+                .find_map(|l| l.find(needle))
+                .unwrap_or_else(|| panic!("{needle}"))
+        };
+        assert_eq!(col("Ordering (o):"), col("Nesting (&:):"));
+        for example in [
+            "o size: ::desc #",
+            "o extension:, size: ::desc #",
+            "o random #",
+            "o default #",
+        ] {
+            assert_eq!(col(example), col("s count() #"), "{example}");
+        }
     }
 
     struct CancelledInput;
@@ -1668,7 +2192,10 @@ mod tests {
             .unwrap();
         let mut output = Vec::new();
         let cont = dispatch_command(
-            Command::ClearIndex { all: false },
+            Command::ClearIndex {
+                all: false,
+                target: None,
+            },
             &mut State::new(),
             &store,
             &registry,
@@ -1691,5 +2218,274 @@ mod tests {
         .unwrap()
         .results
         .is_empty());
+    }
+
+    #[test]
+    fn test_dispatch_clear_all_deletes_itemfiles_and_warns_absent_villa() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let store = Store::open(home.join("db")).unwrap();
+        let registry = TagRegistry::with_standard();
+        Indexer::new(&store, &registry).initialize_tables().unwrap();
+
+        let itemfile_dir = store.itemfile_dir();
+        let fid = crate::types::Origin::File.block_lo() + 1;
+        let slot = itemfile_dir.join(fid.to_string());
+        std::fs::create_dir_all(&slot).unwrap();
+        let ip = slot.join("a.txt");
+        std::fs::write(&ip, "hello").unwrap();
+
+        let absent_villa = dir.path().join("missing_drive/.ttfm_villa");
+        Config::register_villa_path(&store.config_path(), &absent_villa)
+            .unwrap();
+
+        let mut out_no = Vec::new();
+        let mut err_no = Vec::new();
+        dispatch_command(
+            Command::ClearIndex {
+                all: true,
+                target: None,
+            },
+            &mut State::new(),
+            &store,
+            &registry,
+            &Config::default(),
+            WriteOptions::interactive(),
+            &mut ".".to_string(),
+            &mut std::io::Cursor::new(b"n\n"),
+            &mut out_no,
+            &mut err_no,
+        )
+        .unwrap();
+        let out_no_str = String::from_utf8(out_no).unwrap();
+        assert!(out_no_str.contains("1 itemfile(s)"));
+        assert!(out_no_str.contains("missing_drive"));
+        let err_no_str = String::from_utf8(err_no).unwrap();
+        assert!(err_no_str.contains("missing_drive"));
+        assert!(ip.exists());
+
+        let mut out_yes = Vec::new();
+        let mut err_yes = Vec::new();
+        dispatch_command(
+            Command::ClearIndex {
+                all: true,
+                target: None,
+            },
+            &mut State::new(),
+            &store,
+            &registry,
+            &Config::default(),
+            WriteOptions::interactive(),
+            &mut ".".to_string(),
+            &mut std::io::Cursor::new(b"y\n"),
+            &mut out_yes,
+            &mut err_yes,
+        )
+        .unwrap();
+        assert!(!ip.exists());
+        assert!(!slot.exists());
+        let err_str = String::from_utf8(err_yes).unwrap();
+        assert!(err_str.contains("missing_drive"));
+
+        // M-9: Absent villa still warned in prompt even with 0 accessible itemfiles
+        let mut out_absent_only = Vec::new();
+        let mut err_absent_only = Vec::new();
+        dispatch_command(
+            Command::ClearIndex {
+                all: true,
+                target: None,
+            },
+            &mut State::new(),
+            &store,
+            &registry,
+            &Config::default(),
+            WriteOptions::interactive(),
+            &mut ".".to_string(),
+            &mut std::io::Cursor::new(b"n\n"),
+            &mut out_absent_only,
+            &mut err_absent_only,
+        )
+        .unwrap();
+        let out_ao = String::from_utf8(out_absent_only).unwrap();
+        assert!(out_ao.contains("absent villa"));
+        assert!(out_ao.contains("missing_drive"));
+
+        // Generation-targeted clear in interactive mode preserves DB
+        let v_ok = dir.path().join("v_ok");
+        let old_gen = v_ok.join("db_11223344");
+        std::fs::create_dir_all(old_gen.join("itemfile")).unwrap();
+        Config::register_villa_path(&store.config_path(), &v_ok).unwrap();
+        let mut out_gen = Vec::new();
+        let mut err_gen = Vec::new();
+        dispatch_command(
+            Command::ClearIndex {
+                all: true,
+                target: Some("db_11223344".to_string()),
+            },
+            &mut State::new(),
+            &store,
+            &registry,
+            &Config::default(),
+            WriteOptions::interactive(),
+            &mut ".".to_string(),
+            &mut std::io::Cursor::new(b"y\n"),
+            &mut out_gen,
+            &mut err_gen,
+        )
+        .unwrap();
+        assert!(!old_gen.exists());
+        assert!(v_ok.exists());
+        assert!(home.join("db/info.toml").exists());
+    }
+
+    #[test]
+    fn test_housed_refresh_query() {
+        use crate::types::Origin;
+        let lo = Origin::File.block_lo();
+        assert_eq!(housed_refresh_query(&[]), None);
+        assert_eq!(
+            housed_refresh_query(&[ItemId::Stored(lo + 1)]),
+            Some("item_id:File(1)".to_string())
+        );
+        assert_eq!(
+            housed_refresh_query(&[
+                ItemId::Stored(lo + 1),
+                ItemId::Stored(lo + 2),
+            ]),
+            Some("item_id:File(1) | item_id:File(2)".to_string())
+        );
+        let many: Vec<ItemId> =
+            (1..=21).map(|i| ItemId::Stored(lo + i)).collect();
+        assert_eq!(housed_refresh_query(&many), Some("itemfile:*".to_string()));
+    }
+
+    #[test]
+    fn test_dispatch_untag_path_falls_back_to_item_id_when_empty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let registry = TagRegistry::with_standard();
+        Indexer::new(&store, &registry).initialize_tables().unwrap();
+
+        let file_path = dir.path().join("a.txt");
+        std::fs::write(&file_path, "hello").unwrap();
+        Indexer::new(&store, &registry)
+            .run_single(dir.path(), None, false)
+            .unwrap();
+
+        let config = Config::default();
+        let mut write_opts = WriteOptions::default();
+        write_opts.confirm = crate::config::ConfirmMode::Never;
+        let mut path = ".".to_string();
+        let mut state = State::new();
+        let (mut out1, mut err1) = (Vec::new(), Vec::new());
+        dispatch_command(
+            Command::Search("filename:a.txt".to_string()),
+            &mut state,
+            &store,
+            &registry,
+            &config,
+            write_opts.clone(),
+            &mut path,
+            &mut std::io::Cursor::new(b""),
+            &mut out1,
+            &mut err1,
+        )
+        .unwrap();
+
+        let (mut out2, mut err2) = (Vec::new(), Vec::new());
+        dispatch_command(
+            Command::Untag {
+                search_query: "filename:a.txt".to_string(),
+                edit_query: "path:".to_string(),
+            },
+            &mut state,
+            &store,
+            &registry,
+            &config,
+            write_opts,
+            &mut path,
+            &mut std::io::Cursor::new(b""),
+            &mut out2,
+            &mut err2,
+        )
+        .unwrap();
+        let text = String::from_utf8(out2).unwrap();
+        assert!(
+            text.contains("Deleted (tags: 1, files: 0), Housed (files: 1)."),
+            "{text}"
+        );
+        assert!(!text.contains("No items found."), "{text}");
+        let last = state.last_query().unwrap();
+        assert!(last.starts_with("item_id:File("), "got {last}");
+    }
+
+    #[test]
+    fn test_dispatch_untag_path_keeps_original_query_when_non_empty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let registry = TagRegistry::with_standard();
+        Indexer::new(&store, &registry).initialize_tables().unwrap();
+
+        let file_path = dir.path().join("a.txt");
+        std::fs::write(&file_path, "hello").unwrap();
+        Indexer::new(&store, &registry)
+            .run_single(dir.path(), None, false)
+            .unwrap();
+
+        let mut sink = Vec::new();
+        let opts = WriteOptions::noconfirm();
+        crate::edit::edit(
+            &store,
+            &registry,
+            "filename:a.txt",
+            Some("project:keep"),
+            QueryType::Tag,
+            None,
+            opts.clone(),
+            &mut sink,
+        )
+        .unwrap();
+
+        let config = Config::default();
+        let mut path = ".".to_string();
+        let mut state = State::new();
+        let (mut out1, mut err1) = (Vec::new(), Vec::new());
+        dispatch_command(
+            Command::Search("project:keep".to_string()),
+            &mut state,
+            &store,
+            &registry,
+            &config,
+            opts.clone(),
+            &mut path,
+            &mut std::io::Cursor::new(b""),
+            &mut out1,
+            &mut err1,
+        )
+        .unwrap();
+
+        let (mut out2, mut err2) = (Vec::new(), Vec::new());
+        dispatch_command(
+            Command::Untag {
+                search_query: "project:keep".to_string(),
+                edit_query: "path:".to_string(),
+            },
+            &mut state,
+            &store,
+            &registry,
+            &config,
+            opts,
+            &mut path,
+            &mut std::io::Cursor::new(b""),
+            &mut out2,
+            &mut err2,
+        )
+        .unwrap();
+        let text = String::from_utf8(out2).unwrap();
+        assert!(
+            text.contains("Deleted (tags: 1, files: 0), Housed (files: 1)."),
+            "{text}"
+        );
+        assert_eq!(state.last_query(), Some("project:keep"));
     }
 }

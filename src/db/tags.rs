@@ -19,13 +19,13 @@ use crate::db::{Col, DuckDbFunc, Store, TargetTable, Tbl};
 use crate::query::ast::{Operand, QueryNode};
 use crate::query::lens_reader::ReadRule;
 use crate::tag::TagRegistry;
-use crate::types::{Origin, TagType};
+use crate::types::{Origin, SType, TagType};
 use crate::util;
 use anyhow::Result;
 use duckdb::Connection;
 use sea_query::{
-    CommonTableExpression, Expr, Func, JoinType, PostgresQueryBuilder, Query,
-    SelectStatement, UnionType, WithClause,
+    CommonTableExpression, Condition, Expr, Func, JoinType,
+    PostgresQueryBuilder, Query, SelectStatement, UnionType, WithClause,
 };
 use std::path::Path;
 use strum::IntoEnumIterator;
@@ -45,6 +45,7 @@ struct DictMapping {
     out_type: String,
     src_type: String,
     fallback: Option<String>,
+    prefer_origin: Option<String>,
     implies: Option<(String, String)>,
 }
 
@@ -79,15 +80,26 @@ fn dictionary_mappings(registry: &TagRegistry) -> Vec<DictMapping> {
                 };
                 (t.as_str().to_string(), s)
             });
-            let fallback =
-                f.query().read().rules().iter().find_map(|r| match r {
-                    ReadRule::Fallback(t) => Some(t.as_str().to_string()),
-                    ReadRule::Prefer(_) => None,
-                });
+            let mut fallback = None;
+            let mut prefer_origin = None;
+            for rule in f.query().read().rules() {
+                match rule {
+                    ReadRule::Fallback(t) => {
+                        fallback = Some(t.as_str().to_string());
+                    }
+                    ReadRule::Prefer(tt)
+                        if tt.tag_type() == TagType::Base(SType::Origin) =>
+                    {
+                        prefer_origin = Some(tt.label.as_str());
+                    }
+                    ReadRule::Prefer(_) => {}
+                }
+            }
             DictMapping {
                 out_type,
                 src_type,
                 fallback,
+                prefer_origin,
                 implies,
             }
         })
@@ -245,6 +257,25 @@ fn mapping_branch(
     include_type: bool,
 ) -> SelectStatement {
     let mut q = mapping_scan(mapping, &mapping.src_type, include_type);
+    if let Some(pref) = &mapping.prefer_origin {
+        q.cond_where(
+            Condition::any()
+                .add(Expr::col((Tbl::Scan, Col::Origin)).eq(pref.as_str()))
+                .add(
+                    Expr::col((Tbl::Scan, Col::ItemId)).not_in_subquery(
+                        Query::select()
+                            .column(Col::ItemId)
+                            .from(Tbl::ItemTags)
+                            .and_where(
+                                Expr::col(Col::Type)
+                                    .eq(mapping.src_type.as_str()),
+                            )
+                            .and_where(Expr::col(Col::Origin).eq(pref.as_str()))
+                            .to_owned(),
+                    ),
+                ),
+        );
+    }
     if let Some(fb) = &mapping.fallback {
         let mut arm = mapping_scan(mapping, fb, include_type);
         arm.and_where(
@@ -1122,6 +1153,55 @@ mod tests {
         assert_eq!(
             partition_labels(&store, Origin::File, "name"),
             ["moved.rs"]
+        );
+    }
+
+    #[test]
+    fn test_name_partition_prefers_user_over_base_tags_file_name() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let registry = TagRegistry::with_standard();
+        insert_dummy_test_data(&store).unwrap();
+
+        let base_p = store.path_for_target(TargetTable::BaseTags);
+        let user_p = store.path_for_target(TargetTable::UserTags);
+        store
+            .conn
+            .execute(
+                &format!(
+                    "COPY (SELECT 1::BIGINT AS item_id, 'name' AS type, \
+                     'auto.txt' AS label_str, NULL::BIGINT AS label_int, \
+                     NULL::DOUBLE AS label_double, \
+                     NULL::BOOLEAN AS label_bool, 0::BIGINT AS rank \
+                     UNION ALL \
+                     SELECT 2::BIGINT, 'name', 'overridden.txt', \
+                     NULL::BIGINT, NULL::DOUBLE, NULL::BOOLEAN, 0::BIGINT) \
+                     TO '{}' (FORMAT PARQUET)",
+                    base_p.to_string_lossy().replace('\'', "''")
+                ),
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                &format!(
+                    "COPY (SELECT 2::BIGINT AS item_id, 'name' AS type, \
+                     'custom' AS label_str, NULL::BIGINT AS label_int, \
+                     NULL::DOUBLE AS label_double, \
+                     NULL::BOOLEAN AS label_bool, 0::BIGINT AS rank) \
+                     TO '{}' (FORMAT PARQUET)",
+                    user_p.to_string_lossy().replace('\'', "''")
+                ),
+                [],
+            )
+            .unwrap();
+
+        generate_tags_hive_partitioned(&store, &store.conn, &registry).unwrap();
+        assert_eq!(partition_labels(&store, Origin::User, "name"), ["custom"]);
+        assert_eq!(
+            partition_labels(&store, Origin::File, "name"),
+            ["auto.txt"]
         );
     }
 

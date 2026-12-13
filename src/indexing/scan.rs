@@ -44,6 +44,9 @@ pub(crate) enum ScanMessage {
 pub(crate) fn run_scan<'a, 'r>(
     conn: &'a Connection,
     db_dir: &Path,
+    itemfile_dir: &Path,
+    villa_paths: &[PathBuf],
+    self_villa_name: &str,
     temp_scan_path: &Path,
     temp_live_path: &Path,
     roots: &[PathBuf],
@@ -55,6 +58,9 @@ pub(crate) fn run_scan<'a, 'r>(
         conn,
         roots,
         db_dir.to_path_buf(),
+        itemfile_dir.to_path_buf(),
+        villa_paths,
+        self_villa_name.to_string(),
         cache,
         dry_run,
         on_progress,
@@ -62,10 +68,15 @@ pub(crate) fn run_scan<'a, 'r>(
 
     scanner.prepare_tray()?;
 
-    let count = std::thread::scope(|s| {
-        scanner.scan(s);
-        scanner.write(rx)
-    })?;
+    let count = if roots.is_empty() {
+        drop(rx);
+        0
+    } else {
+        std::thread::scope(|s| {
+            scanner.scan(s);
+            scanner.write(rx)
+        })?
+    };
 
     scanner.finalize_tables(temp_scan_path, temp_live_path)?;
 
@@ -78,7 +89,6 @@ pub(crate) fn run_scan<'a, 'r>(
 
 pub(crate) struct FileScanner<'a, 'r> {
     pub(crate) conn: &'a Connection,
-    pub(crate) db_dir: PathBuf,
     pub(crate) cache: &'a FxHashMap<ScanHash, ItemId>,
     pub(crate) dry_run: bool,
     pub(crate) on_progress: Option<&'r (dyn Fn(IndexProgress) + Sync + Send)>,
@@ -86,36 +96,75 @@ pub(crate) struct FileScanner<'a, 'r> {
     pub(crate) tx: Option<std::sync::mpsc::Sender<ScanMessage>>,
 }
 
+fn push_with_canonical(out: &mut Vec<PathBuf>, p: PathBuf) {
+    if let Ok(canon) = p.canonicalize() {
+        if canon != p {
+            out.push(canon);
+        }
+    }
+    out.push(p);
+}
+
 impl<'a, 'r> FileScanner<'a, 'r> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         conn: &'a Connection,
         roots: &[PathBuf],
         db_dir: PathBuf,
+        itemfile_dir: PathBuf,
+        villa_paths: &[PathBuf],
+        self_villa_name: String,
         cache: &'a FxHashMap<ScanHash, ItemId>,
         dry_run: bool,
         on_progress: Option<&'r (dyn Fn(IndexProgress) + Sync + Send)>,
     ) -> (Self, std::sync::mpsc::Receiver<ScanMessage>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut builder = ignore::WalkBuilder::new(&roots[0]);
-        for r in &roots[1..] {
-            builder.add(r);
+        let excl_db = db_dir.canonicalize().unwrap_or(db_dir.clone());
+        let excl_if =
+            itemfile_dir.canonicalize().unwrap_or(itemfile_dir.clone());
+        let mut excl_extras = Vec::new();
+        if excl_db != db_dir {
+            excl_extras.push(db_dir);
         }
-        let walker = builder
-            .hidden(false)
-            .git_ignore(true)
-            .threads(rayon::current_num_threads())
-            .build_parallel();
+        if excl_if != itemfile_dir {
+            excl_extras.push(itemfile_dir);
+        }
+        for v in villa_paths {
+            push_with_canonical(&mut excl_extras, v.clone());
+        }
 
-        let db_dir = db_dir.canonicalize().unwrap_or(db_dir);
+        let walker = if roots.is_empty() {
+            None
+        } else {
+            let mut builder = ignore::WalkBuilder::new(&roots[0]);
+            for r in &roots[1..] {
+                builder.add(r);
+            }
+            Some(
+                builder
+                    .hidden(false)
+                    .git_ignore(true)
+                    .filter_entry(move |entry| {
+                        !crate::itemfile::is_managed_excluded_path_fast(
+                            entry.path(),
+                            &excl_db,
+                            &excl_if,
+                            &excl_extras,
+                            &self_villa_name,
+                        )
+                    })
+                    .threads(rayon::current_num_threads())
+                    .build_parallel(),
+            )
+        };
 
         (
             Self {
                 conn,
-                db_dir: db_dir.clone(),
                 cache,
                 on_progress,
                 dry_run,
-                walker: Some(walker),
+                walker,
                 tx: Some(tx),
             },
             rx,
@@ -149,17 +198,18 @@ impl<'a, 'r> FileScanner<'a, 'r> {
     where
         'a: 's,
     {
-        let walker = self.walker.take().expect("Walker already consumed");
+        let Some(walker) = self.walker.take() else {
+            self.tx.take();
+            return;
+        };
         let tx = self.tx.take().expect("Sender already consumed");
-        let db_dir = self.db_dir.clone();
         let cache = self.cache;
 
         s.spawn(move || {
             // ignore クレートの API に合わせ、Visitor (クロージャ) を生成する工場を渡す
             walker.run(|| {
                 let tx = tx.clone();
-                let db_dir = db_dir.clone();
-                Box::new(move |res| process_entry(res, &db_dir, cache, &tx))
+                Box::new(move |res| process_entry(res, cache, &tx))
             });
             // 走査スレッドが終了した際、キャプチャしていた tx を明示的にドロップ。
             // これにより、チャンネルの送信機が全て消え、受信側(write)がループを抜けられる。
@@ -252,7 +302,6 @@ impl<'a, 'r> FileScanner<'a, 'r> {
 /// ネストを浅く保ち、テスタビリティを向上させるために scan メソッドから切り出されました。
 fn process_entry(
     res: Result<ignore::DirEntry, ignore::Error>,
-    db_dir: &Path,
     cache: &FxHashMap<ScanHash, ItemId>,
     tx: &std::sync::mpsc::Sender<ScanMessage>,
 ) -> ignore::WalkState {
@@ -260,11 +309,6 @@ fn process_entry(
         Ok(entry) => entry,
         Err(_) => return ignore::WalkState::Continue,
     };
-
-    // DBディレクトリ内はスキップ
-    if is_db_dir(e.path(), db_dir) {
-        return ignore::WalkState::Continue;
-    }
 
     // メタデータの取得
     let m = match e.metadata() {
@@ -316,6 +360,7 @@ fn process_entry(
 }
 
 /// 指定されたパスが DB ディレクトリ内かどうかを判定します。
+#[cfg(test)]
 fn is_db_dir(path: &Path, db_dir: &Path) -> bool {
     path.canonicalize()
         .map(|p| p.starts_with(db_dir))
@@ -367,6 +412,9 @@ mod tests {
             &conn,
             &roots,
             dir.path().join("db"),
+            dir.path().join("itemfile"),
+            &[],
+            String::new(),
             &cache,
             true,
             Some(&cb),
@@ -381,5 +429,71 @@ mod tests {
 
         assert_eq!(count, 2);
         assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_file_scanner_excludes_itemfile_and_villa_dirs() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let db_dir = base.join("db");
+        let if_dir = base.join("itemfile");
+        let self_villa = crate::itemfile::villa_dir_name_for_home(&base);
+        let villa_dir = base
+            .join("drv")
+            .join(&self_villa)
+            .join("db_11111111/itemfile");
+        let other_villa_name = if self_villa == ".ttfm_villa_00000000" {
+            ".ttfm_villa_ffffffff"
+        } else {
+            ".ttfm_villa_00000000"
+        };
+        let other_villa = base
+            .join("drv")
+            .join(other_villa_name)
+            .join("db_22222222/itemfile");
+        let custom_villa = base.join("drv/my_custom_villa");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::create_dir_all(if_dir.join("1")).unwrap();
+        std::fs::create_dir_all(villa_dir.join("2")).unwrap();
+        std::fs::create_dir_all(custom_villa.join("itemfile/3")).unwrap();
+        std::fs::create_dir_all(other_villa.join("4")).unwrap();
+        std::fs::write(if_dir.join("1/a.txt"), "x").unwrap();
+        std::fs::write(villa_dir.join("2/b.txt"), "y").unwrap();
+        std::fs::write(custom_villa.join("itemfile/3/c.txt"), "w").unwrap();
+        std::fs::write(other_villa.join("4/d.txt"), "v").unwrap();
+        std::fs::write(base.join("normal.txt"), "z").unwrap();
+
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let roots = vec![base.clone()];
+        let cache = FxHashMap::default();
+        let villas = vec![custom_villa];
+        let (mut scanner, rx) = FileScanner::new(
+            &conn,
+            &roots,
+            db_dir,
+            if_dir,
+            &villas,
+            self_villa.clone(),
+            &cache,
+            false,
+            None,
+        );
+        scanner.prepare_tray().unwrap();
+        let mut found = Vec::new();
+        std::thread::scope(|s| {
+            scanner.scan(s);
+            for msg in rx {
+                if let ScanMessage::Found(e) = msg {
+                    found.push(e.entry.path.value);
+                }
+            }
+        });
+        assert!(found.iter().any(|p| p.ends_with("normal.txt")));
+        assert!(found.iter().any(|p| p.ends_with("4/d.txt")));
+        assert!(!found.iter().any(|p| p.contains("1/a.txt")));
+        assert!(!found.iter().any(|p| p.contains("2/b.txt")));
+        assert!(!found.iter().any(|p| p.contains("3/c.txt")));
+        assert!(!found.iter().any(|p| p.contains(&self_villa)));
+        assert!(!found.iter().any(|p| p.contains("my_custom_villa")));
     }
 }

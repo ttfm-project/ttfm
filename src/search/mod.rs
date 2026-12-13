@@ -24,6 +24,7 @@ pub use eval::*;
 use crate::db::Store;
 use crate::response::SearchResponse;
 use crate::tag::TagRegistry;
+use crate::types::TagType;
 use anyhow::Result;
 
 /// 検索オプションを制御する構造体。
@@ -40,6 +41,7 @@ pub struct SearchOptions {
     /// 明示的な並び順（複数キー可）。空なら resolve 済みクエリからの判定、
     /// それも無ければ既定（rank 降順）にフォールバックする。
     pub order: Vec<crate::types::Order>,
+    pub seed: crate::types::Seed,
     /// 高速・最小情報取得（タグ列刈り取り、キャッシュ非同期生成スキップ）
     pub short: bool,
 }
@@ -52,6 +54,7 @@ impl Default for SearchOptions {
             cid: None,
             cache: true,
             order: Vec::new(),
+            seed: crate::types::Seed::Default,
             short: false,
         }
     }
@@ -59,6 +62,25 @@ impl Default for SearchOptions {
 
 /// キャッシュ上限サイズ (3 GiB)。
 const CACHE_MAX_BYTES: i64 = 3 * 1024 * 1024 * 1024;
+
+fn fresh_seed() -> u64 {
+    uuid::Uuid::new_v4().as_u64_pair().0
+}
+
+fn seed_from_cid(cid: &str) -> u64 {
+    cid.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn resolve_seed(seed: crate::types::Seed, cid: Option<&str>) -> u64 {
+    use crate::types::Seed;
+    match (seed, cid) {
+        (Seed::Value(v), _) => v,
+        (Seed::Default, Some(cid)) => seed_from_cid(cid),
+        (Seed::Rand, _) | (Seed::Default, None) => fresh_seed(),
+    }
+}
 
 /// クエリ文字列を使用してインデックスを検索します。
 pub fn search(
@@ -70,41 +92,63 @@ pub fn search(
 ) -> Result<SearchResponse> {
     let n = options.n.unwrap_or(0);
     let offset = options.offset.unwrap_or(0);
+    let random = options.order.iter().any(crate::types::Order::is_random);
+    if !random && options.seed != crate::types::Seed::Default {
+        return Err(crate::query::error::seed_requires_random_order());
+    }
 
     // キャッシュ無効パス。short:true、cache:false、または「全件(n=0)かつ読み込む cid も無い」場合。
     // cid があれば n に関わらずキャッシュ読みを試みる（下の有効パスへ）。
     if options.short || !options.cache || (n == 0 && options.cid.is_none()) {
-        let (results, has_more) = search_core(
+        let seed =
+            random.then(|| resolve_seed(options.seed, options.cid.as_deref()));
+        let (results, has_more, used_seed) = search_core(
             store,
             registry,
             query,
             n,
             offset,
             &options.order,
+            seed,
             sink,
             options.short,
         )?;
-        return Ok(SearchResponse::from_results(
+        let mut response = SearchResponse::from_results(
             results, None, has_more, n, offset, query,
-        ));
+        );
+        response.seed = used_seed;
+        return Ok(response);
     }
 
     // ここから先はキャッシュ有効が確定。CacheManager は必ず生成する。
     let cache = CacheManager::new(store.db_dir.join("cache"), CACHE_MAX_BYTES);
+    let seed_cid = (random && options.seed == crate::types::Seed::Default)
+        .then(|| {
+            options
+                .cid
+                .clone()
+                .filter(|c| match cache::cached_query(&store.conn, &cache, c) {
+                    Some(q) => q == query,
+                    None => uuid::Uuid::parse_str(c).is_ok(),
+                })
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+        });
+    let seed = random.then(|| resolve_seed(options.seed, seed_cid.as_deref()));
 
     if let Some(res) = cache::try_resolve_cache(
-        store, registry, &cache, query, &options, sink,
+        store, registry, &cache, query, &options, seed, sink,
     )? {
         return Ok(res);
     }
 
-    let (results, has_more) = search_core(
+    let (results, has_more, used_seed) = search_core(
         store,
         registry,
         query,
         n,
         offset,
         &options.order,
+        seed,
         sink,
         options.short,
     )?;
@@ -118,7 +162,8 @@ pub fn search(
     let cid = if is_generating {
         options.cid.clone()
     } else if has_more {
-        let new_cid = uuid::Uuid::new_v4().to_string();
+        let new_cid =
+            seed_cid.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         cache::spawn_cache_worker(
             store.db_dir.clone(),
             &cache,
@@ -130,9 +175,10 @@ pub fn search(
         None
     };
 
-    Ok(SearchResponse::from_results(
-        results, cid, has_more, n, offset, query,
-    ))
+    let mut response =
+        SearchResponse::from_results(results, cid, has_more, n, offset, query);
+    response.seed = used_seed;
+    Ok(response)
 }
 
 /// クエリ文字列を使用してインデックスを検索します。警告は破棄します。
@@ -155,7 +201,6 @@ pub fn search_short(
 ) -> Result<SearchResponse> {
     options.short = true;
     options.cache = false;
-    options.cid = None;
     search(store, registry, query, options, sink)
 }
 
@@ -239,14 +284,15 @@ pub(crate) fn search_core(
     n: usize,
     offset: usize,
     order: &[crate::types::Order],
+    seed: Option<u64>,
     sink: &mut dyn crate::query::error::WarningSink,
     short: bool,
-) -> Result<(Vec<crate::response::Item>, bool)> {
+) -> Result<(Vec<crate::response::Item>, bool, Option<u64>)> {
     if query.trim().is_empty() {
         return Err(anyhow::anyhow!("Empty search query is not allowed"));
     }
     let resolver = resolve(store, registry, query, sink)?
-        .with_order(order)
+        .with_order(order, seed, &store.conn)?
         .with_short(short);
     let fetcher = crate::query::fetcher::Fetcher::new(&resolver, &store.conn);
 
@@ -258,15 +304,38 @@ pub(crate) fn search_core(
         results.truncate(n);
     }
 
-    Ok((results, has_more))
+    let used_seed = seed.filter(|_| resolver.applies_order());
+    Ok((results, has_more, used_seed))
 }
 
-pub fn returns_items(
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ResultShape {
+    pub returns_items: bool,
+    pub applies_order: bool,
+    pub label_order_types: Option<Vec<TagType>>,
+}
+
+impl ResultShape {
+    pub const ITEMS: Self = Self {
+        returns_items: true,
+        applies_order: true,
+        label_order_types: None,
+    };
+}
+
+pub fn result_shape(
     store: &Store,
     registry: &TagRegistry,
     query: &str,
-) -> Result<bool> {
-    Ok(resolve(store, registry, query, &mut Vec::new())?.returns_items())
+) -> Result<ResultShape> {
+    let resolver = resolve(store, registry, query, &mut Vec::new())?;
+    Ok(ResultShape {
+        returns_items: resolver.returns_items(),
+        applies_order: resolver.applies_order(),
+        label_order_types: (resolver.applies_order()
+            && !resolver.returns_items())
+        .then(|| resolver.label_order_types()),
+    })
 }
 
 #[cfg(test)]
@@ -288,27 +357,39 @@ mod tests {
     }
 
     #[test]
-    fn returns_items_only_for_item_selecting_queries() -> Result<()> {
+    fn result_shape_tells_items_and_order_applicability() -> Result<()> {
         let dir = tempdir()?;
         let db_dir = dir.path().join("db");
         std::fs::create_dir(&db_dir)?;
         let (store, registry, _cache) = setup(&db_dir)?;
+        let shape = |q: &str| result_shape(&store, &registry, q);
         for q in [
             "*:*",
             "extension:rs",
             "type:*",
             "parentdir: &: count() :> 1",
         ] {
-            assert!(returns_items(&store, &registry, q)?, "{q}");
+            assert_eq!(shape(q)?, ResultShape::ITEMS, "{q}");
         }
-        for q in [
-            "extension:",
-            "parentdir: &: count()",
-            "count(filename:)",
-            "count(filename:) > 1",
-            "extension: | parentdir:",
+        for (q, types) in [
+            ("extension:", vec!["extension"]),
+            ("parentdir: &: count()", vec!["parentdir"]),
+            ("extension: | parentdir:", vec!["extension", "parentdir"]),
         ] {
-            assert!(!returns_items(&store, &registry, q)?, "{q}");
+            assert_eq!(
+                shape(q)?,
+                ResultShape {
+                    returns_items: false,
+                    applies_order: true,
+                    label_order_types: Some(
+                        types.into_iter().map(TagType::from).collect()
+                    ),
+                },
+                "{q}"
+            );
+        }
+        for q in ["count(filename:)", "count(filename:) > 1"] {
+            assert_eq!(shape(q)?, ResultShape::default(), "{q}");
         }
         Ok(())
     }

@@ -39,7 +39,12 @@ ttfm search --short "extension:rs & path:" | head -n 5
 索引データを削除し、再構築可能な状態に戻すためのコマンド。
 - `ttfm clear`: File Reference 関連のテーブル（`file_references` / `locations` / `base_tags` / `tags_by_location`）、`tags` の `origin=file`、`.index_complete` (STORE.md §1参照)を削除する。`tags` のその他の origin は残す。
   - 削除されたFileにユーザーが付与していたタグはSettling Itemとして保持される。
-- `ttfm clear --all`: データベース全体を削除する。Origin を問わず全ての登録済みの Item が失われる。
+  - `Itemfile` の実ファイルは削除せず残す（次の `ttfm index` で元の `item_id` のまま再構築可能）。
+- `ttfm clear --all [<db_created_hash> | '*']`: データベースおよび TTFM Villa 配下の世代データを警告の上で消去する。
+    - 引数省略または現行の `<db_created_hash>` 指定時：データベース全体を削除し、TTFM Home の `itemfile/` およびアクセス可能な CurrentVilla を消去する。不在の TTFM Villa
+    がある場合は警告の上でアクセス可能な分を消去し、再接続後に `ttfm clear --all <db_created_hash>` で残骸を削除できる旨を案内する。
+    - 旧世代の `<db_created_hash>` 指定時：現在のデータベースには触れず、登録済み TTFM Villa 配下の該当 `<db_created_hash>` ディレクトリのみを消去する。
+    - `'*'` 指定時：現在のデータベースおよび、登録済み TTFM Villa 配下の全世代の `<db_created_hash>` ディレクトリを一括で消去する。
 
 ## 4. タグ編集 (`ttfm tag`)
 - `ttfm tag <SearchQuery> <EditQuery>`: 誤実行防止のため第2引数は必須。
@@ -50,15 +55,23 @@ ttfm search --short "extension:rs & path:" | head -n 5
 
 - **起動**: `ttfm -i [QUERY]`（初期クエリを省略した場合は `Init` 状態で起動）。
 - **主要コマンド**:
-  - `s <Query>`: 検索を実行し、結果一覧を表示して `Searched` 状態へ遷移。
+  - `s <Query>`: 検索を実行し、結果一覧を表示して `Searched` 状態へ遷移。Orderは既定に戻る。
   - `t "<Query>" <EditQuery>`: タグ付与・編集。第1引数はダブルクォートで囲み、直前クエリは Ghost Text から補完可能（`""` 指定で Stored 化）。第2引数全体がダブルクォートで囲まれている場合は外側クォートを除去。
   - `u "<Query>" <EditQuery>`: タグ削除。第1引数はダブルクォート必須。第2引数は外側クォート除去に対応。
+  - `r "<OLD>" <NEW>`: タグの付け替え。第1引数はダブルクォート必須。直前クエリがアイテムを返す場合は Ghost Text から補完可能。第2引数全体がダブルクォートで囲まれている場合は外側クォートを除去。
   - `i <paths>...`: 指定パス（ディレクトリ等）のスキャンおよびインデックス作成・更新。
   - `n`: 検索結果の次ページ表示（次ページ存在時のみガイダンス表示）。
   - `p`: 検索結果の前ページ表示（前ページ存在時のみガイダンス表示）。
+  - `o <order>`: 表示中の検索結果を、クエリと cid を保ったまま指定したOrderで1ページ目から表示し直す。
+    - `n` / `p` とタグ編集後の再表示は、Orderと seed を保つ。編集によってOrderのキーが適用できなくなった場合は、エラーを表示し、表示中の結果はそのまま残す。
+    - `o random` は実行するたびに新しい seed を使う。その seed はページ移動の間、保持する。
+    - `o default` で既定のOrderを設定できる。Orderが既定以外の場合、`o` を入力すると Ghost Text で `default`が表示され、defaultを補完入力できる。
+    - 適用できないキーを指定した場合はエラーを表示し、表示中の結果はそのまま残す。
+    - スカラーと真偽値の結果ではOrderが効かないので、メニューに `o` を出さない。`o` を入力しても指定を無視し、Orderを保持しない。
+    - `o ` の後ろでは、CLI の `--order` の値と同じく型・`random`・向きを補完する。
   - `>`: カラムの右スクロール（未表示カラム存在時のみ `show right` としてガイダンス表示）。`ID` カラムのみ固定され、右側のカラム群を表示する。
   - `<`: カラムの左スクロール（前カラム存在時のみ `show left` としてガイダンス表示）。
-  - `clear [all]`: 索引データの削除（`-y` 未指定時は確認プロンプト表示）。
+  - `clear [all [<db_created_hash> | *]]`: 索引データの削除（`-y` 未指定時は確認プロンプト表示）。
   - `h`: ヘルプ（TTQL/EDIT文法およびコマンド一覧）の表示。
   - `m`: メニュー（コマンド一覧）の表示。
   - `q`: 検索コンテキストのクリア（`Searched` から `Init` への復帰）。`Init` 状態での `q` で対話モード終了。

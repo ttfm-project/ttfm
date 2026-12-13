@@ -368,6 +368,21 @@ fn test_hinter_ghost_trace_state_machine_maintains_and_suppresses() {
 }
 
 #[test]
+fn test_hinter_ghost_offers_o_default_while_an_order_is_set() {
+    use ttfm::cli::interactive::autocomplete::InteractiveHinter;
+
+    let mut hinter = InteractiveHinter::new();
+    assert_eq!(hinter.handle_line("o", 1), "");
+    hinter.set_has_order(true);
+    assert_eq!(hinter.handle_line("o", 1), " default");
+    assert_eq!(hinter.handle_line("o ", 2), "default");
+    assert_eq!(hinter.handle_line("o de", 4), "fault");
+    assert_eq!(hinter.handle_line("o si", 4), "");
+    hinter.set_has_order(false);
+    assert_eq!(hinter.handle_line("o", 1), "");
+}
+
+#[test]
 fn test_hinter_esc_cancels_ghost_trace_while_preserving_line() {
     use std::sync::{Arc, Mutex};
     use ttfm::cli::interactive::autocomplete::InteractiveHinter;
@@ -920,7 +935,6 @@ fn test_autocomplete_inside_aggregate_function() {
             .any(|c| c.kind == ttfm::autocomplete::CandidateKind::Function),
         "{repl:?}"
     );
-    assert!(repl.iter().all(|c| c.raw != "random("), "{repl:?}");
 
     let closed = "s sum()";
     let pos = closed.find(')').unwrap();
@@ -2412,4 +2426,32 @@ fn test_paging_menu_quick_completes_prefix_and_keeps_substring_menu() {
     assert_eq!(editor.get_buffer(), "s path:sub");
     assert!(paging_menu.is_active());
     assert_eq!(paging_menu.get_values().len(), 1);
+}
+
+#[test]
+fn test_cli_complete_replace_old_as_search_and_new_as_edit(
+) -> anyhow::Result<()> {
+    let ttfm_bin = env!("CARGO_BIN_EXE_ttfm");
+    let dir = tempfile::tempdir()?;
+    let ttfm_home = dir.path().join("ttfm_home");
+    let files_dir = dir.path().join("files");
+    std::fs::create_dir_all(&files_dir)?;
+    std::fs::write(files_dir.join("a.txt"), "a")?;
+    let run = |args: &[&str]| {
+        Command::new(ttfm_bin)
+            .env("TTFM_HOME", &ttfm_home)
+            .args(args)
+            .output()
+    };
+    run(&["index", files_dir.to_str().unwrap()])?;
+    run(&["-y", "tag", "filename:a.txt", "status:A"])?;
+    for line in ["ttfm replace sta", "ttfm replace status:A sta"] {
+        let point = line.len().to_string();
+        let out = run(&[
+            "complete", "--shell", "bash", "--point", &point, "--", line,
+        ])?;
+        let stdout = String::from_utf8(out.stdout)?;
+        assert!(stdout.lines().any(|l| l == "status:"), "{line}: {stdout:?}");
+    }
+    Ok(())
 }

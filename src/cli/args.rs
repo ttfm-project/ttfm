@@ -98,12 +98,21 @@ pub enum Commands {
         /// キャッシュID (ページング用)
         #[arg(long)]
         cid: Option<String>,
+        /// 並び順 (例: "size:", "extension:, size: ::desc", "random")
+        #[arg(long)]
+        order: Option<String>,
+        /// ランダムな並びの seed (default: cid から決める / rand: 新しい seed / 数値)
+        #[arg(long, default_value_t = crate::types::Seed::Default)]
+        seed: crate::types::Seed,
     },
     /// 作成されたインデックスファイルを削除します。
     Clear {
         /// データベース全体（設定やタグ情報など）を削除します。
         #[arg(short, long)]
         all: bool,
+        /// `--all` 時の対象世代 (`<db_created_hash>` または `'*'`)
+        #[arg(requires = "all")]
+        target: Option<String>,
     },
     /// マッチしたアイテムにタグを付与します。
     Tag {
@@ -123,10 +132,16 @@ pub enum Commands {
         condition: Option<String>,
     },
     /// タグを付け替えます（OLD → NEW）。
+    ///
+    /// OLD にマッチしたアイテムに NEW を付け、Replace対象のタグを消します。
+    ///
+    /// Replace対象は、OLD の最も外側にあるタグのうち最後のタグです。
+    ///
+    /// Replace対象が path で NEW が別の Type のときは、実ファイルを Itemfile へ移動します。
     Replace {
-        /// 対象を絞るクエリ兼 Replace 対象（例: "project:A"）
+        /// 対象を絞るクエリ（例: "project:A & status:wip" の Replace対象は status:wip）
         old: String,
-        /// 新しいタグ（例: "status:A"）
+        /// 付与する TypedTag 1つ（例: "status:done"）
         new_tag: String,
     },
     /// From のアイテムが持つタグ群を To のアイテムへ転写します。
@@ -283,5 +298,47 @@ mod tests {
             }
             _ => panic!("expected Completion command"),
         }
+    }
+
+    #[test]
+    fn test_cli_parse_clear_command() {
+        match Cli::try_parse_from(["ttfm", "clear"]).unwrap().command {
+            Some(Commands::Clear { all, target }) => {
+                assert!(!all);
+                assert_eq!(target, None);
+            }
+            _ => panic!("expected Clear command"),
+        }
+        match Cli::try_parse_from(["ttfm", "clear", "--all"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Clear { all, target }) => {
+                assert!(all);
+                assert_eq!(target, None);
+            }
+            _ => panic!("expected Clear command"),
+        }
+        match Cli::try_parse_from(["ttfm", "clear", "--all", "db_12345678"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Clear { all, target }) => {
+                assert!(all);
+                assert_eq!(target.as_deref(), Some("db_12345678"));
+            }
+            _ => panic!("expected Clear command"),
+        }
+        match Cli::try_parse_from(["ttfm", "clear", "--all", "*"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Clear { all, target }) => {
+                assert!(all);
+                assert_eq!(target.as_deref(), Some("*"));
+            }
+            _ => panic!("expected Clear command"),
+        }
+        assert!(Cli::try_parse_from(["ttfm", "clear", "db_12345678"]).is_err());
     }
 }

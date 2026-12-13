@@ -94,12 +94,13 @@ pub fn get_terminal_width() -> usize {
     100 // default fallback
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FormatOptions {
     pub is_interactive: bool,
     pub wide: bool,
     pub col_offset: usize,
     pub current_offset: Option<usize>,
+    pub search: crate::search::SearchOptions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -170,14 +171,7 @@ pub fn print_results_with_options(
     }
 
     if response.has_projection_results() {
-        print_compact_projections(
-            registry,
-            response,
-            query,
-            writer,
-            options.is_interactive,
-            options.wide,
-        );
+        print_compact_projections(registry, response, query, writer, &options);
         return paging_info;
     }
 
@@ -200,7 +194,12 @@ pub fn print_results_with_options(
         writeln!(writer, "\x1b[1m{}\x1b[0m", repr).unwrap_or(());
     }
 
-    for group in response.iter_type_groups() {
+    let groups = if options.search.order.is_empty() {
+        response.iter_type_groups()
+    } else {
+        response.iter_consecutive_type_groups()
+    };
+    for group in groups {
         let mut sorted_keys = group.keys.clone();
         sorted_keys.sort_by(|a, b| {
             let r_a = type_ranks
@@ -415,12 +414,18 @@ pub fn print_results_with_options(
                 format!("{base_count}")
             }
         };
-        writeln!(writer, "{count_str} items matched.").unwrap_or(());
+        writeln!(
+            writer,
+            "{count_str} items matched.{}",
+            seed_suffix(response)
+        )
+        .unwrap_or(());
     } else {
         writeln!(
             writer,
-            "Total: {} results displayed.",
-            response.results.len()
+            "Total: {} results displayed.{}",
+            response.results.len(),
+            seed_suffix(response)
         )
         .unwrap_or(());
     }
@@ -438,12 +443,58 @@ pub fn print_results_with_options(
                 "\x1b[1;32mMore results available.\x1b[0m To see next page, run:"
             )
             .unwrap_or(());
-            writeln!(writer, "  ttfm search \"{}\" --cid {}", query, cid)
-                .unwrap_or(());
+            writeln!(
+                writer,
+                "  {}",
+                next_page_command(query, cid, response, &options)
+            )
+            .unwrap_or(());
         }
     }
 
     paging_info
+}
+
+fn seed_suffix(response: &SearchResponse) -> String {
+    response
+        .seed
+        .map(|seed| format!(" seed = {seed}"))
+        .unwrap_or_default()
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn next_page_command(
+    query: &str,
+    cid: &str,
+    response: &SearchResponse,
+    options: &FormatOptions,
+) -> String {
+    let next_offset = options.current_offset.unwrap_or(response.results.len());
+    let search = &options.search;
+    let mut cmd = format!("ttfm search {}", shell_quote(query));
+    if let Some(n) = search.n {
+        cmd.push_str(&format!(" -n {n}"));
+    }
+    if options.wide {
+        cmd.push_str(" -w");
+    }
+    if !search.order.is_empty() {
+        cmd.push_str(&format!(
+            " --order {}",
+            shell_quote(&crate::types::Order::format_list(&search.order))
+        ));
+    }
+    cmd.push_str(&format!(" --offset {next_offset}"));
+    if let (false, Some(seed)) =
+        (search.seed == crate::types::Seed::Default, response.seed)
+    {
+        cmd.push_str(&format!(" --seed {seed}"));
+    }
+    cmd.push_str(&format!(" --cid {cid}"));
+    cmd
 }
 
 pub fn print_compact_projections(
@@ -451,10 +502,9 @@ pub fn print_compact_projections(
     response: &SearchResponse,
     query: &str,
     writer: &mut dyn Write,
-    is_interactive: bool,
-    wide: bool,
+    options: &FormatOptions,
 ) {
-    let effective_width = if wide {
+    let effective_width = if options.wide {
         usize::MAX
     } else {
         get_terminal_width().saturating_sub(4)
@@ -471,7 +521,7 @@ pub fn print_compact_projections(
         let count_str = format!(" ({} items)", total_count);
         let full_header = format!(":{}", repr_display);
 
-        if !wide
+        if !options.wide
             && console::measure_text_width(&full_header)
                 + console::measure_text_width(&count_str)
                 > effective_width
@@ -503,7 +553,7 @@ pub fn print_compact_projections(
         }
 
         let mut all_items_str = String::new();
-        let max_items = if wide { usize::MAX } else { 200 };
+        let max_items = if options.wide { usize::MAX } else { 200 };
         for (i, tag_entry) in
             label_item.tags.entries.iter().take(max_items).enumerate()
         {
@@ -511,7 +561,7 @@ pub fn print_compact_projections(
                 all_items_str.push_str(", ");
             }
             all_items_str.push_str(&tag_entry.typed_tag.as_str());
-            if !wide
+            if !options.wide
                 && console::measure_text_width(&all_items_str)
                     > effective_width + 10
             {
@@ -519,7 +569,7 @@ pub fn print_compact_projections(
             }
         }
 
-        if wide {
+        if options.wide {
             writeln!(writer, "  {}", all_items_str).unwrap_or(());
         } else {
             writeln!(
@@ -536,13 +586,14 @@ pub fn print_compact_projections(
 
     writeln!(
         writer,
-        "Total: {} unique labels matched the projection.",
-        response.results.len()
+        "Total: {} unique labels matched the projection.{}",
+        response.results.len(),
+        seed_suffix(response)
     )
     .unwrap_or(());
 
     if response.has_more {
-        if is_interactive {
+        if options.is_interactive {
             writeln!(
                 writer,
                 "\x1b[1;32mMore results available.\x1b[0m Type 'n' for next page."
@@ -554,8 +605,12 @@ pub fn print_compact_projections(
                 "\n\x1b[1;32mMore items available.\x1b[0m To see next page, run:"
             )
             .unwrap_or(());
-            writeln!(writer, "  ttfm search \"{}\" --cid {}", query, cid)
-                .unwrap_or(());
+            writeln!(
+                writer,
+                "  {}",
+                next_page_command(query, cid, response, options)
+            )
+            .unwrap_or(());
         }
     }
 }
@@ -603,8 +658,30 @@ pub fn format_tag_result(resp: &EditResponse) -> String {
 }
 
 pub fn format_untag_result(resp: &EditResponse) -> String {
-    let mut msg =
-        format!("Deleted tags: {}, files: {}.", resp.deleted, resp.fs_ops);
+    let deleted_tags = resp.deleted + resp.removed_location_tags;
+    let mut msg = format!(
+        "Deleted (tags: {}, files: {})",
+        deleted_tags, resp.deleted_files
+    );
+    if !resp.housed_items.is_empty() {
+        msg.push_str(&format!(", Housed (files: {})", resp.housed_items.len()));
+    }
+    msg.push('.');
+    if resp.has_skipped {
+        msg.push_str(" (Some items skipped)");
+    }
+    msg
+}
+
+pub fn format_replace_result(resp: &EditResponse) -> String {
+    let mut msg = format!(
+        "Updated tags: {}, deleted tags: {}, files: {}",
+        resp.updated, resp.deleted, resp.fs_ops
+    );
+    if resp.new_items > 0 {
+        msg.push_str(&format!(", Add Items: {}", resp.new_items));
+    }
+    msg.push('.');
     if resp.has_skipped {
         msg.push_str(" (Some items skipped)");
     }
@@ -617,6 +694,22 @@ mod tests {
     use crate::response::Representative;
     use crate::types::{ItemId, ItemKind, Origin, SType, TypedTag};
     use std::sync::Mutex;
+
+    #[test]
+    fn replace_result_reports_updated_deleted_and_files() {
+        let resp = EditResponse {
+            updated: 1,
+            deleted: 1,
+            fs_ops: 0,
+            new_items: 0,
+            has_skipped: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_replace_result(&resp),
+            "Updated tags: 1, deleted tags: 1, files: 0. (Some items skipped)"
+        );
+    }
 
     static COLUMNS_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -881,6 +974,7 @@ mod tests {
             fs_ops: 2,
             new_items: 0,
             has_skipped: false,
+            ..Default::default()
         };
         assert_eq!(format_tag_result(&resp), "Updated tags: 1, files: 2.");
 
@@ -890,6 +984,7 @@ mod tests {
             fs_ops: 1,
             new_items: 0,
             has_skipped: false,
+            ..Default::default()
         };
         assert_eq!(format_tag_result(&resp_zero), "Updated tags: 0, files: 1.");
 
@@ -899,6 +994,7 @@ mod tests {
             fs_ops: 0,
             new_items: 1,
             has_skipped: false,
+            ..Default::default()
         };
         assert_eq!(
             format_tag_result(&resp_new),
@@ -909,13 +1005,44 @@ mod tests {
     #[test]
     fn test_format_untag_result() {
         let resp = EditResponse {
-            updated: 0,
             deleted: 3,
-            fs_ops: 0,
-            new_items: 0,
-            has_skipped: false,
+            ..Default::default()
         };
-        assert_eq!(format_untag_result(&resp), "Deleted tags: 3, files: 0.");
+        assert_eq!(format_untag_result(&resp), "Deleted (tags: 3, files: 0).");
+
+        let housed_resp = EditResponse {
+            removed_location_tags: 1,
+            housed_items: vec![ItemId::Stored(1)],
+            ..Default::default()
+        };
+        assert_eq!(
+            format_untag_result(&housed_resp),
+            "Deleted (tags: 1, files: 0), Housed (files: 1)."
+        );
+
+        let itemfile_del_resp = EditResponse {
+            removed_location_tags: 1,
+            deleted_files: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_untag_result(&itemfile_del_resp),
+            "Deleted (tags: 1, files: 1)."
+        );
+
+        let combined_resp = EditResponse {
+            deleted: 1,
+            removed_location_tags: 2,
+            deleted_files: 1,
+            housed_items: vec![ItemId::Stored(1), ItemId::Stored(2)],
+            has_skipped: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_untag_result(&combined_resp),
+            "Deleted (tags: 3, files: 1), Housed (files: 2). \
+             (Some items skipped)"
+        );
     }
 
     #[test]
@@ -1086,6 +1213,7 @@ mod tests {
                 wide: false,
                 col_offset: 0,
                 current_offset: Some(20),
+                ..Default::default()
             },
         );
         let out_str = String::from_utf8(out).unwrap();
@@ -1106,6 +1234,7 @@ mod tests {
                 wide: false,
                 col_offset: 0,
                 current_offset: Some(45),
+                ..Default::default()
             },
         );
         let out_final_str = String::from_utf8(out_final).unwrap();
@@ -1142,10 +1271,146 @@ mod tests {
             &resp,
             "extension:",
             &mut out,
-            false,
-            true,
+            &FormatOptions {
+                wide: true,
+                ..Default::default()
+            },
         );
         let s = String::from_utf8(out).unwrap();
         assert!(!s.contains("..."));
+    }
+
+    fn print_to_string(
+        store: &Store,
+        registry: &TagRegistry,
+        response: &SearchResponse,
+        query: &str,
+        options: FormatOptions,
+    ) -> String {
+        let mut out = Vec::new();
+        print_results_with_options(
+            store, registry, response, query, 5, &mut out, options,
+        );
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn next_page_hint_includes_next_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, registry) = make_store_and_registry(&dir.path().join("db"));
+        let resp = SearchResponse {
+            results: (0..5)
+                .map(|_| {
+                    Item::new_empty(ItemId::new_volatile(), ItemKind::Volatile)
+                })
+                .collect(),
+            has_more: true,
+            cid: Some("c1".to_string()),
+            ..SearchResponse::default()
+        };
+
+        let out = print_to_string(
+            &store,
+            &registry,
+            &resp,
+            "extension:txt",
+            FormatOptions {
+                current_offset: Some(15),
+                ..Default::default()
+            },
+        );
+        assert!(
+            out.contains("ttfm search 'extension:txt' --offset 15 --cid c1"),
+            "{out}"
+        );
+
+        let out = print_to_string(
+            &store,
+            &registry,
+            &resp,
+            "extension:txt",
+            FormatOptions::default(),
+        );
+        assert!(
+            out.contains("ttfm search 'extension:txt' --offset 5 --cid c1"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn next_page_hint_quotes_query_for_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, registry) = make_store_and_registry(&dir.path().join("db"));
+        let resp = SearchResponse {
+            results: (0..5)
+                .map(|_| {
+                    Item::new_empty(ItemId::new_volatile(), ItemKind::Volatile)
+                })
+                .collect(),
+            has_more: true,
+            cid: Some("c1".to_string()),
+            ..SearchResponse::default()
+        };
+
+        let out = print_to_string(
+            &store,
+            &registry,
+            &resp,
+            "name:\"it's\"",
+            FormatOptions {
+                current_offset: Some(15),
+                wide: true,
+                search: crate::search::SearchOptions {
+                    n: Some(15),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(
+            out.contains(
+                "ttfm search 'name:\"it'\\''s\"' -n 15 -w --offset 15 --cid c1"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn next_page_hint_for_projections_includes_next_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, registry) = make_store_and_registry(&dir.path().join("db"));
+        let resp = SearchResponse {
+            results: (0..5)
+                .map(|i| {
+                    let mut label = Item::new_empty(
+                        ItemId::new_volatile(),
+                        ItemKind::Volatile,
+                    );
+                    label.tags.push(
+                        TypedTag::new("item", format!("f{i}.txt")),
+                        Origin::Builtin,
+                    );
+                    label
+                })
+                .collect(),
+            has_more: true,
+            cid: Some("c1".to_string()),
+            ..SearchResponse::default()
+        };
+
+        let out = print_to_string(
+            &store,
+            &registry,
+            &resp,
+            "extension:",
+            FormatOptions {
+                current_offset: Some(15),
+                ..Default::default()
+            },
+        );
+        assert!(
+            out.contains("ttfm search 'extension:' --offset 15 --cid c1"),
+            "{out}"
+        );
     }
 }

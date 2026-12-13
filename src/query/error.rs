@@ -863,6 +863,41 @@ fn operand_is_agg_or_literal(operand: &Operand) -> bool {
     }
 }
 
+#[derive(Debug)]
+pub struct OrderKeyNotApplicable(String);
+
+impl std::fmt::Display for OrderKeyNotApplicable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OrderKeyNotApplicable {}
+
+pub fn order_key_not_applicable(
+    key: &TagType,
+    applicable: &[TagType],
+) -> anyhow::Error {
+    anyhow::Error::new(OrderKeyNotApplicable(format!(
+        "Order key '{key}:' cannot be applied to this result. Applicable keys: {}, random",
+        applicable
+            .iter()
+            .map(|t| format!("{t}:"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+}
+
+pub fn order_type_not_found(key: &TagType) -> anyhow::Error {
+    anyhow::Error::new(OrderKeyNotApplicable(format!(
+        "Order key '{key}:' cannot be applied to this result. Order keys must be existing types or random"
+    )))
+}
+
+pub fn seed_requires_random_order() -> anyhow::Error {
+    anyhow::anyhow!("seed is only valid when the order includes random")
+}
+
 pub fn invalid_nest_rhs_label_comparison() -> anyhow::Error {
     anyhow::anyhow!(
         "Invalid right side of '&:': label comparison (':>', ':<', etc.) involving projections \

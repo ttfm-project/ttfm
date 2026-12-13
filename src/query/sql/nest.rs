@@ -1189,7 +1189,7 @@ pub(super) fn nest(
                     crate::db::QueryResultCol::Tags,
                 )
                 .expr_as(
-                    crate::db::CustomFunc::as_representative(rep_label),
+                    crate::db::CustomFunc::as_representative(rep_label.clone()),
                     Pronoun::Representative,
                 )
                 .from_subquery(tags, Tbl::Tags)
@@ -1201,6 +1201,11 @@ pub(super) fn nest(
             if offset > 0 {
                 q.offset(offset as u64);
             }
+            super::order::apply_label_order(
+                &mut q,
+                resolver.label_order(),
+                &[rep_label],
+            );
             q.order_by((Tbl::Tags, Col::Rank), sea_query::Order::Desc)
                 .order_by(Pronoun::Representative, sea_query::Order::Asc);
             return Ok(q);
@@ -1777,6 +1782,16 @@ pub(super) fn nest(
         for i in 0..proj_operands.len() {
             q.group_by_col((TopItems, Alias::new(&format!("key{}", i))));
         }
+        let labels = (0..proj_operands.len())
+            .map(|i| {
+                Expr::col((TopItems, Alias::new(format!("key{i}")))).into()
+            })
+            .collect::<Vec<SimpleExpr>>();
+        super::order::apply_label_order(
+            &mut q,
+            resolver.label_order(),
+            &labels,
+        );
         for i in (0..proj_operands.len()).rev() {
             q.order_by(
                 (TopItems, Alias::new(&format!("key{}", i))),
@@ -1785,6 +1800,11 @@ pub(super) fn nest(
         }
     } else {
         q.group_by_col((TopItems, label_col.clone()));
+        super::order::apply_label_order(
+            &mut q,
+            resolver.label_order(),
+            &[Expr::col((TopItems, label_col.clone())).into()],
+        );
         q.order_by((TopItems, label_col), sea_query::Order::Asc);
     }
 
@@ -2053,9 +2073,13 @@ fn label_set_op_sql(
     q.expr_as(Expr::val("volatile"), Col::ItemKind);
     q.expr_as(tags_expr, crate::db::QueryResultCol::Tags);
     q.expr_as(repr_expr, Representative);
-    q.from(TopItems)
-        .group_by_col((TopItems, Label))
-        .order_by((TopItems, Label), sea_query::Order::Asc);
+    q.from(TopItems).group_by_col((TopItems, Label));
+    super::order::apply_label_order(
+        &mut q,
+        resolver.label_order(),
+        &[Expr::col((TopItems, Label)).into()],
+    );
+    q.order_by((TopItems, Label), sea_query::Order::Asc);
 
     if limit > 0 {
         q.limit((limit + 1) as u64);

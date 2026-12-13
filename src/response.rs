@@ -165,6 +165,7 @@ pub struct SearchResponse {
     pub progress: crate::types::Progress,
     /// この SearchResponse を生成した SearchQuery 文字列
     pub query: String,
+    pub seed: Option<u64>,
 }
 
 /// 同一の属性（カラム）構成を持つアイテムのグループ。
@@ -202,40 +203,11 @@ impl<T> PagedResult<T> {
 impl SearchResponse {
     /// 通常表示用に、アイテムの Kind とタグ構成（属性構成）が同一なものを集約して返します。
     pub fn iter_type_groups(&self) -> Vec<TypeGroup<'_>> {
-        use indexmap::IndexMap;
-        use std::collections::BTreeSet;
-
-        let mut groups: IndexMap<(ItemKind, BTreeSet<TagType>), Vec<&Item>> =
-            IndexMap::new();
-
+        let mut groups: indexmap::IndexMap<TypeGroupKey, Vec<&Item>> =
+            indexmap::IndexMap::new();
         for res in &self.results {
-            let mut keys = BTreeSet::new();
-
-            // 固定メタデータ
-            keys.insert(TagType::from(SType::Origin));
-            if res.intrinsic.size.is_some() {
-                keys.insert(TagType::from(SType::Size));
-            }
-            if res.intrinsic.mtime.is_some() {
-                keys.insert(TagType::from(SType::Mtime));
-            }
-            if res.intrinsic.hash.is_some() {
-                keys.insert(TagType::from(SType::Hash));
-            }
-            keys.insert(TagType::from(SType::ItemKind));
-            for tag in &res.representative.tags {
-                keys.insert(tag.tag_type());
-            }
-
-            // 動的タグ
-            for entry in &res.tags.entries {
-                keys.insert(entry.typed_tag.tag_type());
-            }
-
-            let group_key = (res.item_kind.clone(), keys);
-            groups.entry(group_key).or_default().push(res);
+            groups.entry(type_group_key(res)).or_default().push(res);
         }
-
         groups
             .into_iter()
             .map(|((_, keys), results)| TypeGroup {
@@ -244,6 +216,48 @@ impl SearchResponse {
             })
             .collect()
     }
+
+    pub fn iter_consecutive_type_groups(&self) -> Vec<TypeGroup<'_>> {
+        let mut groups: Vec<(TypeGroupKey, Vec<&Item>)> = Vec::new();
+        for res in &self.results {
+            let key = type_group_key(res);
+            match groups.last_mut() {
+                Some((last, results)) if *last == key => results.push(res),
+                _ => groups.push((key, vec![res])),
+            }
+        }
+        groups
+            .into_iter()
+            .map(|((_, keys), results)| TypeGroup {
+                keys: keys.into_iter().collect(),
+                results,
+            })
+            .collect()
+    }
+}
+
+type TypeGroupKey = (ItemKind, std::collections::BTreeSet<TagType>);
+
+fn type_group_key(res: &Item) -> TypeGroupKey {
+    let mut keys = std::collections::BTreeSet::new();
+    keys.insert(TagType::from(SType::Origin));
+    if res.intrinsic.size.is_some() {
+        keys.insert(TagType::from(SType::Size));
+    }
+    if res.intrinsic.mtime.is_some() {
+        keys.insert(TagType::from(SType::Mtime));
+    }
+    if res.intrinsic.hash.is_some() {
+        keys.insert(TagType::from(SType::Hash));
+    }
+    keys.insert(TagType::from(SType::ItemKind));
+    for tag in &res.representative.tags {
+        keys.insert(tag.tag_type());
+    }
+    for entry in &res.tags.entries {
+        keys.insert(entry.typed_tag.tag_type());
+    }
+    (res.item_kind, keys)
 }
 
 impl SearchResponse {
@@ -264,6 +278,7 @@ impl SearchResponse {
                 is_done: true,
             },
             query: query.into(),
+            seed: None,
         }
     }
 
@@ -280,6 +295,7 @@ impl SearchResponse {
             total_count: None,
             progress,
             query: query.into(),
+            seed: None,
         }
     }
 
@@ -310,6 +326,7 @@ impl SearchResponse {
                 is_done: !has_more,
             },
             query: query.into(),
+            seed: None,
         }
     }
 
@@ -439,6 +456,7 @@ impl Item {
             .or_else(|| self.get_tag_value("content"))
             .or_else(|| self.get_tag_value("value"))
             .or_else(|| self.get_tag_value("filename"))
+            .or_else(|| self.get_tag_value("itemfile"))
     }
 
     /// アイテム自身の由来 (Origin, 小分類) を解決します。
@@ -708,6 +726,7 @@ mod tests {
             has_more: false,
             progress: Progress::default(),
             query: String::new(),
+            seed: None,
         };
 
         let groups = response.iter_type_groups();
@@ -736,12 +755,41 @@ mod tests {
             has_more: false,
             progress: Progress::default(),
             query: String::new(),
+            seed: None,
         };
 
         let groups = response.iter_type_groups();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].results[0].id, 2.into());
         assert_eq!(groups[1].results[0].id, 1.into());
+    }
+
+    #[test]
+    fn consecutive_type_groups_keep_result_order() {
+        let first = create_test_result();
+        let mut bare = create_test_result();
+        bare.id = 2.into();
+        bare.tags = Tags::new();
+        let mut last = create_test_result();
+        last.id = 3.into();
+
+        let response = SearchResponse {
+            results: vec![first, bare, last],
+            cid: None,
+            total_count: None,
+            has_more: false,
+            progress: Progress::default(),
+            query: String::new(),
+            seed: None,
+        };
+
+        let ids: Vec<Vec<ItemId>> = response
+            .iter_consecutive_type_groups()
+            .iter()
+            .map(|g| g.results.iter().map(|r| r.id).collect())
+            .collect();
+        assert_eq!(ids, vec![vec![1.into()], vec![2.into()], vec![3.into()]]);
+        assert_eq!(response.iter_type_groups().len(), 2);
     }
 
     #[test]
@@ -946,5 +994,22 @@ mod tests {
             nvalue: None,
         };
         assert_eq!(repr.display_short(&registry), "docs");
+    }
+
+    #[test]
+    fn test_item_primary_value_falls_back_to_itemfile_when_unnamed() {
+        use crate::types::{Origin, SType, TypedTag};
+        let mut item = Item::new_empty(
+            ItemId::Stored(Origin::File.block_lo() + 1),
+            ItemKind::File,
+        );
+        item.apply_tag(
+            TypedTag::new(SType::Itemfile, "/home/.ttfm/itemfile/1/a.txt"),
+            Origin::File,
+        );
+        assert_eq!(
+            item.primary_value().as_deref(),
+            Some("/home/.ttfm/itemfile/1/a.txt")
+        );
     }
 }

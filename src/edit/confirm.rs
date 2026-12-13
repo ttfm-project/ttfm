@@ -16,14 +16,15 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use super::{
-    fs_operate::{FsIssue, FsMove, FsPlan},
+    fs_operate::{FsDelete, FsHouse, FsIssue, FsMove, FsPlan, NonEmptyDirPlan},
     parse::EditQuery,
     write::{DeleteTarget, TagOp, WriteAction},
     WriteOptions,
 };
 use crate::config::{ConflictPolicy, HardlinkPolicy, SkipScope};
+use crate::itemfile::{device_of, existing_parent, PlannedVilla};
 use crate::response::Item;
-use crate::types::{ItemId, Label, TagType, TypedTag};
+use crate::types::{ItemId, Label, Origin, SType, TagType, TypedTag};
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
@@ -35,7 +36,7 @@ pub struct ReplaceChoice {
     pub for_all: bool,
 }
 
-fn resolve_replace_conflicts(
+pub(super) fn resolve_replace_conflicts(
     actions: Vec<WriteAction>,
     policy_override: Option<ConflictPolicy>,
     interactive: bool,
@@ -45,17 +46,11 @@ fn resolve_replace_conflicts(
     // 1. (ItemId, TagType) ごとの全 Replace ラベルを収集
     let mut item_replace_groups: HashMap<(ItemId, TagType), Vec<Label>> =
         HashMap::new();
-    for action in &actions {
-        if let WriteAction::Add { item, tags } = action {
-            for op in tags {
-                if let TagOp::Replace(tag) = op {
-                    item_replace_groups
-                        .entry((item.clone(), tag.tag_type()))
-                        .or_default()
-                        .push(tag.label.clone());
-                }
-            }
-        }
+    for (item, tag) in actions.iter().flat_map(WriteAction::replaced_tags) {
+        item_replace_groups
+            .entry((item, tag.tag_type()))
+            .or_default()
+            .push(tag.label.clone());
     }
 
     // 2. 競合解決を行い、(ItemId, TagType) ごとの確定ラベルまたはスキップを決定
@@ -296,12 +291,7 @@ fn resolve_conflicts(
                 ConflictChoice::Serial | ConflictChoice::SerialAll => {
                     let new_to = next_serial_path(&m.to, &reserved);
                     reserved.insert(new_to.clone());
-                    resolved.push(FsMove {
-                        item: m.item,
-                        from: m.from,
-                        to: new_to,
-                        crossed: m.crossed,
-                    });
+                    resolved.push(FsMove { to: new_to, ..m });
                 }
             }
         } else {
@@ -423,7 +413,7 @@ fn sync_write_actions(
     }
 }
 
-fn check_fatal_issues(issues: &[FsIssue]) -> Result<()> {
+pub(super) fn check_fatal_issues(issues: &[FsIssue]) -> Result<()> {
     for issue in issues {
         match issue {
             FsIssue::SourceMissing(..)
@@ -431,13 +421,23 @@ fn check_fatal_issues(issues: &[FsIssue]) -> Result<()> {
             | FsIssue::TargetInsideSource(..)
             | FsIssue::NotEnoughSpace(..)
             | FsIssue::ChainedMove(..)
-            | FsIssue::NoLocation(..) => {
+            | FsIssue::NoLocation(..)
+            | FsIssue::DirectoryNotEmpty(..)
+            | FsIssue::DirectoryContainsUnindexed(..)
+            | FsIssue::VillaAbsent(..) => {
                 bail!("{issue}");
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonEmptyDirChoice {
+    DeleteAll,
+    HouseFilesAndDeleteDir,
+    Cancel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,18 +449,32 @@ pub struct CastSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceSummary {
+    pub old: String,
+    pub new: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmSummary {
     pub matched_items: usize,
     pub fs_ops: usize,
     pub tag_ops: usize,
     pub deleted_items: usize,
+    pub deleted_files: usize,
+    pub housed_files: usize,
     pub is_registration: bool,
     pub skipped_types: Vec<TagType>,
     pub cast_info: Option<CastSummary>,
+    pub replacing: Option<ReplaceSummary>,
 }
 
 impl std::fmt::Display for ConfirmSummary {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(r) = &self.replacing {
+            writeln!(f, "Replace {} → {}", r.old, r.new)?;
+            writeln!(f, "Target: {}", r.target)?;
+        }
         if let Some(c) = &self.cast_info {
             if c.count > 0 {
                 writeln!(
@@ -484,6 +498,21 @@ impl std::fmt::Display for ConfirmSummary {
                 f,
                 " [WARNING: {} items will be deleted]",
                 self.deleted_items
+            )?;
+        }
+        if self.deleted_files > 0 {
+            write!(
+                f,
+                " [WARNING: {} files will be deleted]",
+                self.deleted_files
+            )?;
+        }
+        if self.housed_files > 0 {
+            write!(
+                f,
+                " [WARNING: {} files will be housed into itemfile] \
+                 (physical files are not deleted and remain under TTFM management)",
+                self.housed_files
             )?;
         }
         if !self.skipped_types.is_empty() {
@@ -519,6 +548,14 @@ pub trait ConfirmPrompt {
         candidate_moves: &[FsMove],
     ) -> Result<HardlinkChoice>;
     fn ask_mkdir_confirmation(&mut self, dir: &Path) -> Result<bool>;
+    fn ask_index_confirmation(&mut self, dir: &Path) -> Result<bool>;
+    fn ask_villa_confirmation(&mut self, villa: &PlannedVilla) -> Result<bool>;
+    fn ask_non_empty_dir_delete(
+        &mut self,
+        item: &ItemId,
+        dir: &Path,
+        file_count: usize,
+    ) -> Result<NonEmptyDirChoice>;
 }
 
 pub struct IoConfirmPrompt<'a, R: BufRead, W: Write> {
@@ -526,14 +563,20 @@ pub struct IoConfirmPrompt<'a, R: BufRead, W: Write> {
     pub output: &'a mut W,
 }
 
-impl<'a, R: BufRead, W: Write> ConfirmPrompt for IoConfirmPrompt<'a, R, W> {
-    fn ask_confirmation(&mut self, summary: &ConfirmSummary) -> Result<bool> {
-        writeln!(self.output, "{summary}")?;
-        write!(self.output, "Apply these changes? [y/N]: ")?;
+impl<'a, R: BufRead, W: Write> IoConfirmPrompt<'a, R, W> {
+    fn ask_yes_no(&mut self, question: &str) -> Result<bool> {
+        write!(self.output, "{question} [y/N]: ")?;
         self.output.flush()?;
         let mut buf = String::new();
         self.input.read_line(&mut buf)?;
         Ok(buf.trim().eq_ignore_ascii_case("y"))
+    }
+}
+
+impl<'a, R: BufRead, W: Write> ConfirmPrompt for IoConfirmPrompt<'a, R, W> {
+    fn ask_confirmation(&mut self, summary: &ConfirmSummary) -> Result<bool> {
+        writeln!(self.output, "{summary}")?;
+        self.ask_yes_no("Apply these changes?")
     }
 
     fn ask_replace_resolution(
@@ -697,15 +740,66 @@ impl<'a, R: BufRead, W: Write> ConfirmPrompt for IoConfirmPrompt<'a, R, W> {
     }
 
     fn ask_mkdir_confirmation(&mut self, dir: &Path) -> Result<bool> {
-        write!(
+        self.ask_yes_no(&format!(
+            "Create missing directory '{}'?",
+            dir.display()
+        ))
+    }
+
+    fn ask_index_confirmation(&mut self, dir: &Path) -> Result<bool> {
+        self.ask_yes_no(&format!(
+            "'{}' is outside the indexed directories. Index it?",
+            dir.display()
+        ))
+    }
+
+    fn ask_villa_confirmation(&mut self, villa: &PlannedVilla) -> Result<bool> {
+        if villa.fallback_from_root {
+            let name = villa.path.file_name().unwrap_or_default();
+            let root_villa = villa.drive_root.join(name);
+            writeln!(
+                self.output,
+                "Warning: cannot create Villa at '{}'; falling back to '{}'",
+                root_villa.display(),
+                villa.path.display()
+            )?;
+        }
+        self.ask_yes_no(&format!(
+            "Create TTFM Villa at '{}' for cross-device itemfile?",
+            villa.path.display()
+        ))
+    }
+
+    fn ask_non_empty_dir_delete(
+        &mut self,
+        item: &ItemId,
+        dir: &Path,
+        file_count: usize,
+    ) -> Result<NonEmptyDirChoice> {
+        writeln!(
             self.output,
-            "Create missing directory '{}'? [y/N]: ",
+            "Directory for item {item} is not empty \
+             ({file_count} indexed file(s)): {}",
             dir.display()
         )?;
+        writeln!(
+            self.output,
+            "  [1] delete directory and all contents inside"
+        )?;
+        writeln!(
+            self.output,
+            "  [2] move indexed files inside into itemfile and delete directory"
+        )?;
+        writeln!(self.output, "  [3] cancel (default)")?;
+        write!(self.output, "Choice [1-3]: ")?;
         self.output.flush()?;
         let mut buf = String::new();
         self.input.read_line(&mut buf)?;
-        Ok(buf.trim().eq_ignore_ascii_case("y"))
+        match buf.trim() {
+            "1" => Ok(NonEmptyDirChoice::DeleteAll),
+            "2" => Ok(NonEmptyDirChoice::HouseFilesAndDeleteDir),
+            _ => Ok(NonEmptyDirChoice::Cancel),
+        }
     }
 }
 
@@ -754,16 +848,8 @@ fn count_tag_modifications(
 ) -> usize {
     let replaced: HashSet<(ItemId, TagType)> = actions
         .iter()
-        .flat_map(|a| match a {
-            WriteAction::Add { item, tags } => tags
-                .iter()
-                .filter_map(|op| match op {
-                    TagOp::Replace(t) => Some((*item, t.tag_type())),
-                    TagOp::Append(_) => None,
-                })
-                .collect(),
-            WriteAction::Delete { .. } => Vec::new(),
-        })
+        .flat_map(WriteAction::replaced_tags)
+        .map(|(item, t)| (item, t.tag_type()))
         .collect();
     let stored = actions
         .iter()
@@ -786,7 +872,7 @@ fn count_tag_modifications(
 }
 
 pub fn confirm_with_prompt(
-    mut fs_plan: FsPlan,
+    fs_plan: FsPlan,
     actions: Vec<WriteAction>,
     item_edits: &[(Item, Option<EditQuery>)],
     options: &WriteOptions,
@@ -794,20 +880,359 @@ pub fn confirm_with_prompt(
     prompt: &mut dyn ConfirmPrompt,
 ) -> Result<Option<(FsPlan, Vec<WriteAction>)>> {
     check_fatal_issues(&fs_plan.issues)?;
-
-    let is_interactive = options.is_interactive();
-
     let mut skipped = HashSet::new();
     let actions = resolve_replace_conflicts(
         actions,
         options.on_conflict,
-        is_interactive,
+        options.is_interactive(),
         prompt,
         &mut skipped,
     )?;
+    confirm_resolved(
+        fs_plan, actions, skipped, item_edits, options, cast_info, None, prompt,
+    )
+}
 
+fn sort_deletes_bottom_up(deletes: &mut [FsDelete]) {
+    deletes.sort_by(|a, b| {
+        b.path
+            .components()
+            .count()
+            .cmp(&a.path.components().count())
+            .then_with(|| b.path.cmp(&a.path))
+    });
+}
+
+fn push_item_delete_action(actions: &mut Vec<WriteAction>, item: ItemId) {
+    let exists = actions.iter().any(|a| {
+        matches!(a, WriteAction::Delete { item: id, tags } if *id == item
+            && tags.iter().any(|t| matches!(t, DeleteTarget::Type(tt)
+                if *tt == TagType::Base(SType::ItemId))))
+    });
+    if !exists {
+        actions.push(WriteAction::Delete {
+            item,
+            tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemId))],
+        });
+    }
+}
+
+fn drop_item_delete_action(actions: &mut Vec<WriteAction>, item: ItemId) {
+    actions.retain_mut(|a| {
+        let WriteAction::Delete { item: id, tags } = a else {
+            return true;
+        };
+        if *id != item {
+            return true;
+        }
+        tags.retain(|t| {
+            !matches!(
+                t,
+                DeleteTarget::Type(tt)
+                    if *tt == TagType::Base(SType::ItemId)
+            )
+        });
+        !tags.is_empty()
+    });
+}
+
+fn push_unique_delete(
+    deletes: &mut Vec<FsDelete>,
+    item: ItemId,
+    path: PathBuf,
+) {
+    if !deletes.iter().any(|d| d.path == path) {
+        deletes.push(FsDelete {
+            item,
+            path,
+            is_itemfile: false,
+        });
+    }
+}
+
+struct DirHousingRecord {
+    dir_item: ItemId,
+    sub_dir_items: Vec<ItemId>,
+    sub_dir_paths: Vec<PathBuf>,
+    housed_items: Vec<ItemId>,
+}
+
+fn apply_delete_all(
+    dir_plan: NonEmptyDirPlan,
+    fs_plan: &mut FsPlan,
+    actions: &mut Vec<WriteAction>,
+) {
+    for p in dir_plan.all_delete_paths {
+        push_unique_delete(&mut fs_plan.deletes, dir_plan.dir_item, p);
+    }
+    for item in dir_plan.all_delete_items {
+        push_item_delete_action(actions, item);
+    }
+    sort_deletes_bottom_up(&mut fs_plan.deletes);
+}
+
+fn apply_house_and_delete_dir(
+    dir_plan: NonEmptyDirPlan,
+    fs_plan: &mut FsPlan,
+    actions: &mut Vec<WriteAction>,
+    named_from_dir: &mut HashSet<ItemId>,
+) -> Result<DirHousingRecord> {
+    for v in dir_plan.planned_villas {
+        if !fs_plan.new_villas.iter().any(|pv| pv.path == v.path) {
+            fs_plan.new_villas.push(v);
+        }
+    }
+    let mut housed_items = Vec::new();
+    for desc in dir_plan.descendants {
+        if desc.has_outside_links || desc.real_path.is_none() {
+            for p in desc.all_in_dir_paths {
+                push_unique_delete(&mut fs_plan.deletes, desc.item, p);
+            }
+            continue;
+        }
+        let real = desc.real_path.unwrap();
+        let Some(dest) = desc.itemfile_dest else {
+            continue;
+        };
+        if fs_plan
+            .houses
+            .iter()
+            .any(|h| h.itemfile_path.parent() == Some(dest.path.as_path()))
+        {
+            bail!(
+                "duplicate itemfile destination {:?} for item {}",
+                dest.path,
+                desc.item
+            );
+        }
+        let crossed =
+            device_of(&real)? != device_of(existing_parent(&dest.path))?;
+        if desc.has_user_name {
+            named_from_dir.insert(desc.item);
+        }
+        let fname = super::fs_operate::default_house_filename(
+            &desc.candidate_names,
+            &real,
+            desc.item.as_i64(),
+        );
+        drop_item_delete_action(actions, desc.item);
+        housed_items.push(desc.item);
+        fs_plan.houses.push(FsHouse {
+            item: desc.item,
+            real_path: real,
+            symlinks: desc.symlinks,
+            itemfile_path: dest.path.join(fname),
+            crossed,
+            candidate_names: desc.candidate_names,
+            resolved_name: None,
+        });
+    }
+    for p in &dir_plan.sub_dir_paths {
+        push_unique_delete(&mut fs_plan.deletes, dir_plan.dir_item, p.clone());
+    }
+    for item in &dir_plan.sub_dir_items {
+        push_item_delete_action(actions, *item);
+    }
+    sort_deletes_bottom_up(&mut fs_plan.deletes);
+    Ok(DirHousingRecord {
+        dir_item: dir_plan.dir_item,
+        sub_dir_items: dir_plan.sub_dir_items,
+        sub_dir_paths: dir_plan.sub_dir_paths,
+        housed_items,
+    })
+}
+
+fn apply_non_empty_dir_choice(
+    dir_plan: NonEmptyDirPlan,
+    choice: NonEmptyDirChoice,
+    fs_plan: &mut FsPlan,
+    actions: &mut Vec<WriteAction>,
+    named_from_dir: &mut HashSet<ItemId>,
+    housing_records: &mut Vec<DirHousingRecord>,
+) -> Result<bool> {
+    match choice {
+        NonEmptyDirChoice::Cancel => return Ok(false),
+        NonEmptyDirChoice::DeleteAll => {
+            apply_delete_all(dir_plan, fs_plan, actions);
+        }
+        NonEmptyDirChoice::HouseFilesAndDeleteDir => {
+            let rec = apply_house_and_delete_dir(
+                dir_plan,
+                fs_plan,
+                actions,
+                named_from_dir,
+            )?;
+            housing_records.push(rec);
+        }
+    }
+    Ok(true)
+}
+
+fn resolve_non_empty_dir_deletes(
+    fs_plan: &mut FsPlan,
+    actions: &mut Vec<WriteAction>,
+    is_interactive: bool,
+    prompt: &mut dyn ConfirmPrompt,
+) -> Result<Option<(HashSet<ItemId>, Vec<DirHousingRecord>)>> {
+    let plans = std::mem::take(&mut fs_plan.non_empty_dirs);
+    if plans.is_empty() {
+        return Ok(Some((HashSet::new(), Vec::new())));
+    }
+    if !is_interactive {
+        bail!(
+            "directory '{}' is not empty; non-interactive deletion is not allowed",
+            plans[0].dir_path.display()
+        );
+    }
+    let mut named_from_dir = HashSet::new();
+    let mut housing_records = Vec::new();
+    for dir_plan in plans {
+        let choice = prompt.ask_non_empty_dir_delete(
+            &dir_plan.dir_item,
+            &dir_plan.dir_path,
+            dir_plan.descendants.len(),
+        )?;
+        if !apply_non_empty_dir_choice(
+            dir_plan,
+            choice,
+            fs_plan,
+            actions,
+            &mut named_from_dir,
+            &mut housing_records,
+        )? {
+            return Ok(None);
+        }
+    }
+    Ok(Some((named_from_dir, housing_records)))
+}
+
+fn item_has_user_name(item: &Item) -> bool {
+    item.tags.entries.iter().any(|e| {
+        e.origin == Origin::User
+            && e.typed_tag.tag_type() == TagType::Base(SType::Name)
+    })
+}
+
+fn action_sets_name(actions: &[WriteAction], item: &ItemId) -> bool {
+    actions.iter().any(|a| match a {
+        WriteAction::Add { item: id, tags } if id == item => {
+            tags.iter().any(|op| match op {
+                TagOp::Append(t) | TagOp::Replace(t) => {
+                    t.tag_type() == TagType::Base(SType::Name)
+                }
+            })
+        }
+        _ => false,
+    })
+}
+
+fn set_house_filename(h: &mut FsHouse, name: String) {
+    if let Some(slot_dir) = h.itemfile_path.parent() {
+        h.itemfile_path = slot_dir.join(&name);
+    }
+    h.resolved_name = Some(name);
+}
+
+fn resolve_housing_names(
+    houses: &mut [FsHouse],
+    item_edits: &[(Item, Option<EditQuery>)],
+    actions: &[WriteAction],
+    named_from_dir: &HashSet<ItemId>,
+    policy_override: Option<ConflictPolicy>,
+    interactive: bool,
+    prompt: &mut dyn ConfirmPrompt,
+    skipped: &mut HashSet<ItemId>,
+) -> Result<()> {
+    let name_type = TagType::Base(SType::Name);
+    let mut cache: HashMap<Vec<String>, String> = HashMap::new();
+    for h in houses.iter_mut() {
+        if skipped.contains(&h.item) {
+            continue;
+        }
+        let already_named = item_edits
+            .iter()
+            .find(|(it, _)| it.id == h.item)
+            .map(|(it, _)| item_has_user_name(it))
+            .unwrap_or_else(|| named_from_dir.contains(&h.item))
+            || action_sets_name(actions, &h.item);
+        if already_named || h.candidate_names.is_empty() {
+            continue;
+        }
+        if h.candidate_names.len() == 1 {
+            set_house_filename(h, h.candidate_names[0].clone());
+            continue;
+        }
+        if let Some(cached) = cache.get(&h.candidate_names) {
+            set_house_filename(h, cached.clone());
+            continue;
+        }
+        let chosen = match policy_override {
+            Some(ConflictPolicy::First) => {
+                let c = h.candidate_names[0].clone();
+                cache.insert(h.candidate_names.clone(), c.clone());
+                Some(c)
+            }
+            Some(ConflictPolicy::Abort) => {
+                bail!(
+                    "ambiguous filename for itemfile on item {}: \
+                     multiple distinct hardlink filenames",
+                    h.item
+                );
+            }
+            Some(ConflictPolicy::Skip) => {
+                skipped.insert(h.item);
+                None
+            }
+            Some(ConflictPolicy::Serial) => {
+                bail!(
+                    "serial policy is not supported for itemfile name inheritance"
+                );
+            }
+            None if interactive => {
+                let labels: Vec<Label> = h
+                    .candidate_names
+                    .iter()
+                    .map(|s| Label::from(s.as_str()))
+                    .collect();
+                let choice = prompt
+                    .ask_replace_resolution(&h.item, &name_type, &labels)?;
+                let chosen_str = choice.label.as_str().to_string();
+                if choice.for_all {
+                    cache.insert(h.candidate_names.clone(), chosen_str.clone());
+                }
+                Some(chosen_str)
+            }
+            None => {
+                bail!(
+                    "ambiguous filename for itemfile on item {}: \
+                     multiple distinct hardlink filenames",
+                    h.item
+                );
+            }
+        };
+        if let Some(name) = chosen {
+            set_house_filename(h, name);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn confirm_resolved(
+    mut fs_plan: FsPlan,
+    mut actions: Vec<WriteAction>,
+    mut skipped: HashSet<ItemId>,
+    item_edits: &[(Item, Option<EditQuery>)],
+    options: &WriteOptions,
+    cast_info: Option<CastSummary>,
+    replacing: Option<ReplaceSummary>,
+    prompt: &mut dyn ConfirmPrompt,
+) -> Result<Option<(FsPlan, Vec<WriteAction>)>> {
+    let is_interactive = options.is_interactive();
+
+    let raw_moves = std::mem::take(&mut fs_plan.moves);
     let moves = resolve_hardlinks(
-        fs_plan.moves,
+        raw_moves,
         &fs_plan.issues,
         options.on_hardlink,
         is_interactive,
@@ -823,6 +1248,61 @@ pub fn confirm_with_prompt(
         &mut skipped,
     )?;
 
+    let Some((named_from_dir, housing_records)) =
+        resolve_non_empty_dir_deletes(
+            &mut fs_plan,
+            &mut actions,
+            is_interactive,
+            prompt,
+        )?
+    else {
+        return Ok(None);
+    };
+    let check_space_after_dir = !housing_records.is_empty();
+
+    resolve_housing_names(
+        &mut fs_plan.houses,
+        item_edits,
+        &actions,
+        &named_from_dir,
+        options.on_conflict,
+        is_interactive,
+        prompt,
+        &mut skipped,
+    )?;
+
+    for rec in housing_records {
+        if rec.housed_items.iter().any(|id| skipped.contains(id)) {
+            fs_plan
+                .deletes
+                .retain(|d| !rec.sub_dir_paths.contains(&d.path));
+            skipped.insert(rec.dir_item);
+            drop_item_delete_action(&mut actions, rec.dir_item);
+            for sub_id in rec.sub_dir_items {
+                skipped.insert(sub_id);
+                drop_item_delete_action(&mut actions, sub_id);
+            }
+        }
+    }
+
+    fs_plan.moves = moves;
+    fs_plan.attrs.retain(|a| !skipped.contains(&a.item));
+    fs_plan.deletes.retain(|d| !skipped.contains(&d.item));
+    fs_plan.houses.retain(|h| !skipped.contains(&h.item));
+    fs_plan
+        .delete_itemfiles
+        .retain(|d| !skipped.contains(&d.item));
+    fs_plan.new_villas.retain(|v| {
+        fs_plan
+            .houses
+            .iter()
+            .any(|h| h.itemfile_path.starts_with(&v.path))
+    });
+    if check_space_after_dir {
+        super::fs_operate::check_free_space(&mut fs_plan)?;
+        check_fatal_issues(&fs_plan.issues)?;
+    }
+
     if is_interactive {
         let mut asked = HashSet::new();
         for mkdir in &fs_plan.mkdirs {
@@ -832,9 +1312,25 @@ pub fn confirm_with_prompt(
                 return Ok(None);
             }
         }
+        let mut asked_index = HashSet::new();
+        for m in &fs_plan.moves {
+            if fs_plan.outside_index.contains(&m.index_dir)
+                && asked_index.insert(&m.index_dir)
+                && !prompt.ask_index_confirmation(&m.index_dir)?
+            {
+                return Ok(None);
+            }
+        }
+        let mut asked_villas = HashSet::new();
+        for villa in &fs_plan.new_villas {
+            if asked_villas.insert(villa.path.clone())
+                && !prompt.ask_villa_confirmation(villa)?
+            {
+                return Ok(None);
+            }
+        }
     }
 
-    fs_plan.moves = moves;
     let actions = sync_write_actions(actions, &skipped, options.skip_scope);
 
     let needs_prompt = is_interactive;
@@ -849,14 +1345,24 @@ pub fn confirm_with_prompt(
                 _ => false,
             })
             .count();
+        let deleted_files =
+            fs_plan.deletes.len() + fs_plan.delete_itemfiles.len();
+        let housed_files = fs_plan.houses.len();
+        let fs_ops = fs_plan.moves.len()
+            + fs_plan.attrs.len()
+            + deleted_files
+            + housed_files;
         let summary = ConfirmSummary {
             matched_items: item_edits.len(),
-            fs_ops: fs_plan.moves.len() + fs_plan.attrs.len(),
+            fs_ops,
             tag_ops: count_tag_modifications(&actions, item_edits),
             deleted_items,
+            deleted_files,
+            housed_files,
             is_registration: item_edits.iter().all(|(_, q)| q.is_none()),
             skipped_types: Vec::new(),
             cast_info,
+            replacing,
         };
         if !prompt.ask_confirmation(&summary)? {
             return Ok(None);
@@ -992,6 +1498,20 @@ mod tests {
         fn ask_mkdir_confirmation(&mut self, _dir: &Path) -> Result<bool> {
             Ok(true)
         }
+        fn ask_index_confirmation(&mut self, _: &Path) -> Result<bool> {
+            Ok(true)
+        }
+        fn ask_villa_confirmation(&mut self, _: &PlannedVilla) -> Result<bool> {
+            Ok(true)
+        }
+        fn ask_non_empty_dir_delete(
+            &mut self,
+            _: &ItemId,
+            _: &Path,
+            _: usize,
+        ) -> Result<NonEmptyDirChoice> {
+            Ok(NonEmptyDirChoice::Cancel)
+        }
     }
 
     #[test]
@@ -1006,6 +1526,8 @@ mod tests {
             from: from.clone(),
             to: to.clone(),
             crossed: false,
+            index_dir: dir.path().to_path_buf(),
+            is_itemfile_restore: false,
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -1019,6 +1541,7 @@ mod tests {
         .unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].to, dir.path().join("b_1.txt"));
+        assert_eq!(res[0].index_dir, dir.path());
         assert!(skipped.is_empty());
     }
 
@@ -1034,6 +1557,8 @@ mod tests {
             from,
             to,
             crossed: false,
+            index_dir: dir.path().to_path_buf(),
+            is_itemfile_restore: false,
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -1061,6 +1586,8 @@ mod tests {
             from,
             to,
             crossed: false,
+            index_dir: dir.path().to_path_buf(),
+            is_itemfile_restore: false,
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -1084,12 +1611,16 @@ mod tests {
                 from: p1.clone(),
                 to: PathBuf::from("/b/1.txt"),
                 crossed: false,
+                index_dir: PathBuf::from("/b"),
+                is_itemfile_restore: false,
             },
             FsMove {
                 item: ItemId::Stored(1),
                 from: p2.clone(),
                 to: PathBuf::from("/b/2.txt"),
                 crossed: false,
+                index_dir: PathBuf::from("/b"),
+                is_itemfile_restore: false,
             },
         ];
         let issues = vec![FsIssue::MultipleLocations(
@@ -1195,9 +1726,12 @@ mod tests {
             fs_ops: 2,
             tag_ops: 5,
             deleted_items: 0,
+            deleted_files: 0,
+            housed_files: 0,
             is_registration: false,
             skipped_types: Vec::new(),
             cast_info: None,
+            replacing: None,
         };
         assert_eq!(
             summary.to_string(),
@@ -1209,6 +1743,8 @@ mod tests {
             fs_ops: 0,
             tag_ops: 1,
             deleted_items: 0,
+            deleted_files: 0,
+            housed_files: 0,
             is_registration: false,
             skipped_types: Vec::new(),
             cast_info: Some(CastSummary {
@@ -1217,14 +1753,61 @@ mod tests {
                 to_type: crate::types::BiticalType::Integer,
                 count: 10,
             }),
+            replacing: None,
         };
         assert!(cast_summary.to_string().contains(
             "Converting 10 item(s) of type 'score' from string to integer"
         ));
     }
 
+    #[test]
+    fn test_confirm_summary_display_warns_deleted_files() {
+        let summary = ConfirmSummary {
+            matched_items: 2,
+            fs_ops: 2,
+            tag_ops: 0,
+            deleted_items: 0,
+            deleted_files: 2,
+            housed_files: 0,
+            is_registration: false,
+            skipped_types: Vec::new(),
+            cast_info: None,
+            replacing: None,
+        };
+        assert_eq!(
+            summary.to_string(),
+            "Matched: 2 items (2 file operations, 0 tag modifications) [WARNING: 2 files will be deleted]"
+        );
+
+        let housed_summary = ConfirmSummary {
+            matched_items: 1,
+            fs_ops: 1,
+            tag_ops: 0,
+            deleted_items: 0,
+            deleted_files: 0,
+            housed_files: 1,
+            is_registration: false,
+            skipped_types: Vec::new(),
+            cast_info: None,
+            replacing: None,
+        };
+        assert!(housed_summary
+            .to_string()
+            .contains("[WARNING: 1 files will be housed into itemfile]"));
+        assert!(housed_summary
+            .to_string()
+            .contains("physical files are not deleted"));
+    }
+
+    #[derive(Default)]
     struct CountingPrompt {
         pub mkdir_count: usize,
+        pub index_count: usize,
+        pub villa_count: usize,
+        pub villa_answer: Option<bool>,
+        pub dir_choice: Option<NonEmptyDirChoice>,
+        pub replace_count: usize,
+        pub replace_pick_idx: usize,
     }
     impl ConfirmPrompt for CountingPrompt {
         fn ask_confirmation(&mut self, _: &ConfirmSummary) -> Result<bool> {
@@ -1236,8 +1819,10 @@ mod tests {
             _: &TagType,
             c: &[Label],
         ) -> Result<ReplaceChoice> {
+            self.replace_count += 1;
+            let idx = self.replace_pick_idx.min(c.len().saturating_sub(1));
             Ok(ReplaceChoice {
-                label: c[0].clone(),
+                label: c[idx].clone(),
                 for_all: false,
             })
         }
@@ -1260,6 +1845,22 @@ mod tests {
             self.mkdir_count += 1;
             Ok(true)
         }
+        fn ask_index_confirmation(&mut self, _: &Path) -> Result<bool> {
+            self.index_count += 1;
+            Ok(true)
+        }
+        fn ask_villa_confirmation(&mut self, _: &PlannedVilla) -> Result<bool> {
+            self.villa_count += 1;
+            Ok(self.villa_answer.unwrap_or(true))
+        }
+        fn ask_non_empty_dir_delete(
+            &mut self,
+            _: &ItemId,
+            _: &Path,
+            _: usize,
+        ) -> Result<NonEmptyDirChoice> {
+            Ok(self.dir_choice.unwrap_or(NonEmptyDirChoice::Cancel))
+        }
     }
 
     #[test]
@@ -1267,17 +1868,42 @@ mod tests {
         let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
         let same_dir = PathBuf::from("/tmp/some_new_dir");
         let fs_plan = FsPlan {
-            moves: vec![],
-            attrs: vec![],
             mkdirs: vec![same_dir.clone(), same_dir.clone(), same_dir.clone()],
-            issues: vec![],
+            ..FsPlan::default()
         };
-        let mut prompt = CountingPrompt { mkdir_count: 0 };
+        let mut prompt = CountingPrompt::default();
         let res =
             confirm_with_prompt(fs_plan, vec![], &[], &opts, None, &mut prompt)
                 .unwrap();
         assert!(res.is_some());
         assert_eq!(prompt.mkdir_count, 1);
+    }
+
+    #[test]
+    fn test_index_confirmation_is_asked_once_per_directory_besides_mkdir() {
+        let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let new_dir = base.join("new");
+        let mv = |name: &str, id: i64| FsMove {
+            item: ItemId::Stored(id),
+            from: base.join(name),
+            to: new_dir.join(name),
+            crossed: false,
+            index_dir: new_dir.clone(),
+            is_itemfile_restore: false,
+        };
+        let fs_plan = FsPlan {
+            moves: vec![mv("a.txt", 1), mv("b.txt", 2)],
+            mkdirs: vec![new_dir.clone()],
+            outside_index: HashSet::from([new_dir.clone()]),
+            ..FsPlan::default()
+        };
+        let mut prompt = CountingPrompt::default();
+        confirm_with_prompt(fs_plan, vec![], &[], &opts, None, &mut prompt)
+            .unwrap();
+        assert_eq!(prompt.mkdir_count, 1);
+        assert_eq!(prompt.index_count, 1);
     }
 
     #[test]
@@ -1320,5 +1946,427 @@ mod tests {
                 &candidates,
             )
             .is_err());
+    }
+
+    fn summary_fixture() -> ConfirmSummary {
+        ConfirmSummary {
+            matched_items: 1,
+            fs_ops: 0,
+            tag_ops: 2,
+            deleted_items: 0,
+            deleted_files: 0,
+            housed_files: 0,
+            is_registration: false,
+            skipped_types: Vec::new(),
+            cast_info: None,
+            replacing: None,
+        }
+    }
+
+    fn name(label: &str) -> TypedTag {
+        TypedTag::new("name", label)
+    }
+
+    fn prompt() -> DummyPrompt {
+        DummyPrompt
+    }
+
+    #[test]
+    fn summary_leads_with_old_new_and_target() {
+        let summary = ConfirmSummary {
+            replacing: Some(ReplaceSummary {
+                old: "project:A & status:wip".into(),
+                new: "status:done".into(),
+                target: "status:wip".into(),
+            }),
+            ..summary_fixture()
+        };
+        assert!(summary.to_string().starts_with(
+            "Replace project:A & status:wip → status:done\nTarget: status:wip\n"
+        ));
+    }
+
+    #[test]
+    fn skipped_item_loses_its_deletions_in_either_scope() {
+        let fs_plan = || FsPlan {
+            deletes: vec![
+                FsDelete {
+                    item: ItemId::Stored(1),
+                    path: PathBuf::from("/a"),
+                    is_itemfile: false,
+                },
+                FsDelete {
+                    item: ItemId::Stored(2),
+                    path: PathBuf::from("/b"),
+                    is_itemfile: false,
+                },
+            ],
+            ..FsPlan::default()
+        };
+        let conflict = || {
+            vec![WriteAction::Add {
+                item: ItemId::Stored(1),
+                tags: vec![
+                    TagOp::Replace(name("x")),
+                    TagOp::Replace(name("y")),
+                ],
+            }]
+        };
+        for scope in [SkipScope::Item, SkipScope::FsOnly] {
+            let opts = WriteOptions::noconfirm()
+                .on_conflict(ConflictPolicy::Skip)
+                .skip_scope(scope);
+            let (plan, _) = confirm_with_prompt(
+                fs_plan(),
+                conflict(),
+                &[],
+                &opts,
+                None,
+                &mut prompt(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                plan.deletes.iter().map(|d| d.item).collect::<Vec<_>>(),
+                [ItemId::Stored(2)]
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_housing_names_policies_and_preset() {
+        let make_house = |id: i64, names: &[&str]| FsHouse {
+            item: ItemId::Stored(id),
+            real_path: PathBuf::from(format!("/{id}")),
+            symlinks: Vec::new(),
+            itemfile_path: PathBuf::from(format!(
+                "/home/itemfile/{id}/{}",
+                names.first().copied().unwrap_or("file")
+            )),
+            crossed: false,
+            candidate_names: names.iter().map(|s| s.to_string()).collect(),
+            resolved_name: None,
+        };
+        let opts_first =
+            WriteOptions::noconfirm().on_conflict(ConflictPolicy::First);
+        let plan = FsPlan {
+            houses: vec![
+                make_house(1, &["only.txt"]),
+                make_house(2, &["a.txt", "b.txt"]),
+            ],
+            ..FsPlan::default()
+        };
+        let (res_plan, _) = confirm_with_prompt(
+            plan,
+            vec![],
+            &[],
+            &opts_first,
+            None,
+            &mut DummyPrompt,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            res_plan.houses[0].resolved_name.as_deref(),
+            Some("only.txt")
+        );
+        assert_eq!(res_plan.houses[1].resolved_name.as_deref(), Some("a.txt"));
+
+        let opts_skip =
+            WriteOptions::noconfirm().on_conflict(ConflictPolicy::Skip);
+        let (skip_plan, _) = confirm_with_prompt(
+            FsPlan {
+                houses: vec![make_house(2, &["a.txt", "b.txt"])],
+                ..FsPlan::default()
+            },
+            vec![],
+            &[],
+            &opts_skip,
+            None,
+            &mut DummyPrompt,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(skip_plan.houses.is_empty());
+
+        let mut tags = crate::types::Tags::new();
+        tags.push(TypedTag::new(SType::Name, "keep"), Origin::User);
+        let preset_item = Item {
+            id: ItemId::Stored(3),
+            item_kind: crate::ItemKind::File,
+            representative: vec![].into(),
+            rank: crate::types::Rank::default(),
+            intrinsic: crate::types::Intrinsic::default(),
+            tags,
+            item_count: None,
+        };
+        let mut p = CountingPrompt::default();
+        let (preset_plan, _) = confirm_with_prompt(
+            FsPlan {
+                houses: vec![make_house(3, &["a.txt", "b.txt"])],
+                ..FsPlan::default()
+            },
+            vec![],
+            &[(preset_item, None)],
+            &WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+            None,
+            &mut p,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.replace_count, 0);
+        assert_eq!(preset_plan.houses[0].resolved_name, None);
+
+        let mut pick_second = CountingPrompt {
+            replace_pick_idx: 1,
+            ..Default::default()
+        };
+        let (picked_plan, _) = confirm_with_prompt(
+            FsPlan {
+                houses: vec![make_house(4, &["a.txt", "b.txt"])],
+                ..FsPlan::default()
+            },
+            vec![],
+            &[],
+            &WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+            None,
+            &mut pick_second,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(pick_second.replace_count, 1);
+        assert_eq!(
+            picked_plan.houses[0].itemfile_path,
+            PathBuf::from("/home/itemfile/4/b.txt")
+        );
+    }
+
+    #[test]
+    fn test_villa_confirmation_dedups_and_aborts_on_reject() {
+        let villa = PlannedVilla {
+            path: PathBuf::from("/mnt/usb/.ttfm_villa"),
+            drive_root: PathBuf::from("/mnt/usb"),
+            fallback_from_root: false,
+        };
+        let make_house = |id: i64| FsHouse {
+            item: ItemId::Stored(id),
+            real_path: PathBuf::from(format!("/mnt/usb/{id}.txt")),
+            symlinks: Vec::new(),
+            itemfile_path: PathBuf::from(format!(
+                "/mnt/usb/.ttfm_villa/itemfile/{id}/{id}.txt"
+            )),
+            crossed: false,
+            candidate_names: vec![format!("{id}.txt")],
+            resolved_name: None,
+        };
+        let mut accept = CountingPrompt::default();
+        let res = confirm_with_prompt(
+            FsPlan {
+                houses: vec![make_house(1), make_house(2)],
+                new_villas: vec![villa.clone(), villa.clone()],
+                ..FsPlan::default()
+            },
+            vec![],
+            &[],
+            &WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+            None,
+            &mut accept,
+        )
+        .unwrap();
+        assert!(res.is_some());
+        assert_eq!(accept.villa_count, 1);
+
+        let mut reject = CountingPrompt {
+            villa_answer: Some(false),
+            ..Default::default()
+        };
+        let res2 = confirm_with_prompt(
+            FsPlan {
+                houses: vec![make_house(1)],
+                new_villas: vec![villa],
+                ..FsPlan::default()
+            },
+            vec![],
+            &[],
+            &WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+            None,
+            &mut reject,
+        )
+        .unwrap();
+        assert!(res2.is_none());
+    }
+
+    #[test]
+    fn test_resolve_non_empty_dir_deletes_non_interactive_and_choices() {
+        let dir_plan = || NonEmptyDirPlan {
+            dir_item: ItemId::Stored(10),
+            dir_path: PathBuf::from("/d"),
+            all_delete_items: vec![ItemId::Stored(10), ItemId::Stored(11)],
+            all_delete_paths: vec![
+                PathBuf::from("/d/c.txt"),
+                PathBuf::from("/d"),
+            ],
+            sub_dir_items: vec![],
+            sub_dir_paths: vec![PathBuf::from("/d")],
+            descendants: vec![super::super::fs_operate::DescendantFile {
+                item: ItemId::Stored(11),
+                symlinks: Vec::new(),
+                real_path: Some(PathBuf::from("/d/c.txt")),
+                all_in_dir_paths: vec![PathBuf::from("/d/c.txt")],
+                has_outside_links: false,
+                itemfile_dest: Some(crate::itemfile::ItemfileDest {
+                    path: PathBuf::from("/tmp/home/itemfile/11.itemfile"),
+                    new_villa: None,
+                }),
+                candidate_names: vec!["c.txt".to_string()],
+                has_user_name: false,
+            }],
+            planned_villas: Vec::new(),
+        };
+
+        assert!(confirm_with_prompt(
+            FsPlan {
+                non_empty_dirs: vec![dir_plan()],
+                ..FsPlan::default()
+            },
+            vec![],
+            &[],
+            &WriteOptions::noconfirm(),
+            None,
+            &mut DummyPrompt,
+        )
+        .is_err());
+
+        let mut del_prompt = CountingPrompt {
+            dir_choice: Some(NonEmptyDirChoice::DeleteAll),
+            ..Default::default()
+        };
+        let (p, a) = confirm_with_prompt(
+            FsPlan {
+                non_empty_dirs: vec![dir_plan()],
+                ..FsPlan::default()
+            },
+            vec![],
+            &[],
+            &WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+            None,
+            &mut del_prompt,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.deletes.len(), 2);
+        assert_eq!(a.len(), 2);
+    }
+
+    #[test]
+    fn test_io_prompt_ask_villa_confirmation_warns_before_prompt_on_fallback() {
+        let villa = PlannedVilla {
+            path: PathBuf::from("/mnt/usb/work/.ttfm_villa"),
+            drive_root: PathBuf::from("/mnt/usb"),
+            fallback_from_root: true,
+        };
+        let mut input = std::io::Cursor::new(b"n\n");
+        let mut output = Vec::new();
+        let mut prompt = IoConfirmPrompt {
+            input: &mut input,
+            output: &mut output,
+        };
+        assert!(!prompt.ask_villa_confirmation(&villa).unwrap());
+        let text = String::from_utf8(output).unwrap();
+        let warn_pos = text.find("falling back to").unwrap();
+        let ask_pos = text.find("[y/N]").unwrap();
+        assert!(warn_pos < ask_pos);
+    }
+
+    #[test]
+    fn test_confirm_merges_dir_planned_villas_skips_parent_and_attrs() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("a.txt");
+        std::fs::write(&f1, "x").unwrap();
+        let villa = PlannedVilla {
+            path: PathBuf::from("/mnt/usb/.ttfm_villa"),
+            drive_root: PathBuf::from("/mnt/usb"),
+            fallback_from_root: false,
+        };
+        let d_plan = NonEmptyDirPlan {
+            dir_item: ItemId::Stored(10),
+            dir_path: PathBuf::from("/mnt/usb/d"),
+            all_delete_items: vec![ItemId::Stored(10), ItemId::Stored(11)],
+            all_delete_paths: vec![
+                PathBuf::from("/mnt/usb/d/a.txt"),
+                PathBuf::from("/mnt/usb/d"),
+            ],
+            sub_dir_items: vec![],
+            sub_dir_paths: vec![PathBuf::from("/mnt/usb/d")],
+            descendants: vec![super::super::fs_operate::DescendantFile {
+                item: ItemId::Stored(11),
+                symlinks: Vec::new(),
+                real_path: Some(f1.clone()),
+                all_in_dir_paths: vec![
+                    PathBuf::from("/mnt/usb/d/a.txt"),
+                    PathBuf::from("/mnt/usb/d/b.txt"),
+                ],
+                has_outside_links: false,
+                itemfile_dest: Some(crate::itemfile::ItemfileDest {
+                    path: PathBuf::from(
+                        "/mnt/usb/.ttfm_villa/itemfile/11/a.txt",
+                    ),
+                    new_villa: Some(villa.clone()),
+                }),
+                candidate_names: vec!["a.txt".to_string(), "b.txt".to_string()],
+                has_user_name: false,
+            }],
+            planned_villas: vec![villa],
+        };
+        let mut p_dir = CountingPrompt {
+            dir_choice: Some(NonEmptyDirChoice::HouseFilesAndDeleteDir),
+            ..Default::default()
+        };
+        let attr_skipped = ItemId::Stored(99);
+        let conflict_target = dir.path().join("existing.txt");
+        std::fs::write(&conflict_target, "busy").unwrap();
+        let src = dir.path().join("src.txt");
+        std::fs::write(&src, "src").unwrap();
+        let (plan, actions) = confirm_with_prompt(
+            FsPlan {
+                moves: vec![FsMove {
+                    item: attr_skipped,
+                    from: src,
+                    to: conflict_target,
+                    crossed: false,
+                    index_dir: dir.path().to_path_buf(),
+                    is_itemfile_restore: false,
+                }],
+                attrs: vec![super::super::fs_operate::FsAttr {
+                    item: attr_skipped,
+                    from: f1,
+                    attr: crate::tag::FileAttr::Mtime(
+                        crate::types::FileTimestamp(100),
+                    ),
+                    is_itemfile: false,
+                }],
+                non_empty_dirs: vec![d_plan],
+                ..FsPlan::default()
+            },
+            vec![WriteAction::Delete {
+                item: ItemId::Stored(10),
+                tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemId))],
+            }],
+            &[],
+            &WriteOptions::interactive()
+                .on_confirm(ConfirmMode::Always)
+                .on_conflict(ConflictPolicy::Skip),
+            None,
+            &mut p_dir,
+        )
+        .unwrap()
+        .unwrap();
+        // Child skipped due to multiple filenames + ConflictPolicy::Skip -> dir delete & actions dropped
+        assert!(plan.houses.is_empty());
+        assert!(plan.deletes.is_empty());
+        assert!(plan.new_villas.is_empty());
+        assert!(actions.is_empty());
+        // L-5: skipped item's attrs dropped too
+        assert!(plan.attrs.is_empty());
     }
 }

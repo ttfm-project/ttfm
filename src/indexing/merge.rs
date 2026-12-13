@@ -62,6 +62,11 @@ pub(crate) fn run_merge(
     .sync(&deleted_ids)?;
 
     // B. 場所テーブル (可変): 属性（size/mtime/hash）を含めて上書き更新。
+    let itemfile_ids: Vec<i64> = results
+        .iter()
+        .filter(|r| r.is_itemfile)
+        .map(|r| r.entity_row.id)
+        .collect();
     let loc = LocationMerger {
         conn,
         registry,
@@ -69,7 +74,7 @@ pub(crate) fn run_merge(
     }
     .prepare()?
     .ingest(&results, &dir_changed)?
-    .sync(temp_live_path, roots)?;
+    .sync(temp_live_path, roots, &itemfile_ids)?;
 
     // C. タグテーブル (可変): 削除 ID の分を掃除 (DirChanged は base_tags 抽出をスキップしたため results のみ)。
     let tag = BaseTagMerger {
@@ -156,35 +161,53 @@ impl<'a> FileEntityMerger<'a> {
 
     fn inherit_rank(&self) -> Result<()> {
         let path = self.store.path_for_target(TargetTable::FileReferences);
-        if !path.exists() {
-            return Ok(());
+        let ut_path = self.store.path_for_target(TargetTable::UserTags);
+        let mut args: Vec<sea_query::SimpleExpr> = Vec::new();
+        if path.exists() {
+            let existing_rank = Query::select()
+                .expr(CustomFunc::any_value(Expr::col((
+                    Tbl::FileReferences,
+                    Col::Rank,
+                ))))
+                .from_subquery(
+                    util::parquet_query(&path.to_string_lossy()),
+                    Tbl::FileReferences,
+                )
+                .and_where(
+                    Expr::col((Tbl::FileReferences, Col::ItemId))
+                        .equals((Tbl::FileReferencesDiff, Col::ItemId)),
+                )
+                .to_owned();
+            args.push(sea_query::SimpleExpr::SubQuery(
+                None,
+                Box::new(existing_rank.into_sub_query_statement()),
+            ));
         }
-        let existing_rank = Query::select()
-            .expr(CustomFunc::any_value(Expr::col((
-                Tbl::FileReferences,
-                Col::Rank,
-            ))))
-            .from_subquery(
-                util::parquet_query(&path.to_string_lossy()),
-                Tbl::FileReferences,
-            )
-            .and_where(
-                Expr::col((Tbl::FileReferences, Col::ItemId))
-                    .equals((Tbl::FileReferencesDiff, Col::ItemId)),
-            )
-            .to_owned();
+        if ut_path.exists() {
+            let user_rank = Query::select()
+                .expr(Expr::col((Tbl::UserTags, Col::LabelInt)).max())
+                .from_subquery(
+                    util::parquet_query(&ut_path.to_string_lossy()),
+                    Tbl::UserTags,
+                )
+                .and_where(
+                    Expr::col((Tbl::UserTags, Col::ItemId))
+                        .equals((Tbl::FileReferencesDiff, Col::ItemId)),
+                )
+                .and_where(Expr::col((Tbl::UserTags, Col::Type)).eq("rank"))
+                .to_owned();
+            args.push(sea_query::SimpleExpr::SubQuery(
+                None,
+                Box::new(user_rank.into_sub_query_statement()),
+            ));
+        }
+        args.push(Expr::val(0i64).into());
 
         Query::update()
             .table(Tbl::FileReferencesDiff)
             .value(
                 Col::Rank,
-                Func::cust(crate::db::DuckDbFunc::Coalesce).args([
-                    sea_query::SimpleExpr::SubQuery(
-                        None,
-                        Box::new(existing_rank.into_sub_query_statement()),
-                    ),
-                    Expr::val(0i64).into(),
-                ]),
+                Func::cust(crate::db::DuckDbFunc::Coalesce).args(args),
             )
             .execute(self.conn)?;
         Ok(())
@@ -238,13 +261,18 @@ impl<'a> LocationMerger<'a> {
         results: &[TaggingResult],
         dir_changed: &[TaggingResult],
     ) -> Result<Self> {
-        if results.is_empty() && dir_changed.is_empty() {
+        let has_locs =
+            results.iter().any(|r| !r.is_itemfile) || !dir_changed.is_empty();
+        if !has_locs {
             return Ok(self);
         }
         let table_name = Tbl::LocationsDiff.to_string().replace('"', "");
         let mut app = self.conn.appender(&table_name)?;
 
         for res in results.iter().chain(dir_changed.iter()) {
+            if res.is_itemfile {
+                continue;
+            }
             let mut lr = vec![&res.location_row.id as &dyn ToSql];
             lr.extend(res.location_row.values.iter().map(|v| v as &dyn ToSql));
             lr.push(&res.scan_hash as &dyn ToSql);
@@ -258,6 +286,7 @@ impl<'a> LocationMerger<'a> {
         self,
         live_path: &Path,
         roots: &[PathBuf],
+        itemfile_ids: &[i64],
     ) -> Result<Self> {
         let path_str = live_path.to_string_lossy();
         let live_query = Query::select()
@@ -270,15 +299,25 @@ impl<'a> LocationMerger<'a> {
         // 同一アイテムの他ロケーションが生きているだけで、消えたロケーション
         // も道連れに残ってしまう。roots 範囲外の location は今回のスキャン対象
         // 外なので、生存判定と関係なく無条件に保持する。
+        // Itemfile へ移行したアイテムの古い location 行は常に除去する。
+        let mut cond = Condition::all();
+        if !roots.is_empty() {
+            cond = cond.add(
+                Condition::any()
+                    .add(Expr::col(Col::ScanHash).in_subquery(live_query))
+                    .add(super::diff::in_scope(Col::Path, roots).not()),
+            );
+        }
+        if !itemfile_ids.is_empty() {
+            cond = cond
+                .add(Expr::col(Col::ItemId).is_not_in(itemfile_ids.to_vec()));
+        }
+        let filter = (!cond.is_empty()).then_some(cond);
         merge_and_save(
             self.conn,
             &self.store.path_for_target(TargetTable::Locations),
             Tbl::LocationsDiff,
-            Some(
-                Condition::any()
-                    .add(Expr::col(Col::ScanHash).in_subquery(live_query))
-                    .add(super::diff::in_scope(Col::Path, roots).not()),
-            ),
+            filter,
             Col::Path,
             None,
         )?;
@@ -600,6 +639,23 @@ pub(crate) fn record_removed_files(
     store: &Store,
     deleted_ids: &[ItemId],
 ) -> Result<()> {
+    record_removed_files_impl(conn, store, deleted_ids, true)
+}
+
+pub(crate) fn record_removed_files_unconditional(
+    conn: &Connection,
+    store: &Store,
+    deleted_ids: &[ItemId],
+) -> Result<()> {
+    record_removed_files_impl(conn, store, deleted_ids, false)
+}
+
+fn record_removed_files_impl(
+    conn: &Connection,
+    store: &Store,
+    deleted_ids: &[ItemId],
+    require_user_tags: bool,
+) -> Result<()> {
     if deleted_ids.is_empty() {
         return Ok(());
     }
@@ -613,7 +669,7 @@ pub(crate) fn record_removed_files(
         .from_subquery(path(TargetTable::UserTags), Tbl::UserTags)
         .to_owned();
 
-    let rows = Query::select()
+    let mut loc_rows = Query::select()
         .column((Tbl::Locations, Col::ItemId))
         .column((Tbl::FileReferences, Col::Rank))
         .column((Tbl::FileReferences, Col::FileId))
@@ -639,11 +695,68 @@ pub(crate) fn record_removed_files(
             Expr::col((Tbl::Locations, Col::ItemId))
                 .eq(Expr::col((Tbl::FileReferences, Col::ItemId))),
         )
-        .and_where(Expr::col((Tbl::Locations, Col::ItemId)).is_in(ids_i64))
-        .and_where(Expr::col((Tbl::Locations, Col::ItemId)).in_subquery(tagged))
+        .and_where(
+            Expr::col((Tbl::Locations, Col::ItemId)).is_in(ids_i64.clone()),
+        )
         .to_owned();
+    if require_user_tags {
+        loc_rows.and_where(
+            Expr::col((Tbl::Locations, Col::ItemId))
+                .in_subquery(tagged.clone()),
+        );
+    }
 
-    append_to_target(conn, store, TargetTable::RemovedFiles, rows)
+    let loc_ids = Query::select()
+        .column(Col::ItemId)
+        .from_subquery(path(TargetTable::Locations), Tbl::Locations)
+        .to_owned();
+    let itemfile_base = Query::select()
+        .columns([Col::ItemId, Col::LabelStr])
+        .from_subquery(path(TargetTable::BaseTags), Tbl::BaseTags)
+        .and_where(Expr::col(Col::Type).eq("itemfile"))
+        .to_owned();
+    let path_expr = Func::cust(crate::db::DuckDbFunc::Coalesce).args([
+        Expr::col((Tbl::BaseTags, Col::LabelStr)).into(),
+        Expr::val("").into(),
+    ]);
+    let mut if_rows = Query::select()
+        .column((Tbl::FileReferences, Col::ItemId))
+        .column((Tbl::FileReferences, Col::Rank))
+        .column((Tbl::FileReferences, Col::FileId))
+        .expr_as(Expr::val(0i64), Col::ScanHash)
+        .expr_as(Expr::val(0i64), Col::BasenameScanHash)
+        .expr_as(path_expr, Col::Path)
+        .columns([
+            (Tbl::FileReferences, Col::Size),
+            (Tbl::FileReferences, Col::Mtime),
+            (Tbl::FileReferences, Col::IsDir),
+        ])
+        .expr_as(
+            Expr::cust("CAST(epoch(now()) AS BIGINT)"),
+            Col::RemovedFileAt,
+        )
+        .from_subquery(path(TargetTable::FileReferences), Tbl::FileReferences)
+        .join_subquery(
+            JoinType::InnerJoin,
+            itemfile_base,
+            Tbl::BaseTags,
+            Expr::col((Tbl::FileReferences, Col::ItemId))
+                .eq(Expr::col((Tbl::BaseTags, Col::ItemId))),
+        )
+        .and_where(Expr::col((Tbl::FileReferences, Col::ItemId)).is_in(ids_i64))
+        .and_where(
+            Expr::col((Tbl::FileReferences, Col::ItemId))
+                .not_in_subquery(loc_ids),
+        )
+        .to_owned();
+    if require_user_tags {
+        if_rows.and_where(
+            Expr::col((Tbl::FileReferences, Col::ItemId)).in_subquery(tagged),
+        );
+    }
+
+    loc_rows.union(UnionType::All, if_rows);
+    append_to_target(conn, store, TargetTable::RemovedFiles, loc_rows)
 }
 
 // // ========================================================
@@ -919,6 +1032,7 @@ mod tests {
             }],
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            is_itemfile: false,
         };
         let results = vec![make_res("/path/a.txt"), make_res("/path/b.txt")];
 
@@ -1005,6 +1119,7 @@ mod tests {
             }],
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            is_itemfile: false,
         };
 
         // 1. 初回インデックス: a.txt のみ
@@ -1099,6 +1214,110 @@ mod tests {
             ]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_location_merger_skips_itemfile_and_drops_stale_location(
+    ) -> Result<()> {
+        use crate::indexing::indexer::{DynamicRow, ScanHash};
+        let dir = tempdir()?;
+        let store = Store::open(dir.path().join("db"))?;
+        let registry = TagRegistry::with_standard();
+        crate::indexing::Indexer::new(&store, &registry).initialize_tables()?;
+        insert_dummy_locations(&store, 1, &["/old/a.txt"])?;
+        let live_path = store.temp_live_path();
+        store.conn.execute(
+            &format!(
+                "COPY (SELECT 1::BIGINT AS item_id, 0::BIGINT AS scan_hash WHERE FALSE) TO '{}' (FORMAT PARQUET)",
+                live_path.to_string_lossy()
+            ),
+            [],
+        )?;
+
+        let itemfile_res = TaggingResult {
+            entity_row: DynamicRow {
+                id: 1,
+                values: vec![Some(Bitical::Integer(0))],
+            },
+            location_row: DynamicRow {
+                id: 1,
+                values: vec![],
+            },
+            tags: vec![],
+            location_tags: vec![],
+            scan_hash: ScanHash(0),
+            basename_scan_hash: ScanHash(0),
+            is_itemfile: true,
+        };
+        LocationMerger {
+            conn: &store.conn,
+            registry: &registry,
+            store: &store,
+        }
+        .prepare()?
+        .ingest(&[itemfile_res], &[])?
+        .sync(&live_path, &[], &[1])?
+        .cleanup()?;
+
+        let loc_p = store.path_for_target(TargetTable::Locations);
+        let count: i64 = store.conn.query_row(
+            &format!(
+                "SELECT count(*) FROM read_parquet('{}')",
+                loc_p.to_string_lossy()
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_record_removed_files_unconditional_records_itemfile() -> Result<()>
+    {
+        let dir = tempdir()?;
+        let store = Store::open(dir.path().join("db"))?;
+        let registry = TagRegistry::with_standard();
+        crate::indexing::Indexer::new(&store, &registry).initialize_tables()?;
+        let fr_p = store.path_for_target(TargetTable::FileReferences);
+        let bt_p = store.path_for_target(TargetTable::BaseTags);
+        store.conn.execute(
+            &format!(
+                "COPY (SELECT 77::BIGINT AS item_id, 5::BIGINT AS rank, \
+                 gen_random_uuid() AS file_id, 12::BIGINT AS size, \
+                 34::BIGINT AS mtime, false AS is_dir) TO '{}' (FORMAT PARQUET)",
+                fr_p.to_string_lossy()
+            ),
+            [],
+        )?;
+        store.conn.execute(
+            &format!(
+                "COPY (SELECT 77::BIGINT AS item_id, 'itemfile'::VARCHAR AS type, \
+                 '/home/itemfile/77.itemfile'::VARCHAR AS label_str, \
+                 NULL::BIGINT AS label_int, NULL::DOUBLE AS label_double, \
+                 NULL::BOOLEAN AS label_bool) TO '{}' (FORMAT PARQUET)",
+                bt_p.to_string_lossy()
+            ),
+            [],
+        )?;
+
+        record_removed_files_unconditional(
+            &store.conn,
+            &store,
+            &[ItemId::Stored(77)],
+        )?;
+        let rem_p = store.path_for_target(TargetTable::RemovedFiles);
+        let (id, path): (i64, String) = store.conn.query_row(
+            &format!(
+                "SELECT item_id, path FROM read_parquet('{}')",
+                rem_p.to_string_lossy()
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(id, 77);
+        assert_eq!(path, "/home/itemfile/77.itemfile");
         Ok(())
     }
 }

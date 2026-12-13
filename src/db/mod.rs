@@ -75,6 +75,7 @@ impl Store {
                 format!("Failed to create db dir: {:?}", db_dir)
             })?;
         }
+        crate::itemfile::ensure_db_info(&db_dir)?;
         let conn = open_connection()
             .context("Failed to open in-memory DuckDB connection")?;
         Ok(Self { conn, db_dir })
@@ -111,6 +112,7 @@ impl Store {
         }
         std::fs::create_dir_all(&self.db_dir)
             .context("Failed to recreate database directory")?;
+        crate::itemfile::ensure_db_info(&self.db_dir)?;
         Ok(())
     }
 
@@ -147,6 +149,49 @@ impl Store {
 
     pub fn is_indexed(&self) -> bool {
         self.complete_path().exists()
+    }
+
+    pub fn home_dir(&self) -> PathBuf {
+        if self.db_dir.file_name().and_then(|s| s.to_str()) == Some("db") {
+            self.db_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.db_dir.clone())
+        } else {
+            self.db_dir.clone()
+        }
+    }
+
+    pub fn itemfile_dir(&self) -> PathBuf {
+        self.home_dir().join(crate::itemfile::ITEMFILE_DIR_NAME)
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.home_dir().join("ttfm.toml")
+    }
+
+    pub fn db_info(&self) -> Result<crate::itemfile::DbInfo> {
+        crate::itemfile::ensure_db_info(&self.db_dir)
+    }
+
+    pub fn db_created_hash(&self) -> Result<String> {
+        Ok(self.db_info()?.db_created_hash)
+    }
+
+    pub fn villa_dir_name(&self) -> String {
+        crate::itemfile::villa_dir_name_for_home(&self.home_dir())
+    }
+
+    pub fn villa_paths(&self) -> Vec<PathBuf> {
+        crate::config::Config::load_from_dir(&self.home_dir())
+            .villa
+            .paths
+    }
+
+    pub fn try_villa_paths(&self) -> Result<Vec<PathBuf>> {
+        Ok(crate::config::Config::try_load_from_dir(&self.home_dir())?
+            .villa
+            .paths)
     }
 
     /// ファイルインデックスに関連する Parquet ファイルおよびキャッシュを削除する。
@@ -431,6 +476,7 @@ pub enum Pronoun {
     Stored,
     Volatile,
     OrdSrc,
+    OrdGuard,
     Labels,
 }
 
@@ -735,6 +781,7 @@ pub enum DuckDbFunc {
     SplitPart,
     #[iden = "length"]
     Length,
+    Hash,
 }
 
 #[derive(Iden, Clone, Copy)]
@@ -1372,5 +1419,52 @@ mod tests {
         assert!(store.is_indexed());
         std::fs::remove_file(store.complete_path()).unwrap();
         assert!(!store.is_indexed());
+    }
+
+    #[test]
+    fn test_store_home_itemfile_config_and_villa_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let store = Store::open(home.join("db")).unwrap();
+        assert_eq!(store.home_dir(), home);
+        assert_eq!(store.itemfile_dir(), home.join("itemfile"));
+        assert_eq!(store.config_path(), home.join("ttfm.toml"));
+        assert!(store.villa_paths().is_empty());
+
+        let v = PathBuf::from("/mnt/data/.ttfm_villa");
+        crate::config::Config::register_villa_path(&store.config_path(), &v)
+            .unwrap();
+        assert_eq!(store.villa_paths(), vec![v.clone()]);
+        assert_eq!(store.try_villa_paths().unwrap(), vec![v]);
+
+        std::fs::write(store.config_path(), "[villa\nbroken =").unwrap();
+        assert!(store.try_villa_paths().is_err());
+    }
+
+    #[test]
+    fn test_store_db_info_created_and_rotated_on_clear_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let db_dir = home.join("db");
+        let store = Store::open(&db_dir).unwrap();
+        let info1 = store.db_info().unwrap();
+        assert!(crate::itemfile::is_valid_db_created_hash(
+            &info1.db_created_hash
+        ));
+        assert!(db_dir.join(crate::itemfile::INFO_FILE_NAME).exists());
+        assert_eq!(
+            store.villa_dir_name(),
+            crate::itemfile::villa_dir_name_for_home(&home)
+        );
+
+        let reopened = Store::open(&db_dir).unwrap();
+        assert_eq!(reopened.db_info().unwrap(), info1);
+
+        store.clear_index().unwrap();
+        assert_eq!(store.db_info().unwrap(), info1);
+
+        store.clear().unwrap();
+        let info2 = store.db_info().unwrap();
+        assert_ne!(info2.db_created_hash, info1.db_created_hash);
     }
 }

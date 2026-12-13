@@ -19,7 +19,7 @@ use crate::db::Src;
 use crate::query::lens_resolver::Resolver;
 use crate::query::sql::PickNode;
 use crate::response::{Item, RawTagRow};
-use crate::types::{ItemId, ItemKind, SType};
+use crate::types::{ItemId, ItemKind, Origin, SType};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -198,17 +198,20 @@ impl<'a> Fetcher<'a> {
         let (mut res, raw_tags) = read_base_from_row(row)?;
         for tag_row in raw_tags {
             if tag_row.tag_type == "name" {
-                if let Some(bitical) = tag_row.value {
+                if let Some(bitical) = &tag_row.value {
                     let s = bitical.as_display_name();
                     let s =
                         s.parse::<f64>().map(|f| f.to_string()).unwrap_or(s);
                     res.representative =
                         vec![TypedTag::new(SType::Name, s)].into();
                 }
-            } else {
-                #[allow(deprecated)]
-                res.apply_raw_tag(tag_row);
+                if !matches!(tag_row.origin.parse::<Origin>(), Ok(Origin::User))
+                {
+                    continue;
+                }
             }
+            #[allow(deprecated)]
+            res.apply_raw_tag(tag_row);
         }
         Ok(res)
     }
@@ -823,10 +826,21 @@ mod tests {
         tag_type: &str,
         label_str: &str,
     ) {
+        insert_origin_row(conn, id, rank, "user", tag_type, label_str);
+    }
+
+    fn insert_origin_row(
+        conn: &duckdb::Connection,
+        id: i64,
+        rank: i64,
+        origin: &str,
+        tag_type: &str,
+        label_str: &str,
+    ) {
         conn.execute(
             &format!(
-                "INSERT INTO oneview VALUES ({}, {}, 'file', 'user', '{}', '{}', NULL, NULL, NULL)",
-                id, rank, tag_type, label_str
+                "INSERT INTO oneview VALUES ({}, {}, 'file', '{}', '{}', '{}', NULL, NULL, NULL)",
+                id, rank, origin, tag_type, label_str
             ),
             [],
         )
@@ -876,6 +890,43 @@ mod tests {
             e.typed_tag.tag_type() == crate::types::TagType::from("item")
         });
         assert!(!has_item_tag, "Items path should not have item: tags");
+    }
+
+    #[test]
+    fn test_fetch_items_path_keeps_only_user_name_in_tags() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        make_oneview(&conn);
+        insert_row(&conn, 1, 10, "extension", "rs");
+        insert_bool_row(&conn, 1, 10, "is_dir", "false", false);
+        insert_row(&conn, 1, 10, "name", "renamed");
+        insert_row(&conn, 2, 5, "extension", "rs");
+        insert_bool_row(&conn, 2, 5, "is_dir", "false", false);
+        insert_origin_row(&conn, 2, 5, "file", "name", "plain.rs");
+
+        let resolver = crate::query::lens_resolver::Resolver::new_nowarn(
+            "extension:rs",
+            &TagRegistry::with_standard(),
+        )
+        .unwrap();
+        let results = Fetcher::new(&resolver, &conn).fetch(100, 0).unwrap();
+
+        let item =
+            |id| results.iter().find(|r| r.id == ItemId::Stored(id)).unwrap();
+        let name_tags = |id| {
+            item(id)
+                .tags
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.typed_tag.tag_type() == TagType::Base(SType::Name)
+                })
+                .map(|e| e.typed_tag.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(name_tags(1), ["renamed"]);
+        assert!(name_tags(2).is_empty());
+        assert_eq!(item(1).raw_repr(), "renamed");
+        assert_eq!(item(2).raw_repr(), "plain.rs");
     }
 
     #[test]

@@ -189,6 +189,11 @@ pub enum LogicalRole {
     Fixed,
 }
 
+pub enum OrderSource {
+    LabelOf(TagType),
+    Presence(TagType),
+}
+
 // ============================================================
 // Query trait
 // ============================================================
@@ -249,6 +254,10 @@ pub trait Query: Send + Sync {
 
     fn allows_direct_projection(&self, context: Option<&ResolvedNode>) -> bool {
         context.is_none()
+    }
+
+    fn order_source(&self) -> Option<OrderSource> {
+        None
     }
 
     /// Projection（type:形式）を QueryNode へ展開する。
@@ -374,11 +383,32 @@ fn fit(pattern: &str, text: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+fn fit_tags<'a>(
+    pattern: &str,
+    tags: impl Iterator<Item = &'a TypedTag>,
+) -> Vec<(&'a TypedTag, Vec<String>)> {
+    tags.flat_map(|t| {
+        fit(pattern, &t.as_str()).into_iter().map(move |c| (t, c))
+    })
+    .collect()
+}
+
 fn fit_each<'a>(
     pattern: &str,
     tags: impl Iterator<Item = &'a TypedTag>,
 ) -> Vec<Vec<String>> {
-    tags.flat_map(|t| fit(pattern, &t.as_str())).collect()
+    fit_tags(pattern, tags)
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect()
+}
+
+pub(crate) fn fit_entries<'a>(
+    item: &'a Item,
+    tagtype: &TagType,
+    pattern: &str,
+) -> Vec<(&'a TypedTag, Vec<String>)> {
+    fit_tags(pattern, entries_of(item, tagtype).map(|e| &e.typed_tag))
 }
 
 pub(crate) fn default_capture(
@@ -386,7 +416,10 @@ pub(crate) fn default_capture(
     pattern: &str,
     item: &Item,
 ) -> Vec<Vec<String>> {
-    fit_each(pattern, entries_of(item, tagtype).map(|e| &e.typed_tag))
+    fit_entries(item, tagtype, pattern)
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect()
 }
 
 fn local_calendar_fields(
@@ -867,6 +900,7 @@ impl TagRegistry {
         reg.register(RemovedFileMtimeFn);
         reg.register(RemovedFileIsDirFn);
         reg.register(RemovedFileFn);
+        reg.register(ItemfileFn);
         reg
     }
 
@@ -900,6 +934,24 @@ impl TagRegistry {
                     || idx.target_table()
                         == crate::db::TargetTable::TagsByLocation
                 {
+                    idx.extract(path)
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect()
+    }
+
+    pub fn process_file_itemfile(&self, path: &Path) -> Result<Biticals> {
+        self.functions
+            .values()
+            .filter_map(|f| f.index())
+            .map(|idx| {
+                if matches!(
+                    idx.target_table(),
+                    crate::db::TargetTable::FileReferences
+                        | crate::db::TargetTable::BaseTags
+                ) {
                     idx.extract(path)
                 } else {
                     Ok(None)
@@ -1099,6 +1151,9 @@ impl Query for DirectoryFn {
             self.implies(),
         )
     }
+    fn order_source(&self) -> Option<OrderSource> {
+        Some(OrderSource::LabelOf(SType::Filename.into()))
+    }
 }
 
 // --- FilenameFn ---
@@ -1290,6 +1345,12 @@ impl Edit for PathFn {
     fn path_components(&self) -> &'static [SType] {
         SType::path_components()
     }
+    fn validate(&self, raw: &str, _quoted: bool) -> Result<Label> {
+        if raw.is_empty() {
+            bail!("path cannot be empty");
+        }
+        Label::other(Bitical::String(raw.to_string())).to_ok()
+    }
 }
 impl Scan for PathFn {
     fn name() -> &'static str {
@@ -1351,6 +1412,12 @@ impl Edit for ParentDirFn {
     }
     fn path_components(&self) -> &'static [SType] {
         &[SType::Parentdir]
+    }
+    fn validate(&self, raw: &str, _quoted: bool) -> Result<Label> {
+        if raw.is_empty() {
+            bail!("parentdir cannot be empty");
+        }
+        Label::other(Bitical::String(raw.to_string())).to_ok()
     }
 }
 impl Index for ParentDirFn {
@@ -2046,17 +2113,31 @@ impl Query for MtimeFn {
         pattern: &str,
         item: &Item,
     ) -> Vec<Vec<String>> {
-        let Some(fields) =
-            crate::types::DateTimeRange::split_slot_fields(pattern)
-        else {
+        use crate::types::{DateSlot, DateTimeRange};
+        if crate::util::is_full_match_glob(pattern) {
             return default_capture(tagtype, pattern, item);
+        }
+        let (Some(fields), Some(DateTimeRange::Slots(slots))) = (
+            DateTimeRange::split_slot_fields(pattern),
+            DateTimeRange::parse_slot_glob(pattern),
+        ) else {
+            return Vec::new();
         };
         entries_of(item, tagtype)
             .map(|e| {
-                let local = crate::types::DateTime::utc_epoch_to_local_epoch(
-                    e.typed_tag.label.as_i64(),
-                );
-                let cal = local_calendar_fields(local);
+                local_calendar_fields(
+                    crate::types::DateTime::utc_epoch_to_local_epoch(
+                        e.typed_tag.label.as_i64(),
+                    ),
+                )
+            })
+            .filter(|cal| {
+                slots.iter().zip(cal).all(|(slot, &v)| match slot {
+                    DateSlot::Free => true,
+                    DateSlot::Value(n) => *n == i64::from(v),
+                })
+            })
+            .map(|cal| {
                 fields
                     .iter()
                     .filter(|(_, txt)| *txt == "*")
@@ -2117,6 +2198,10 @@ impl TagFunction for ItemIdFn {
 impl Edit for ItemIdFn {
     fn strategy(&self) -> EditStrategy {
         EditStrategy::RemoveOnly
+    }
+    fn validate(&self, raw: &str, _quoted: bool) -> Result<Label> {
+        let id = crate::db::identifier::parse(raw)?;
+        Label::other(Bitical::Integer(id)).to_ok()
     }
 }
 impl Query for ItemIdFn {
@@ -2610,6 +2695,51 @@ impl Query for RemovedFileFn {
             _ => bail!("removed_file: takes true or false"),
         }
         .to_ok()
+    }
+    fn order_source(&self) -> Option<OrderSource> {
+        Some(OrderSource::Presence(SType::RemovedFilePath.into()))
+    }
+}
+
+// --- ItemfileFn ---
+pub(crate) struct ItemfileFn;
+impl TagFunction for ItemfileFn {
+    fn name(&self) -> &str {
+        SType::Itemfile.into()
+    }
+    fn query(&self) -> &dyn Query {
+        self
+    }
+    fn edit(&self) -> Option<&dyn Edit> {
+        Some(self)
+    }
+    fn default_rank(&self) -> Rank {
+        crate::rank::SystemRank::ITEMFILE
+    }
+}
+impl Edit for ItemfileFn {
+    fn strategy(&self) -> EditStrategy {
+        EditStrategy::RemoveOnly
+    }
+    fn validate(&self, raw: &str, _quoted: bool) -> Result<Label> {
+        Label::other(Bitical::String(raw.to_string())).to_ok()
+    }
+}
+impl Query for ItemfileFn {
+    fn logical_type(&self) -> LogicalType {
+        LogicalType::String
+    }
+    fn expand(
+        &self,
+        _tt: &TagType,
+        label: &Label,
+        _tag: &TypedTag,
+        _schema: &dyn LogicalSchema,
+    ) -> Result<QueryNode> {
+        let normalized = normalize_path_str(&label.as_str());
+        let new_label = Label::other(Bitical::String(normalized));
+        QueryNode::TypedTag(TypedTag::retag(SType::Itemfile, &new_label))
+            .to_ok()
     }
 }
 
@@ -4344,6 +4474,30 @@ mod tests {
     }
 
     #[test]
+    fn slot_glob_with_a_mismatching_literal_captures_nothing() {
+        let item = mtime_item(local_at(2026, 8, 3, 12));
+        for pattern in ["2025-*", "*-09-03", "2026-08-*T13"] {
+            assert!(
+                capture_of(MtimeFn.query(), SType::Mtime, pattern, &item)
+                    .is_empty(),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_that_is_not_a_slot_glob_captures_nothing() {
+        let item = mtime_item(local_at(2026, 8, 3, 12));
+        for pattern in ["x*", "2026-0*", "*-*-*-*", "1?????????"] {
+            assert!(
+                capture_of(MtimeFn.query(), SType::Mtime, pattern, &item)
+                    .is_empty(),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
     fn mtime_full_match_star_falls_back_to_default() {
         let local = local_at(2026, 8, 3, 12);
         let item = mtime_item(local);
@@ -4623,6 +4777,78 @@ mod tests {
         assert_eq!(SizeFn.show(&Bitical::Integer(1000), si.clone()), "1.00KB");
         assert_eq!(SizeFn.show(&Bitical::Integer(2000), si), "2.00KB");
         assert_eq!(SizeFn.show(&Bitical::Integer(2000), binary), "1.95KiB");
+    }
+
+    #[test]
+    fn test_itemfile_fn_is_registered_remove_only_and_string() {
+        let reg = TagRegistry::with_standard();
+        let f = reg.get("itemfile").expect("itemfile must be registered");
+        assert!(f.index().is_none());
+        assert_eq!(f.default_rank(), crate::rank::SystemRank::ITEMFILE);
+        assert_eq!(f.query().logical_type(), LogicalType::String);
+        let edit = f.edit().expect("itemfile must have Edit");
+        assert_eq!(edit.strategy(), EditStrategy::RemoveOnly);
+        assert!(edit.can_untag());
+    }
+
+    #[test]
+    fn test_item_id_fn_validate_parses_local_and_numeric_ids() {
+        let reg = TagRegistry::with_standard();
+        let edit = reg.get("item_id").unwrap().edit().unwrap();
+        let expected = Origin::File.block_lo();
+        assert_eq!(
+            edit.validate("File(0)", false).unwrap().value(),
+            Bitical::Integer(expected)
+        );
+        assert_eq!(
+            edit.validate(&expected.to_string(), false).unwrap().value(),
+            Bitical::Integer(expected)
+        );
+        assert!(edit.validate("not_an_id", false).is_err());
+    }
+
+    #[test]
+    fn test_path_and_parentdir_validate_numeric_like_strings() {
+        let reg = TagRegistry::with_standard();
+        let path_lbl = reg
+            .get("path")
+            .unwrap()
+            .edit()
+            .unwrap()
+            .validate("123", false)
+            .unwrap();
+        assert_eq!(path_lbl.value(), Bitical::String("123".to_string()));
+        let pd_lbl = reg
+            .get("parentdir")
+            .unwrap()
+            .edit()
+            .unwrap()
+            .validate("456", false)
+            .unwrap();
+        assert_eq!(pd_lbl.value(), Bitical::String("456".to_string()));
+    }
+
+    #[test]
+    fn test_process_file_itemfile_skips_location_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sample.txt");
+        std::fs::write(&p, "abc").unwrap();
+
+        let reg = TagRegistry::with_standard();
+        let cols = reg.get_all_columns();
+        let vals = reg.process_file_itemfile(&p).unwrap();
+        assert_eq!(cols.len(), vals.len());
+        for (col, val) in cols.iter().zip(vals.iter()) {
+            match col.target_table {
+                TargetTable::Locations | TargetTable::TagsByLocation => {
+                    assert!(val.is_none(), "{} must be None", col.name);
+                }
+                TargetTable::FileReferences => {
+                    assert!(val.is_some(), "{} must be Some", col.name);
+                }
+                _ => {}
+            }
+        }
     }
 }
 

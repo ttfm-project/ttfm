@@ -89,6 +89,8 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
     - **メタデータ取得**: 各ファイルについて、ファイルシステムから最新のメタデータ（Inode, Size, Mtime等）を取得する。
     - **変更検知**: パス・Mtime・Size から `scan_hash` を算出し、変更されたファイルを検知。
     - **一時保存**: 変更されたファイルを`current_scan.parquet`に、変更されていないファイルを `current_ids.parquet` に書き出す。
+    - **管理ディレクトリの除外**: 通常走査では `$TTFM_HOME/itemfile/` および `$ttfm_villa` 配下を走査対象から除外する。
+    - **Itemfile 専用走査**: `$TTFM_HOME/itemfile/` および `ttfm.toml` に登録された TTFM Villa のうち現在アクセス可能なCurrentVillaの `itemfile/` を専用経路で走査し、ディレクトリ名 `$item_id` から元の `item_id` を維持して配下の通常ファイル (`$item_id/<filename>`) 1件を取り込む（アンマウント等で不在の Villa はスキップし、想定外の複数ファイルやシンボリックリンクがあるスロットは警告の上でスキップする）。
 
 2.  **Diff Phase (Auditing)**:
     - **Rediscover**: スキャン結果のうち、ファイルの識別子が`removed_files`内の識別子と等しいものを `file_references` へ戻し、`removed_files` から取り除く。
@@ -101,6 +103,7 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
     - **ItemTriager** を実行し、抽出されたメタデータを各テーブルへ振り分ける。
     - **Extraction**: **To Process** に対しては全 `TagFunction` の Index を実行してメタデータを抽出する。**DirChanged** に対してはパス依存（`TargetTable::TagsByLocation`）の `TagFunction` のみを実行し、`base_tags` の再抽出をスキップする。
     - **Triage**: 抽出された「生の値」を、ItemID の付与と共に、性質に応じて適切なバケツ（Entities/Locations/BaseTags/TagsByLocation）へ選別（トリアージ）する。
+    - **Itemfile の扱い**: Itemfile については `locations`・`tags_by_location`・`stem` を生成せず、`file_references`・`base_tags`（`stem` 除く、`<filename>` 由来の `origin:file` の `name` を含む）・プラグインタグ・`itemfile:<実ファイルのフルパス>` を更新する。
 
 4.  **Merge Phase (Integration)**:
     - 既存データ、新規抽出データ、および更新された場所情報をDuckDB上で統合し、最終的な `removed_files`, `file_references`, `locations`, `base_tags`, `tags_by_location` 等のParquetファイルを更新・保存する。
@@ -148,12 +151,15 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
         -   `n`: 取得数。`None`（または0）は全取得。
         -   `offset`: 開始位置。`None`時はキャッシュから自動計算。
         -   `cid`: Cache ID。続きを取得する場合に指定。
+        -   `order`: 並び順のリスト。空の場合は既定の並びになる
+        -   `seed`: ランダムな並びの seed の指定。`default`、`rand`、数値のいずれか
     -   **戻り値 (`SearchResponse`)**:
         -   `results`: 結果リスト。
         -   `cid`: 生成された Cache ID。
         -   `has_more`: 続きが存在するか。
         -   `total_count`: 総件数。
         -   `progress`: キャッシュ生成進捗。
+        -   `seed`: ランダムな並びに使った seed。並び順に `random` を含み、それが結果に効いた場合だけ持つ。
 
 2.  **Strategic Fetch (n+1 Strategy)**
     -   内部的に `n + 1` 件を要求し、取得できた場合のみ `has_more = true` と判定する。
@@ -197,7 +203,7 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
 - 4: `content`
 - 2: `filename`
 - 0: 未指定（デフォルト。その他システムタグ・ユーザータグ）
-- -1: `path`
+- -1: `path`, `itemfile`
 
 ## 6. **プラグインシステム**
 詳細なプラグインシステムの設計については `PLUGIN.md` を参照。
@@ -239,9 +245,23 @@ sample = false    # sampleプラグインのみ無効化
 mimetype = true   # mimetypeプラグインは明示的に有効
 ```
 
+### 7.4 TTFM Villa 設定
+`[villa]` セクションにて、別ドライブに配置された補助管理ディレクトリ（TTFM Villa）のパス一覧を管理する。
+
+- `paths` (array of string): 登録済みの ttfm_villa ディレクトリパスの配列。
+- 未登録ドライブで `untag path` により ttfm_villa を新規作成した際、TTFM が自動で追記する。
+- 空になった Villa も次回再利用のため自動削除せず残す。
+
+**設定例 (`ttfm.toml`)**:
+```toml
+[villa]
+paths = ["/mnt/data/.ttfm_villa_fa5f004c"]
+```
+
 ## 8. Directory Structure (ディレクトリ構成)
 TTFMは、全てのデータと設定をユーザーごとの単一のホームディレクトリで管理する。
 カレントディレクトリごとの設定やデータベースはサポートしない。
+ただし、別ドライブ上の `Itemfile` をコピーなしで収容するための補助ディレクトリ（TTFM Villa）は例外とし、`ttfm.toml` で一元管理する。
 
 ### 8.1 TTFM Home
 - **Linux**: `~/.ttfm/`
@@ -251,5 +271,18 @@ TTFMは、全てのデータと設定をユーザーごとの単一のホーム�
 
 ### 8.2 内部構造
 - `ttfm.toml`: 設定ファイル
-- `db/`: データベースファイル (`.parquet`) の格納先
+- `db/`: データベースファイル (`.parquet`) 、DB情報 (`info.toml`(DB作成日時, `db_created_hash`)) の格納先
 - `plugins/`: Wasmプラグインの格納先
+- `itemfile/`: パス属性を外されたファイル実体 (`$item_id/<filename>`) の格納先
+
+### 8.3 TTFM Villa
+- TTFM Home と異なるドライブに配置される補助管理ディレクトリ（自動作成の場合、`.ttfm_villa_<home_hash>/`）。
+  - `<home_hash>`は8桁(英小文字+数字)にhash化したTTFM_HOME
+- 作成時はドライブ直下を試し、権限不可の場合は警告の上で移動対象の親ディレクトリに作成して `ttfm.toml` へ追記する。同一ドライブに既存の Villa があれば再利用する。
+- アクセス可能な Villa 配下に現行以外の <db_created_hash> ディレクトリが存在すれば、ttfm index 等で警告を出し、`ttfm clear --all <db_created_hash>`を案内する。
+    - `<db_created_hash>`は`db_` + 8文字のdbの作成日時のhash
+- 現行の `.ttfm_villa_<home_hash>/<db_created_hash>/` に対応するディレクトリを **CurrentVilla** と呼ぶ
+- 内部構造 
+  - `.ttfm_villa_<home_hash>/`
+    - `<db_created_hash>/itemfile/`（`$item_id/<filename>` の格納先）。
+    - `<db_created_hash>/info.toml` (DB作成日時と`<db_created_hash>`の保存先)

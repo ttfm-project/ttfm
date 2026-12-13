@@ -23,7 +23,7 @@ use ttfm::{
     db::Store,
     indexing::Indexer,
     tag::TagRegistry,
-    types::{Order, SType},
+    types::{Order, SType, Seed},
     SearchOptions,
 };
 
@@ -129,4 +129,39 @@ fn order_by_multiple_keys_on_items() {
         vec!["b.rs", "a.rs", "z.txt", "m.txt", "y.txt"],
         "items must be sorted by extension asc, then size desc"
     );
+}
+
+#[test]
+fn random_projection_order_is_same_for_short_and_full_search() {
+    let (store, registry, _dir) = setup();
+    let labels = |resp: ttfm::SearchResponse| -> Vec<String> {
+        resp.results
+            .iter()
+            .map(|r| r.primary_value().unwrap())
+            .collect()
+    };
+    for query in ["extension:", "is_dir:", "file_id:", "rank:"] {
+        for seed in 0..8 {
+            let opts = || SearchOptions {
+                order: vec![Order::random()],
+                seed: Seed::Value(seed),
+                ..SearchOptions::default()
+            };
+            let full = labels(
+                ttfm::search::search_nowarn(&store, &registry, query, opts())
+                    .unwrap(),
+            );
+            let short = labels(
+                ttfm::search::search_short(
+                    &store,
+                    &registry,
+                    query,
+                    opts(),
+                    &mut Vec::new(),
+                )
+                .unwrap(),
+            );
+            assert_eq!(full, short, "{query} seed {seed}");
+        }
+    }
 }

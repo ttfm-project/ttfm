@@ -26,18 +26,18 @@ TTFMのデータベースは以下の様式で定義される。
 
 ### 1.3 `base_tags` テーブル (ファイル属性・自動抽出タグ)
 - **ファイルパス**: `.ttfm/db/base_tags.parquet`
-- 物理ファイル属性 (`size`, `mtime`, `stem`, `is_dir`, `file_id`) を事前縦持ち展開。
+- 物理ファイル属性 (`size`, `mtime`, `is_dir`, `file_id`, `itemfile`、および Itemfile の自動解決 `name`) を事前縦持ち展開。
 - `item_id`: `file_references.item_id` への外部キー
-- `type`: タグの種類（例: `size`, `mtime`, `stem`, `is_dir`, `file_id` 等）
+- `type`: タグの種類（例: `size`, `mtime`, `is_dir`, `file_id`, `itemfile` 等）
 - `label_str`, `label_int`, `label_double`, `label_bool`: タグの値（型ごとに物理カラムを持ち、適切な型で格納される）
 - `rank`: 属性・タグの優先度
 - ※ 内容やファイル実体に依存する属性・タグ。ファイル移動のみ（内容不変）の場合は再抽出をスキップする。
 
 ### 1.4 `tags_by_location` テーブル (ロケーション属性タグ)
 - **ファイルパス**: `.ttfm/db/tags_by_location.parquet`
-- 場所依存の物理属性 (`path`, `filename`, `parentdir`, `extension`) を事前縦持ち展開。
+- 場所依存の物理属性 (`path`, `filename`, `parentdir`, `extension`, `stem`) を事前縦持ち展開。
 - `item_id`: `file_references.item_id` への外部キー
-- `type`: タグの種類（例: `path`, `filename`, `parentdir`, `extension`）
+- `type`: タグの種類（例: `path`, `filename`, `parentdir`, `extension`, `stem`）
 - `label_str`, `label_int`, `label_double`, `label_bool`: タグの値
 - ※ パス（ディレクトリ）に依存する自動抽出タグ。`locations` と同じタイミングで常に更新・洗い替えされる。
 
@@ -121,7 +121,7 @@ Item（FileおよびDefinition）に対するタグ付けを管理する。
   - `item_references` 由来の行はItemIDで判定(現状は`builtin/plugin/user`)
   - `system_tags` 由来の行は `builtin`
   - `user_tags` 由来の行は `user`
-- **Name**: ユーザー定義（`user_tags` 内の `type:name`）を優先し、存在しなければ `locations.filename` を採用する。
+- **Name**: ユーザー定義（`user_tags` 内の `type:name`）を優先し、存在しなければ通常ファイルは `locations.filename`、Itemfile は `base_tags` 内の `type:name`（収容時の `<filename>`）を採用する。
 
 ## 5. Storage Mapping (Lens) — 論理タグ ↔ 物理スキーマ
 `oneview`（§4）は read 専用の派生 VIEW（複数 parquet の UNION ALL）であり、**書き込めない**。
