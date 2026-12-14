@@ -301,10 +301,58 @@ pub fn hive_parquet_query(dir: &Path) -> SelectStatement {
         .from_function(
             Func::cust(DuckDbFunc::ReadParquet)
                 .arg(Expr::val(glob.to_string_lossy().to_string()))
-                .arg(Expr::cust("hive_partitioning = true")),
+                .arg(Expr::cust("hive_partitioning = true"))
+                .arg(Expr::cust("hive_types_autocast = false")),
             Diff,
         )
         .to_owned()
+}
+
+const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
+
+fn hive_escape(input: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'~' | b'.') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+pub fn hive_escape_value(value: &str) -> String {
+    let escaped = hive_escape(value);
+    if !escaped.eq_ignore_ascii_case(HIVE_DEFAULT_PARTITION) {
+        return escaped;
+    }
+    format!("%{:02X}{}", escaped.as_bytes()[0], &escaped[1..])
+}
+
+pub fn hive_unescape(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).and_then(|h| {
+            let hi = (h[0] as char).to_digit(16)?;
+            let lo = (h[1] as char).to_digit(16)?;
+            Some(((hi << 4) | lo) as u8)
+        });
+        match (bytes[i], hex) {
+            (b'%', Some(decoded)) => {
+                out.push(decoded);
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// サイズ単位（B, KB, MB, GB, TB, PB とその別名。1024累乗）の1バイトあたり倍率。
@@ -414,6 +462,31 @@ pub fn is_glob_pattern(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?') || pattern.contains('[')
 }
 
+pub fn drop_glob_escapes(s: &str) -> String {
+    let mut result = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(&next) = chars.peek() {
+                if matches!(next, '*' | '?' | '[' | ']' | '\\') {
+                    result.push(chars.next().unwrap());
+                    continue;
+                }
+            }
+        }
+        result.push(c);
+    }
+    result
+}
+
+pub fn literal_unless_glob(pattern: String) -> String {
+    if is_glob_pattern(&pattern) {
+        pattern
+    } else {
+        drop_glob_escapes(&pattern)
+    }
+}
+
 /// 数値部の1フィールド（整数部 or 小数部）。フィールド単位でしか自由にできないため
 /// `*`（自由）か数字リテラルのみを表し、フィールド内の部分 glob は無い。
 pub enum NumericField<'a> {
@@ -481,6 +554,62 @@ pub fn split_path_words(s: &str) -> Vec<PathWord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hive_escape_value_matches_duckdb_partition_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let values = [
+            "日本",
+            "my type",
+            "a:b",
+            "k=v",
+            "p%20q",
+            "a/b",
+            "a\\b",
+            "..",
+            "plain_Name-1.0~",
+            "__HIVE_DEFAULT_PARTITION__",
+            "__hive_default_partition__",
+        ];
+        let rows = values
+            .iter()
+            .map(|v| format!("('{}')", v.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "COPY (SELECT v AS type, v AS label FROM (VALUES {rows}) t(v)) \
+             TO '{}' (FORMAT PARQUET, PARTITION_BY (type))",
+            dir.path().display()
+        ))
+        .unwrap();
+
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let part = entry.unwrap().path();
+            let label: String = conn
+                .query_row(
+                    &format!(
+                        "SELECT label FROM read_parquet('{}/*.parquet')",
+                        part.display()
+                    ),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let name = part.file_name().unwrap().to_string_lossy().to_string();
+            assert_eq!(name, format!("type={}", hive_escape_value(&label)));
+            assert_eq!(
+                hive_unescape(name.strip_prefix("type=").unwrap()),
+                Some(label.clone())
+            );
+            found.push(label);
+        }
+        found.sort();
+        let mut expected = values.map(String::from).to_vec();
+        expected.sort();
+        assert_eq!(found, expected);
+    }
 
     #[test]
     fn test_is_full_match_glob() {

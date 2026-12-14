@@ -263,6 +263,9 @@ pub fn write(
         modified_types.extend(cascade_types);
     }
     modified_types.retain(|t| !registry.is_excluded_from_tags(t));
+    for tag_type in &modified_types {
+        crate::db::tags::sanitize_tag_type(tag_type)?;
+    }
 
     // 1. Volatile/Settling → Stored 採番
     let (resolved, new_item_ids) = resolve_volatiles(store, actions)?;
@@ -1352,10 +1355,11 @@ pub(crate) fn sync_tags_partitions(
         }
         for origin in Origin::iter() {
             for tag_type in &types_vec {
-                let tmp_file = store
-                    .tags_origin_dir(origin)
-                    .join(format!("type={tag_type}"))
-                    .join("data.parquet.tmp");
+                let tmp_file = crate::db::tags::type_partition_dir(
+                    &store.tags_origin_dir(origin),
+                    tag_type,
+                )
+                .join("data.parquet.tmp");
                 if tmp_file.exists() {
                     let _ = std::fs::remove_file(tmp_file);
                 }

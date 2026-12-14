@@ -27,18 +27,37 @@ use sea_query::{
     CommonTableExpression, Condition, Expr, Func, JoinType,
     PostgresQueryBuilder, Query, SelectStatement, UnionType, WithClause,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use strum::IntoEnumIterator;
 
-fn sanitize_tag_type(tag_type: &str) -> Result<&str> {
-    if tag_type.is_empty()
-        || tag_type.contains('/')
-        || tag_type.contains('\\')
-        || tag_type.contains("..")
-    {
+const TYPE_PARTITION_PREFIX: &str = "type=";
+const PARTITION_DIR_NAME_MAX: usize = 255;
+
+pub(crate) fn sanitize_tag_type(tag_type: &str) -> Result<&str> {
+    if tag_type.is_empty() {
         anyhow::bail!("Invalid tag_type for partition: {}", tag_type);
     }
+    let dir_name_len =
+        TYPE_PARTITION_PREFIX.len() + util::hive_escape_value(tag_type).len();
+    if dir_name_len > PARTITION_DIR_NAME_MAX {
+        anyhow::bail!(
+            "tag_type is too long for a partition directory ({dir_name_len} > {PARTITION_DIR_NAME_MAX} bytes): {tag_type}"
+        );
+    }
     Ok(tag_type)
+}
+
+pub fn type_partition_dir(parent: &Path, tag_type: &str) -> PathBuf {
+    parent.join(format!(
+        "{TYPE_PARTITION_PREFIX}{}",
+        util::hive_escape_value(tag_type)
+    ))
+}
+
+pub fn partition_tag_type(dir_name: &str) -> Option<String> {
+    dir_name
+        .strip_prefix(TYPE_PARTITION_PREFIX)
+        .and_then(util::hive_unescape)
 }
 
 struct DictMapping {
@@ -635,7 +654,7 @@ fn update_tag_type_partition(
                 .is_in(origins.iter().map(|o| o.as_str()).collect::<Vec<_>>()),
         )
         .to_owned();
-    let tmp_type = store.temp_tags_dir().join(format!("type={tag_type}"));
+    let tmp_type = type_partition_dir(&store.temp_tags_dir(), tag_type);
     if tmp_type.exists() {
         std::fs::remove_dir_all(&tmp_type)?;
     }
@@ -651,12 +670,10 @@ fn update_tag_type_partition(
     rewrite_partition_files_sorted(conn, &tmp_type)?;
     for origin in origins {
         let tmp_part = tmp_type.join(format!("origin={}", origin.as_str()));
-        let part_dir = store
-            .tags_origin_dir(origin)
-            .join(format!("type={tag_type}"));
-        let old_part = store
-            .db_dir
-            .join(format!("tags_{}_{tag_type}.old", origin.as_str()));
+        let part_dir =
+            type_partition_dir(&store.tags_origin_dir(origin), tag_type);
+        let old_part =
+            store.db_dir.join(format!("tags_{}.old", origin.as_str()));
         swap_partition(&tmp_part, &part_dir, &old_part)?;
     }
     let _ = std::fs::remove_dir_all(&tmp_type);

@@ -3378,8 +3378,10 @@ impl DefinitionStorage {
         self.valid_origins()
             .into_iter()
             .map(|o| {
-                dir.join(format!("origin={}", o.as_str()))
-                    .join(format!("type={tag_type}"))
+                crate::db::tags::type_partition_dir(
+                    &dir.join(format!("origin={}", o.as_str())),
+                    tag_type,
+                )
             })
             .filter(|p| has_parquet_file(p))
             .collect()
@@ -3424,7 +3426,10 @@ impl DefinitionStorage {
             .filter(|o| {
                 let origin_dir = dir.join(format!("origin={}", o.as_str()));
                 if let Some(t) = tag_type {
-                    has_parquet_file(&origin_dir.join(format!("type={t}")))
+                    has_parquet_file(&crate::db::tags::type_partition_dir(
+                        &origin_dir,
+                        t,
+                    ))
                 } else {
                     has_any_parquet(&origin_dir)
                 }
@@ -3950,6 +3955,21 @@ mod tests {
             [user.join("type=project")]
         );
         assert!(storage.type_origin_dirs("extension").is_empty());
+    }
+
+    #[test]
+    fn test_definition_storage_finds_escaped_type_partition() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::db::Store::open(dir.path().join("db")).unwrap();
+        let part = store
+            .tags_origin_dir(Origin::User)
+            .join("type=%E6%97%A5%E6%9C%AC");
+        std::fs::create_dir_all(&part).unwrap();
+        std::fs::File::create(part.join("data.parquet")).unwrap();
+        let storage = DefinitionStorage::from_store(&store);
+
+        assert_eq!(storage.type_origin_dirs("日本"), [part]);
+        assert!(storage.tags_query(Some("日本"), None).is_some());
     }
 
     #[test]

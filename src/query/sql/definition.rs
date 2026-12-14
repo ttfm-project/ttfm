@@ -712,7 +712,10 @@ pub(crate) fn build_definition_rows(
     };
     let origins =
         (!resolved.origins.is_empty()).then_some(resolved.origins.as_slice());
-    let used_q = storage.tags_query(None, origins).map(|t| {
+    let used_q = storage.tags_query(None, origins).map(|mut t| {
+        if let Some(cond) = tag_type_condition(resolved) {
+            t.and_where(cond);
+        }
         let mut q = used_names(t, name_col);
         let excluded: Vec<String> = resolved
             .candidates
@@ -728,15 +731,64 @@ pub(crate) fn build_definition_rows(
     assemble_definition_rows(resolved, with_clause, used_q)
 }
 
-fn single_concrete_tag_type(def: &ResolvedDefinition) -> Option<&str> {
+fn tag_type_condition(
+    def: &ResolvedDefinition,
+) -> Option<sea_query::SimpleExpr> {
+    use crate::db::DuckDbFunc;
+
     if def.kind != ItemKind::Tag {
         return None;
     }
-    let (ty, _) = def.pattern.split_once(':')?;
-    if ty.is_empty() || crate::util::is_glob_pattern(ty) {
+    // Type 名は ':' を含みうるので、最初の ':' までを Type とみなす `type = ...` にはできない
+    let literal = literal_pattern_prefix(def);
+    if literal.is_empty() {
         return None;
     }
-    Some(ty)
+    let starts_with = |s: sea_query::SimpleExpr,
+                       prefix: sea_query::SimpleExpr| {
+        sea_query::SimpleExpr::from(
+            Func::cust(DuckDbFunc::StartsWith).args([s, prefix]),
+        )
+    };
+    let type_col = || sea_query::SimpleExpr::from(Expr::col(Col::Type));
+    Some(
+        starts_with(
+            Expr::val(literal.as_str()).into(),
+            type_col().binary(BinOper::Custom("||"), Expr::val(":")),
+        )
+        .or(starts_with(type_col(), Expr::val(literal).into())),
+    )
+}
+
+fn literal_pattern_prefix(def: &ResolvedDefinition) -> String {
+    if def.exact {
+        return def.pattern.clone();
+    }
+    let mut literal = String::new();
+    let mut chars = def.pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' | '[' => break,
+            '\\' => match chars.next() {
+                Some(escaped) => literal.push(escaped),
+                None => break,
+            },
+            c => literal.push(c),
+        }
+    }
+    literal
+}
+
+fn single_concrete_tag_type(def: &ResolvedDefinition) -> Option<String> {
+    if def.kind != ItemKind::Tag {
+        return None;
+    }
+    let literal = literal_pattern_prefix(def);
+    let (ty, _) = literal.split_once(':')?;
+    if ty.is_empty() {
+        return None;
+    }
+    Some(ty.to_string())
 }
 
 pub(crate) fn try_build_physical_order_scan(
@@ -751,14 +803,8 @@ pub(crate) fn try_build_physical_order_scan(
     use crate::util;
 
     let tag_type = single_concrete_tag_type(resolved)?;
-    if tag_type.contains('/')
-        || tag_type.contains('\\')
-        || tag_type.contains("..")
-    {
-        return None;
-    }
     let [part] =
-        <[PathBuf; 1]>::try_from(storage.type_origin_dirs(tag_type)).ok()?;
+        <[PathBuf; 1]>::try_from(storage.type_origin_dirs(&tag_type)).ok()?;
     let mut q = Query::select();
     q.column(Col::ItemId)
         .column(Col::Rank)

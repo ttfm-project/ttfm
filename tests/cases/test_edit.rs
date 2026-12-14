@@ -1105,6 +1105,255 @@ fn search(store: &Store, registry: &TagRegistry, query: &str) -> Hits {
     Hits(resp.results)
 }
 
+fn table_and_short_names(
+    store: &Store,
+    registry: &TagRegistry,
+    query: &str,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let short = ttfm::search::search_short(
+        store,
+        registry,
+        query,
+        SearchOptions::default(),
+        &mut Vec::new(),
+    )?
+    .results
+    .iter()
+    .map(|i| i.raw_repr())
+    .collect();
+    Ok((names(store, registry, query)?, short))
+}
+
+#[test]
+fn untag_after_full_tags_rebuild_leaves_no_stale_tag_of_escaped_type(
+) -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup_with_files(&["a.txt", "b.txt"]);
+    tag(&store, &registry, "filename:a.txt", "\"日本\":x")?;
+    tag(&store, &registry, "filename:b.txt", "\"日本\":y")?;
+    ttfm::db::tags::generate_tags_hive_partitioned(
+        &store,
+        &store.conn,
+        &registry,
+    )?;
+
+    untag(&store, &registry, "filename:a.txt", "\"日本\":x")?;
+
+    let expected = vec!["日本:y".to_string()];
+    assert_eq!(
+        table_and_short_names(&store, &registry, "tag:\"日本:*\"")?,
+        (expected.clone(), expected)
+    );
+    Ok(())
+}
+
+#[test]
+fn type_with_slash_is_tagged_and_found_in_tags_dictionary() -> anyhow::Result<()>
+{
+    let (store, registry, _dir) = setup_with_files(&["a.txt"]);
+    tag(&store, &registry, "filename:a.txt", "\"a/b\":q")?;
+
+    let expected = vec!["a/b:q".to_string()];
+    assert_eq!(
+        table_and_short_names(&store, &registry, "tag:\"a/b:*\"")?,
+        (expected.clone(), expected)
+    );
+    Ok(())
+}
+
+#[test]
+fn edit_type_candidates_name_escaped_partition_types_by_type_name(
+) -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup_with_files(&["a.txt"]);
+    tag(&store, &registry, "filename:a.txt", "\"日本\":x")?;
+    ttfm::db::tags::generate_tags_hive_partitioned(
+        &store,
+        &store.conn,
+        &registry,
+    )?;
+
+    let types = ttfm::autocomplete::fetch_allowed_edit_types(
+        &store, &registry, "", false,
+    );
+    assert!(types.contains(&"日本".to_string()), "{types:?}");
+    assert!(!types.iter().any(|t| t.contains('%')), "{types:?}");
+    Ok(())
+}
+
+#[test]
+fn tag_pattern_finds_tags_of_types_containing_colon_in_table_view(
+) -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup_with_files(&["a.txt", "b.txt"]);
+    tag(&store, &registry, "filename:a.txt", "\"a:b\":c")?;
+    tag(&store, &registry, "filename:b.txt", "a:\"b:d\"")?;
+
+    let sorted = |query: &str| -> anyhow::Result<Vec<String>> {
+        let mut found = names(&store, &registry, query)?;
+        found.sort();
+        Ok(found)
+    };
+    assert_eq!(sorted("tag:\"a:b:*\"")?, ["a:b:c", "a:b:d"]);
+    assert_eq!(sorted("tag:\"a:*\"")?, ["a:b:c", "a:b:d"]);
+    assert_eq!(sorted("tag:\"a:b:c\"")?, ["a:b:c"]);
+    Ok(())
+}
+
+fn sorted_table_and_short_names(
+    store: &Store,
+    registry: &TagRegistry,
+    query: &str,
+) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let (mut table, mut short) = table_and_short_names(store, registry, query)?;
+    table.sort();
+    short.sort();
+    Ok((table, short))
+}
+
+fn in_both(found: &[&str]) -> (Vec<String>, Vec<String>) {
+    let v: Vec<String> = found.iter().map(|s| s.to_string()).collect();
+    (v.clone(), v)
+}
+
+#[test]
+fn tag_pattern_finds_tag_of_numeric_type_when_no_other_type_exists(
+) -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let registry = TagRegistry::with_standard();
+    let store = Store::open(dir.path().join("db"))?;
+    Indexer::new(&store, &registry).initialize_tables()?;
+    ttfm::edit::create_note(&store, &registry, "hello")?;
+    tag(&store, &registry, "item_kind:note", "2024:x")?;
+
+    assert_eq!(
+        table_and_short_names(&store, &registry, "tag:\"2024:*\"")?,
+        in_both(&["2024:x"])
+    );
+    Ok(())
+}
+
+#[test]
+fn second_tag_of_type_with_long_escaped_name_reaches_tags_dictionary(
+) -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup_with_files(&["a.txt", "b.txt"]);
+    let ty = "日".repeat(27);
+    tag(&store, &registry, "filename:a.txt", &format!("\"{ty}\":x"))?;
+    tag(&store, &registry, "filename:b.txt", &format!("\"{ty}\":y"))?;
+
+    let (x, y) = (format!("{ty}:x"), format!("{ty}:y"));
+    assert_eq!(
+        sorted_table_and_short_names(
+            &store,
+            &registry,
+            &format!("tag:\"{ty}:*\"")
+        )?,
+        in_both(&[&x, &y])
+    );
+    Ok(())
+}
+
+#[test]
+fn tag_of_type_too_long_for_partition_directory_is_rejected_before_writing(
+) -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup_with_files(&["a.txt"]);
+    let ty = "日".repeat(28);
+
+    assert!(
+        tag(&store, &registry, "filename:a.txt", &format!("\"{ty}\":x"))
+            .is_err()
+    );
+    assert!(names(&store, &registry, &format!("\"{ty}\":x"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn escaped_backslash_in_query_matches_literal_backslash() -> anyhow::Result<()>
+{
+    let (store, registry, _dir) =
+        setup_with_files(&["a.txt", "b.txt", "c.txt"]);
+    tag(&store, &registry, "filename:a.txt", r#""a\\b":x"#)?;
+    tag(&store, &registry, "filename:b.txt", "ab:y")?;
+    tag(&store, &registry, "filename:c.txt", r#""a\\":w"#)?;
+
+    let found =
+        |query: &str| sorted_table_and_short_names(&store, &registry, query);
+    assert_eq!(found(r#"tag:"a\\b:*""#)?, in_both(&[r"a\b:x"]));
+    assert_eq!(found(r"tag:a\\b:*")?, in_both(&[r"a\b:x"]));
+    assert_eq!(found(r#"tag:"a\\*""#)?, in_both(&[r"a\:w", r"a\b:x"]));
+    assert_eq!(found(r#"tag:"a\\b:x""#)?, in_both(&[r"a\b:x"]));
+    assert_eq!(found(r#""a\\*":*"#)?, in_both(&["a.txt", "c.txt"]));
+    assert_eq!(found(r#""a\\b":x"#)?, in_both(&["a.txt"]));
+    Ok(())
+}
+
+#[test]
+fn tag_pattern_results_equal_glob_match_over_all_tags() -> anyhow::Result<()> {
+    let tagged = [
+        ("1.txt", "ab:1"),
+        ("2.txt", r#""a\\b":2"#),
+        ("3.txt", r#""a:b":3"#),
+        ("4.txt", r#""a\?b":4"#),
+        ("5.txt", r#""a\[b\]":5"#),
+        ("6.txt", "xyz:6"),
+    ];
+    let files: Vec<&str> = tagged.iter().map(|(f, _)| *f).collect();
+    let (store, registry, _dir) = setup_with_files(&files);
+    for (file, tag_q) in tagged {
+        tag(&store, &registry, &format!("filename:{file}"), tag_q)?;
+    }
+    let all = names(&store, &registry, "tag:\"*\"")?;
+
+    for pattern in [
+        "a?b:*",
+        "a[:]b:*",
+        r"a\\b:*",
+        r"a\?b:*",
+        r"a\[b\]:*",
+        "a:*",
+        "a:b:*",
+        "ab:*",
+        "*b:*",
+        "a*",
+        "x?z:6",
+    ] {
+        let mut expected: Vec<String> = all
+            .iter()
+            .filter(|name| {
+                store
+                    .conn
+                    .query_row(
+                        "SELECT ? GLOB ?",
+                        [name.as_str(), pattern],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap()
+            })
+            .cloned()
+            .collect();
+        expected.sort();
+        let mut found =
+            names(&store, &registry, &format!("tag:\"{pattern}\""))?;
+        found.sort();
+        assert_eq!(found, expected, "{pattern}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tag_pattern_with_literal_type_reads_no_partition_of_other_types(
+) -> anyhow::Result<()> {
+    let (store, registry, _dir) = setup_with_files(&["a.txt", "b.txt"]);
+    tag(&store, &registry, "filename:a.txt", "proj:x")?;
+    tag(&store, &registry, "filename:b.txt", "zzz:y")?;
+    for entry in
+        std::fs::read_dir(store.tags_dir().join("origin=user/type=zzz"))?
+    {
+        std::fs::write(entry?.path(), "not parquet")?;
+    }
+
+    assert!(names(&store, &registry, "tag:\"*\"").is_err());
+    assert_eq!(names(&store, &registry, "tag:\"proj:*\"")?, ["proj:x"]);
+    Ok(())
+}
+
 fn complete(
     store: &Store,
     registry: &TagRegistry,

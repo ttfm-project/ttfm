@@ -1,6 +1,6 @@
 use super::confirm::{self, ConfirmPrompt, IoConfirmPrompt, ReplaceSummary};
 use super::modify::{effective_strategy, resolve_nodes, ResolvedNode};
-use super::parse::{drop_glob_escapes, parse_edit_query, EditQuery};
+use super::parse::{parse_edit_query, EditQuery};
 use super::search_and_apply_captures::{
     braced_parts, build_pattern, leaf, matched_types, reject_glob,
     search_and_apply_captures, Pattern, TargetCapture,
@@ -18,6 +18,7 @@ use crate::query::parser::{
 use crate::response::Item;
 use crate::tag::TagRegistry;
 use crate::types::{ItemId, Label, SType, TagType, TypedTag};
+use crate::util::drop_glob_escapes;
 use anyhow::{anyhow, bail, Result};
 use pest::iterators::Pair;
 use pest::Parser as _;

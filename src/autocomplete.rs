@@ -814,9 +814,10 @@ pub fn fetch_allowed_edit_types(
             if let Ok(file_type) = entry.file_type() {
                 if file_type.is_dir() {
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if let Some(t) = name.strip_prefix("type=") {
-                        if !types.iter().any(|x| x == t) {
-                            types.push(t.to_string());
+                    if let Some(t) = crate::db::tags::partition_tag_type(&name)
+                    {
+                        if !types.contains(&t) {
+                            types.push(t);
                         }
                     }
                 }

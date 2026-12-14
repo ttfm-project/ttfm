@@ -329,11 +329,13 @@ fn build_tag_type(pair: Pair<Rule>) -> Result<TagType> {
         Rule::quoted_string => {
             // Remove outer quotes before unescaping
             let content = &inner.as_str()[1..inner.as_str().len() - 1];
-            let s = unescape_string(content)?;
+            let s = crate::util::literal_unless_glob(unescape_string(content)?);
             TagType::LiteralCustom(s).to_ok()
         }
         Rule::identifier => {
-            let s = unescape_unquoted(inner.as_str())?;
+            let s = crate::util::literal_unless_glob(unescape_unquoted(
+                inner.as_str(),
+            )?);
             TagType::from(s).to_ok()
         }
         _ => Err(anyhow!(
@@ -819,7 +821,7 @@ pub(crate) fn unescape_glob_string(s: &str) -> Result<String> {
         if c == '\\' {
             if let Some(&next_char) = chars.peek() {
                 // Keep backslash if it escapes a glob special char
-                if matches!(next_char, '*' | '?' | '[' | ']') {
+                if matches!(next_char, '*' | '?' | '[' | ']' | '\\') {
                     result.push('\\');
                     result.push(chars.next().unwrap());
                 } else {
@@ -852,7 +854,7 @@ fn build_label(pair: Pair<Rule>) -> Result<Label> {
         Rule::quoted_string => {
             // Remove outer quotes before unescaping
             let content = &inner.as_str()[1..inner.as_str().len() - 1];
-            let s = unescape_string(content)?;
+            let s = crate::util::literal_unless_glob(unescape_string(content)?);
             Ok(Label::from(s))
         }
         Rule::number => {
@@ -862,7 +864,9 @@ fn build_label(pair: Pair<Rule>) -> Result<Label> {
         Rule::unquoted_string
         | Rule::unquoted_tag_string
         | Rule::item_id_literal => {
-            let s = unescape_glob_string(inner.as_str())?;
+            let s = crate::util::literal_unless_glob(unescape_glob_string(
+                inner.as_str(),
+            )?);
             Ok(crate::query::format::attach_formatted_node(Label::from(s)))
         }
         _ => Err(anyhow!(
@@ -875,8 +879,8 @@ fn build_label(pair: Pair<Rule>) -> Result<Label> {
 
 /// 引用符で囲まれた文字列内のエスケープシーケンスを展開します。
 ///
-/// 標準的なエスケープシーケンス（\n, \r, \t, \\, \', \"）を処理します。
-/// glob メタ文字（*, ?, [, ]）前のバックスラッシュは、リテラル指定として
+/// 標準的なエスケープシーケンス（\n, \r, \t, \', \"）を処理します。
+/// glob メタ文字（*, ?, [, ]）と `\` の前のバックスラッシュは、リテラル指定として
 /// 後段の照合へ渡すため保持します。
 /// クエリ文法の `quoted_string` ルールで使用されます。
 pub(crate) fn unescape_string(s: &str) -> Result<String> {
@@ -891,10 +895,9 @@ pub(crate) fn unescape_string(s: &str) -> Result<String> {
                 Some('n') => Some('\n'),
                 Some('r') => Some('\r'),
                 Some('t') => Some('\t'),
-                Some('\\') => Some('\\'),
                 Some('\'') => Some('\''),
                 Some('"') => Some('"'),
-                Some(c @ ('*' | '?' | '[' | ']')) => {
+                Some(c @ ('*' | '?' | '[' | ']' | '\\')) => {
                     pending.push_back(c);
                     Some('\\')
                 }
@@ -913,6 +916,7 @@ pub(crate) fn unescape_string(s: &str) -> Result<String> {
 /// DuckDB の GLOB パターンで特殊な意味を持つ文字（*, ?, [, ], !）を
 /// エスケープするため、バックスラッシュ付きの文字を `[char]` 形式に変換します。
 /// 例: `\*` → `[*]`（リテラルのアスタリスク）
+/// `\\` はリテラルのバックスラッシュとして GLOB のエスケープのまま保持します。
 ///
 /// クエリ文法の `unquoted_string` および `unquoted_tag_string` ルールで使用されます。
 fn unescape_unquoted(s: &str) -> Result<String> {
@@ -930,6 +934,10 @@ fn unescape_unquoted(s: &str) -> Result<String> {
                     pending.push_back(c);
                     pending.push_back(']');
                     Some('[')
+                }
+                Some('\\') => {
+                    pending.push_back('\\');
+                    Some('\\')
                 }
                 Some(c) => Some(c),
                 None => Some('\\'),
@@ -1138,7 +1146,6 @@ mod tests {
         assert_eq!(unescape_string(r"foo\nbar").unwrap(), "foo\nbar");
         assert_eq!(unescape_string(r"foo\rbar").unwrap(), "foo\rbar");
         assert_eq!(unescape_string(r"foo\tbar").unwrap(), "foo\tbar");
-        assert_eq!(unescape_string(r"foo\\bar").unwrap(), "foo\\bar");
         assert_eq!(unescape_string(r#"foo\"bar"#).unwrap(), "foo\"bar");
         assert_eq!(unescape_string(r"foo\'bar").unwrap(), "foo'bar");
     }
@@ -1149,6 +1156,7 @@ mod tests {
         assert_eq!(unescape_string(r"foo\?bar").unwrap(), r"foo\?bar");
         assert_eq!(unescape_string(r"foo\[bar").unwrap(), r"foo\[bar");
         assert_eq!(unescape_string(r"foo\]bar").unwrap(), r"foo\]bar");
+        assert_eq!(unescape_string(r"foo\\bar").unwrap(), r"foo\\bar");
         assert_eq!(unescape_string("foo*bar").unwrap(), "foo*bar");
     }
 

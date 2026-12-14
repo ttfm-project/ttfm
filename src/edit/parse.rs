@@ -1,6 +1,7 @@
 use super::{EditStrategy, QueryType};
 use crate::query::parser::{unescape_glob_string, unescape_string};
 use crate::tag::TagRegistry;
+use crate::util::drop_glob_escapes;
 use anyhow::{anyhow, bail, Result};
 use pest::iterators::Pair;
 use pest::Parser;
@@ -47,23 +48,6 @@ impl EditQueryLeaf {
     pub fn has_braced(&self) -> bool {
         self.parts.iter().any(|p| matches!(p, LeafPart::Braced(_)))
     }
-}
-
-pub(super) fn drop_glob_escapes(s: &str) -> String {
-    let mut result = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(&next) = chars.peek() {
-                if matches!(next, '*' | '?' | '[' | ']') {
-                    result.push(chars.next().unwrap());
-                    continue;
-                }
-            }
-        }
-        result.push(c);
-    }
-    result
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
