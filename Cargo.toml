@@ -1,12 +1,12 @@
 [package]
 name = "ttfm"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "GPL-3.0-only"
 
 [dependencies]
 clap = { version = "4.4", features = ["derive"] }
-duckdb = { version = "1.10504.0", features = ["bundled", "parquet", "uuid"] }
+duckdb = { version = "1.20001.0", features = ["bundled", "parquet", "uuid"] }
 walkdir = "2.4"
 anyhow = "1.0"
 chrono = "0.4"

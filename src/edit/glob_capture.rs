@@ -82,7 +82,6 @@ fn lex_class(chars: &[char], open: usize) -> Option<(Atom, usize)> {
                 set.push(c..=hi);
                 idx += 3;
             }
-            (Some('-'), _) => return None,
             _ => {
                 set.push(c..=c);
                 idx += 1;
@@ -217,7 +216,7 @@ mod tests {
         assert_eq!(captures("abc", "abd"), None);
     }
 
-    const ASCII_CASES: &[(&str, &str)] = &[
+    const DUCKDB_GLOB_CASES: &[(&str, &str)] = &[
         ("b", "[!a]"),
         ("!", "[!a]"),
         ("a", "[!a]"),
@@ -250,17 +249,23 @@ mod tests {
         ("d", "[a-c-e]"),
         ("c", "[ac-]"),
         ("a", "[ac-]"),
+        ("-", "[ac-]"),
         ("-", "[-ac]"),
         ("a", "[-ac]"),
         ("a]", "[a]]"),
         ("]", "[]]"),
         ("a", "[]a]"),
+        ("あ", "?"),
+        ("あい", "?"),
+        ("い", "[あ-う]"),
+        ("え", "[あ-う]"),
+        ("あ", "[!い]"),
     ];
 
     #[test]
-    fn agrees_with_duckdb_glob_on_ascii_table() {
+    fn agrees_with_duckdb_glob_on_table() {
         let conn = duckdb::Connection::open_in_memory().unwrap();
-        for (text, pat) in ASCII_CASES {
+        for (text, pat) in DUCKDB_GLOB_CASES {
             let sql_hit: bool = conn
                 .query_row(
                     "SELECT ? GLOB ?",
@@ -274,17 +279,5 @@ mod tests {
                 "pattern={pat:?} text={text:?}"
             );
         }
-    }
-
-    #[test]
-    fn multibyte_divergence_from_duckdb_is_pinned() {
-        let conn = duckdb::Connection::open_in_memory().unwrap();
-        let sql_hit: bool = conn
-            .query_row("SELECT ? GLOB ?", duckdb::params!["あ", "?"], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert!(!sql_hit, "DuckDB GLOB matches ? against bytes, not chars");
-        assert!(glob_captures("?", "あ").is_some());
     }
 }

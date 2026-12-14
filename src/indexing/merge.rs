@@ -662,6 +662,8 @@ fn record_removed_files_impl(
     let ids_i64: Vec<i64> = deleted_ids.iter().map(|id| id.as_i64()).collect();
     let path =
         |t| util::parquet_query(&store.path_for_target(t).to_string_lossy());
+    let removed_at =
+        Expr::val(chrono::Utc::now().timestamp()).cast_as(BiticalType::Integer);
 
     let tagged = Query::select()
         .distinct()
@@ -683,10 +685,7 @@ fn record_removed_files_impl(
             (Tbl::FileReferences, Col::Mtime),
             (Tbl::FileReferences, Col::IsDir),
         ])
-        .expr_as(
-            Expr::cust("CAST(epoch(now()) AS BIGINT)"),
-            Col::RemovedFileAt,
-        )
+        .expr_as(removed_at.clone(), Col::RemovedFileAt)
         .from_subquery(path(TargetTable::Locations), Tbl::Locations)
         .join_subquery(
             JoinType::InnerJoin,
@@ -731,10 +730,7 @@ fn record_removed_files_impl(
             (Tbl::FileReferences, Col::Mtime),
             (Tbl::FileReferences, Col::IsDir),
         ])
-        .expr_as(
-            Expr::cust("CAST(epoch(now()) AS BIGINT)"),
-            Col::RemovedFileAt,
-        )
+        .expr_as(removed_at, Col::RemovedFileAt)
         .from_subquery(path(TargetTable::FileReferences), Tbl::FileReferences)
         .join_subquery(
             JoinType::InnerJoin,
@@ -1273,13 +1269,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_record_removed_files_unconditional_records_itemfile() -> Result<()>
-    {
-        let dir = tempdir()?;
-        let store = Store::open(dir.path().join("db"))?;
-        let registry = TagRegistry::with_standard();
-        crate::indexing::Indexer::new(&store, &registry).initialize_tables()?;
+    fn write_itemfile_77(store: &Store) -> Result<()> {
         let fr_p = store.path_for_target(TargetTable::FileReferences);
         let bt_p = store.path_for_target(TargetTable::BaseTags);
         store.conn.execute(
@@ -1301,6 +1291,17 @@ mod tests {
             ),
             [],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_record_removed_files_unconditional_records_itemfile() -> Result<()>
+    {
+        let dir = tempdir()?;
+        let store = Store::open(dir.path().join("db"))?;
+        let registry = TagRegistry::with_standard();
+        crate::indexing::Indexer::new(&store, &registry).initialize_tables()?;
+        write_itemfile_77(&store)?;
 
         record_removed_files_unconditional(
             &store.conn,
@@ -1318,6 +1319,40 @@ mod tests {
         )?;
         assert_eq!(id, 77);
         assert_eq!(path, "/home/itemfile/77.itemfile");
+        Ok(())
+    }
+
+    #[test]
+    fn test_record_removed_files_stamps_utc_epoch_without_duckdb_extensions(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let store = Store::open(dir.path().join("db"))?;
+        store.conn.execute_batch(&format!(
+            "SET extension_directories = ['{}'];",
+            dir.path().join("extensions").to_string_lossy()
+        ))?;
+        let registry = TagRegistry::with_standard();
+        crate::indexing::Indexer::new(&store, &registry).initialize_tables()?;
+        write_itemfile_77(&store)?;
+
+        let before = chrono::Utc::now().timestamp();
+        record_removed_files_unconditional(
+            &store.conn,
+            &store,
+            &[ItemId::Stored(77)],
+        )?;
+        let after = chrono::Utc::now().timestamp();
+
+        let rem_p = store.path_for_target(TargetTable::RemovedFiles);
+        let removed_at: i64 = store.conn.query_row(
+            &format!(
+                "SELECT removed_file_at FROM read_parquet('{}')",
+                rem_p.to_string_lossy()
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        assert!((before..=after).contains(&removed_at));
         Ok(())
     }
 }
