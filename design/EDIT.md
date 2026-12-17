@@ -13,10 +13,10 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
   ラベル値の解決は不要)。 
   - `untag <Q> item_id:` は各 item の `item_id` ラベル除去 = **item 削除**を表す (§5.1。`file_id` を持つ場合は実ファイルも削除、§7)。
 - **`ttfm untag <SearchQuery> <TagQuery> <TagCondition>`**: `TagQuery` にマッチしたエントリのうち、
-  - エントリ自身のメタ属性 (`tagged_at`、タグ自身の `rank` 等) が `TagCondition` を満たすものだけを削除する。
+  - エントリ自身のタグ (`tagged_at`、タグ自身の `rank` 等) が `TagCondition` を満たすものだけを削除する。
   - 例: `untag '*:*' 'project:X' 'tagged_at:>T'` → `project:X` エントリのうち `tagged_at > T` のものだけ除去。
 - **`ttfm replace <OLD> <NEW>`**: `OLD` (SearchQuery) にマッチするアイテムのReplace対象を `NEW` へ付け替える。`tag` + 条件付き `untag` の糖衣 (第6章)。
-- **`ttfm decal <From> <To>`**: `From` のアイテムが持つタグ群を `To` のアイテムへ転写する (第9章)。
+- **`ttfm decal <From> <TQ> <To>`**: `From` のアイテムが持つ`TQ`(TypeQuery)で指定したタグ群を `To` のアイテムへ転写する (第9章)。
 
 **`SearchQuery` が編集対象アイテムを解決**し、**`EditQuery` が適用するラベル (新しい値) を解決**する。
 
@@ -29,13 +29,30 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
 `EditQuery` では、評価結果のラベル群が各対象アイテムへ適用される。以下の機能を持つ
 - **リテラル `key:value`**: 単一ラベルの付与(もっとも単純な指定)。
 - **複数ラベル**: Basic タグの複数 add (例: `project:A status:done`)。
-- **メタ型は不可**: `type:/label:/tag:` は EditQuery に記載できず、指定するとエラー。
+- **定義型は不可**: `type:/label:/tag:` は EditQuery に記載できず、指定するとエラー。
 - **キャプチャ参照 `{n}`**: SearchQuery 内のワイルドカードでキャプチャしたアイテム毎の部分文字列を参照する (第8章)。
 - **ディスパッチ**: EditQuery に記載されたタグの type に設定された `EditStrategy` で実際の操作が決まる (第2章)。
 
 ### 1.3 確認プロンプト(tag / untag / replace / decal 共通)
 - マッチ件数に加え、**編集操作の総数 (対象アイテム数 × EditQuery 解決ラベル数)** を表示し、ユーザーに確認を求める。
   - `-y` / `--yes` グローバルフラグでバイパス可能 (スクリプト・パイプ用途)。
+
+### 1.4 新規アイテム作成(new::)(tag / decal 共通)
+- tagの`SearchQuery`及びdecalの`To`では`new::`を記載する事で新規アイテムを作成できる。
+- `new::`と記載した場合、新規アイテムを作成し、新規Itemに対するタグ付与、転写が行われる。
+  - `path`/`itemfile`を転写しようとすると、`path`/`itemfile`は転写されず、代わりに`filelink`が作成される。
+    - `filelink`はitemidを保持する`filelink:<item_id>`の形式のタグで、単一アイテムに複数登録可能(Append戦略)
+  - `new{n}::`と記載するとキャプチャ参照を行い、参照した種類数だけ新規アイテムが作成される。(decalのみ)
+  - `name`が不定の場合、`_new_ttfm_item`という`name`が付与される。
+  - `new::<path>`と記載すると、`<path>`に新規アイテムが作成される。
+    - `<path>`内でキャプチャ参照を行える。
+- `new:::`と記載すると、`path`/`itemfile`を、新規Itemの`itemfile`として複製出来る。
+  - `name`が不定の場合はファイル名が`_new_ttfm_item`の`itemfile`が作成される。
+  - `new{n}:::`の場合、キャプチャ参照の種類数分の`itemfile`付きの新規アイテムが作成される。(decalのみ)
+  - 複数のfileを単一のitemに付与しようとする操作はエラーとなる。
+  - `new:::<path>`と記載すると、`<path>`に新規アイテムが作成される。
+    - `new:::<path>`の`<path>`内でキャプチャ参照を行える。(`new{n}:::<path>`は記載不可)
+      - 例: `ttfm decal path:/from/*.txt *: new:::/to/{1}.txt` (dir `/from`にある全ての.txtをdir `/to`にコピー)
 
 ## 2. 編集ディスパッチ
 
@@ -132,7 +149,7 @@ pub enum EditStrategy {
 | `item_id` | `RemoveOnly` (§5.1, §7) |
 | `size` / `hash` / `file_id` / `origin` / `is_dir` | Forbidden |
 | `directory:` 等の Composite (複合タグ) | Forbidden |
-| `type` / `tag` (定義アイテムのメタ編集) | EditQuery の型に従う (リネーム/再分類は §6 の合成) |
+| `type` / `tag` (定義アイテムの編集) | EditQuery の型に従う (リネーム/再分類は §6 の合成) |
 
 ## 4. 編集パイプライン (`edit`)
 
@@ -191,7 +208,7 @@ EditQuery (`QueryType::Tag`) と TagQuery (`QueryType::Untag`) のテキスト�
 
 #### 条件付き Delete の in-memory 評価
 `tag_condition` が指定された場合、`modify` は `TagQuery` にマッチしたエントリを `tag_condition` で
-in-memory フィルタして Delete 対象を絞る。`TagCondition` はエントリ自身のメタ属性
+in-memory フィルタして Delete 対象を絞る。`TagCondition` はエントリ自身のタグ
 (`tagged_at`、タグ自身の `rank` 等) に対するラベル比較式のみ許可する。
 この評価器は `edit/` モジュール内に新規実装する（SQL 生成前提の `query::` 層のロジックは再利用しない）。
 
@@ -479,25 +496,41 @@ SearchQuery 側のパターンでキャプチャした部分文字列を、EditQ
 
 ## 9. タグの転写 (`ttfm decal`)
 
-`ttfm decal <From> <To>`: `From` のアイテムが持つタグ群を `To` のアイテムへ転写する。
+`ttfm decal <From> <TypeQuery> <To>`: `From` のアイテムが持つ指定`<TypeQuery>`のタグを `To` のアイテムへ転写する。
+`From`, `To`はアイテムを返すクエリである必要がある
 EditQuery は Projection (動的ラベル展開) を含められないため (§1.2)、アイテム間のタグコピーは
 本コマンドが担う。内部的にはコマンド層が search(From) でタグ群を取得し、`modify` → `write` (第4章) の
 通常経路で `To` へ Add する (検索はコマンド層で行い、`modify` は純関数のまま)。
 
-### 9.1 対象の解決
-- `To` にキャプチャ参照 `{n}` が**無い**場合: `From` は単一アイテムに解決されなければならない (複数は error)。
-  `To` は複数可 (同じタグ群を一括転写)。
+### 9.1 TypeQuery
+
+`TypeQuery`はFromで選択したアイテムのタグからtypeを選択するための構文。
+`-`で差集合、`|`でOR, `()`でgroup化できる
+
+* 例
+  * `ttfm decal path:/a/b.txt '*:' path:/x/y.txt` 
+  * `ttfm decal path:/a/b.txt '*: - path:' new::`
+  * `ttfm decal project:A '*: - (path: | itemfile:)' new::`
+  * `ttfm decal item_id:123 'project: - project:A' item_id:456`
+
+### 9.2 対象の解決
 - `To` に `{n}` が**有る**場合: `From` は複数可。各 From アイテムのマッチから `{n}` を束縛し、
   **アイテムごとに To テンプレートを展開**して転写先を解決する (per-item ペアリング。第8章と同一モデル)。
+- `Replace`のタグが一意に定まらない場合、競合とし、§8.2ないし--on-conflictの規則に従って解決する
 
-### 9.2 転写対象
-- 各タグは type の `EditStrategy` でディスパッチされる (第2章)。Append / Replace 型のみ転写し、
-  `Relocate` / `SetFileAttr` / Forbidden 型 (path / extension 等の構造系) は**スキップ**する
-  (スキップした型は確認プロンプトに表示する)。decal は DB 編集に限定され、ファイル操作を伴わない。
+### 9.3 転写対象
+- 各タグは type の `EditStrategy` でディスパッチされる (第2章)。原則、Append / Replace 型のみ転写し、
+  `Relocate` / `SetFileAttr` / Forbidden 型 (filename / extension 等の構造系) は**スキップ**する
+  (スキップした型は確認プロンプトに表示する)。
 - 確認プロンプトは tag と同様、対象アイテム数 × 転写タグ数を表示する (§1.1)。
+- `path`/`itemfile`は、既存のアイテムへ転写すると`filelink`(§1.4)になる。
 
-### 9.3 例
-- `ttfm decal item_id:123 fileB` (file#123 の全タグを fileB へ複写)
-- `ttfm decal tag:"project:A" tag:"status:A"` (`project:A` 定義の全メタを `status:A` 定義へ複写)
-- `ttfm decal 'tag:"project:*"' 'tag:"status:{1}"'` (project:A 定義のメタは status:A 定義へ、
+### 9.4 例
+- `ttfm decal item_id:123 *: fileB` (file#123 の全タグを fileB へ複写)
+- `ttfm decal path:/doc/image.png path: path:/doc/script.py` (script.pyのitemに/doc/image.pngの`filelink`を作成する ) 
+- `ttfm decal path:/doc/*.png path: path:/doc/main.md` (main.mdに*.pngの全アイテムの各ファイルの`filelink`を作成する) 
+- `ttfm decal path:/doc/* path: new::/doc/index.md` (`/doc/*`の全ファイルの`filelink`を新規ファイル`/doc/index.md`のアイテムに作成する) 
+- `ttfm decal path:/doc/*.png *: new:::/projA/doc/{1}.png` (`/doc/*.png`が`/projA/doc/`にタグごとコピーされ、新規アイテムとなる) 
+- `ttfm decal tag:"project:A" *: tag:"status:A"` (`project:A` の定義型を `status:A` 定義へ複写)
+- `ttfm decal 'tag:"project:*"' *: 'tag:"status:{1}"'` (project:A の定義型は status:A 定義へ、
   project:B のは status:B へ、それぞれ対応相手に転写)
