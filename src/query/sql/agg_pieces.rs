@@ -31,8 +31,8 @@ use crate::query::lens_resolver::{
 };
 use crate::query::lens_schema::StorageMapping;
 use sea_query::{
-    Alias, BinOper, Condition, Expr, ExprTrait, Func, Query, SelectStatement,
-    SimpleExpr,
+    Alias, BinOper, Condition, Expr, ExprTrait, Func, Iden, Query,
+    SelectStatement, SimpleExpr,
 };
 
 // ── 低レベルユーティリティ ──────────────────────────────────────────────────
@@ -737,8 +737,25 @@ pub(super) fn build_count_nvalue_sql(
     }
 }
 
-/// 同一アイテムの重複を排除した集計用サブクエリを構築します。
-pub(super) fn build_unique_agg(
+/// `operand` が参照する Type が高々 1 つなら、1 行だけで値が決まる。
+/// 外側の `None` は、複数の行を突き合わせないと値が決まらないことを表す。
+fn row_tag_type(operand: &ResolvedOperand) -> Option<Option<String>> {
+    if operand.walk().into_iter().any(|op| {
+        matches!(
+            op,
+            ResolvedOperand::Aggregation(_)
+                | ResolvedOperand::LabelGrouping { .. }
+        )
+    }) {
+        return None;
+    }
+    let mut types = std::collections::HashSet::new();
+    collect_tag_types_from_operand(operand, &mut types);
+    (types.len() <= 1).then(|| types.into_iter().next())
+}
+
+/// 集約の対象になる (item_id, 値) の組を、重複なしで返すサブクエリを構築します。
+pub(super) fn build_item_values(
     src: &Src,
     inner: &ResolvedNode,
     context: Option<&ResolvedNode>,
@@ -746,20 +763,37 @@ pub(super) fn build_unique_agg(
     nest_ctx: Option<&NestContext>,
 ) -> SelectStatement {
     let (_storage, cond, operand) = inner.extract_agg_parts();
-    let operand_expr = if let Some(op_node) = operand {
-        build_resolved_operand_expr_for_arithmetic(op_node, agg_ctx)
-    } else {
-        Expr::val(0).into()
-    };
     let mut sub = Query::select();
-    sub.column(Col::ItemId)
-        .expr_as(CustomFunc::any_value(operand_expr), Val)
-        .from(src);
-    if let Some(op_node) = operand {
-        let mut keys = Vec::new();
-        collect_tag_types(op_node, &mut keys);
-        if !keys.is_empty() {
-            sub.and_where(Expr::col(Col::Type).is_in(keys));
+    sub.column(Col::ItemId).from(src);
+    match operand {
+        None => {
+            sub.distinct().expr_as(Expr::val(0), Val);
+        }
+        Some(operand) => {
+            let row_expr =
+                build_resolved_operand_expr_for_arithmetic(operand, agg_ctx);
+            if let Some(tag_type) = row_tag_type(operand) {
+                sub.distinct().expr_as(row_expr, Val);
+                if let Some(tag_type) = tag_type {
+                    sub.and_where(Expr::col(Col::Type).eq(tag_type));
+                }
+            } else {
+                let mut tag_types = Vec::new();
+                collect_tag_types(operand, &mut tag_types);
+                let has_aggregation = operand
+                    .walk()
+                    .into_iter()
+                    .any(|op| matches!(op, ResolvedOperand::Aggregation(_)));
+                let item_expr = if has_aggregation || operand.is_string_type() {
+                    CustomFunc::any_value(row_expr)
+                } else {
+                    build_agg_operand_eav_expr(operand, agg_ctx)
+                };
+                sub.expr_as(item_expr, Val).group_by_col(Col::ItemId);
+                if !tag_types.is_empty() {
+                    sub.and_where(Expr::col(Col::Type).is_in(tag_types));
+                }
+            }
         }
     }
     if let Some(ctx) = context {
@@ -787,8 +821,73 @@ pub(super) fn build_unique_agg(
             )),
         );
     }
-    sub.group_by_col(Col::ItemId);
     sub
+}
+
+/// 算術集約の nvalue SQL を生成する共通ヘルパー。
+fn build_arithmetic_nvalue_sql(
+    src: &Src,
+    proj_operand: &ResolvedOperand,
+    agg: &ResolvedAggregationNode,
+    context: Option<&ResolvedNode>,
+    item_scope: Option<SelectStatement>,
+    include_item_id: bool,
+    agg_ctx: &AggregationContext,
+    nest_ctx: Option<&NestContext>,
+) -> SelectStatement {
+    let ResolvedAggregationNode::Arithmetic { op, inner } = agg else {
+        unreachable!("count is built by build_count_nvalue_sql")
+    };
+    let Some((_proj_col, proj_tag_type, group_expr)) =
+        resolve_proj_operand_parts(proj_operand, None)
+    else {
+        return SelectStatement::default();
+    };
+    let mut groups = Query::select();
+    groups
+        .distinct()
+        .column(Col::ItemId)
+        .expr_as(group_expr, Label)
+        .from(src);
+    if let Some(tt) = &proj_tag_type {
+        groups.and_where(Expr::col(Col::Type).eq(tt.as_str()));
+    }
+    if let ResolvedOperand::LabelGrouping {
+        storage, pattern, ..
+    } = proj_operand
+    {
+        groups.cond_where(build_label_grouping_match_cond(storage, pattern));
+    }
+    if let Some(scope) = item_scope {
+        groups.and_where(Expr::col(Col::ItemId).in_subquery(scope));
+    }
+
+    let mut stmt = Query::select();
+    stmt.expr_as(
+        CustomFunc::as_representative(Expr::col((Proj, Label))),
+        Group,
+    )
+    .expr_as(
+        apply_arithmetic_agg(
+            op,
+            Expr::col((Deduped, Val)).into(),
+            agg.is_string_type(),
+        ),
+        Nvalue,
+    )
+    .from_subquery(groups, Proj)
+    .join_subquery(
+        sea_query::JoinType::InnerJoin,
+        build_item_values(src, inner, context, agg_ctx, nest_ctx),
+        Deduped,
+        Expr::col((Proj, Col::ItemId)).equals((Deduped, Col::ItemId)),
+    )
+    .group_by_col((Proj, Label));
+    if include_item_id {
+        wrap_with_item_id(src, stmt, proj_operand)
+    } else {
+        stmt
+    }
 }
 
 /// nvalue サブクエリ（スタンドアロン版）。
@@ -820,51 +919,16 @@ pub(super) fn build_nvalue_standalone_subquery(
                 nest_ctx,
             )
         }
-        ResolvedOperand::Aggregation(
-            agg @ ResolvedAggregationNode::Arithmetic { op, inner },
-        ) => {
-            let is_string = agg.is_string_type();
-            let deduped =
-                build_unique_agg(src, inner, context, agg_ctx, nest_ctx);
-
-            let mut stmt = Query::select();
-            stmt.expr_as(
-                CustomFunc::as_representative(group_expr.clone()),
-                Group,
-            );
-            stmt.expr_as(
-                apply_arithmetic_agg(
-                    op,
-                    Expr::col((Deduped, Val)).into(),
-                    is_string,
-                ),
-                Nvalue,
-            );
-            stmt.from_as(src, Proj);
-            stmt.join_subquery(
-                sea_query::JoinType::InnerJoin,
-                deduped,
-                Deduped,
-                Expr::col((Proj, Col::ItemId)).equals((Deduped, Col::ItemId)),
-            );
-            if let Some(tt) = &proj_tag_type {
-                stmt.and_where(Expr::col((Proj, Col::Type)).eq(tt.as_str()));
-            }
-            if let ResolvedOperand::LabelGrouping {
-                storage, pattern, ..
-            } = proj_operand
-            {
-                stmt.cond_where(build_label_grouping_match_cond(
-                    storage, pattern,
-                ));
-            }
-            stmt.group_by_col(Group);
-            if include_item_id {
-                wrap_with_item_id(src, stmt, proj_operand)
-            } else {
-                stmt
-            }
-        }
+        ResolvedOperand::Aggregation(agg) => build_arithmetic_nvalue_sql(
+            src,
+            proj_operand,
+            agg,
+            context,
+            None,
+            include_item_id,
+            agg_ctx,
+            nest_ctx,
+        ),
         ResolvedOperand::Literal(label) => {
             let val = label_to_simple_expr(label);
             let mut stmt = Query::select();
@@ -1180,7 +1244,7 @@ fn build_agg_inner(
         }
         ResolvedAggregationNode::Arithmetic { op, inner } => {
             let is_string = agg.is_string_type();
-            let sub = build_unique_agg(src, inner, None, agg_ctx, nest_ctx);
+            let sub = build_item_values(src, inner, None, agg_ctx, nest_ctx);
             stmt.expr_as(
                 apply_arithmetic_agg(op, Expr::col(Val).into(), is_string),
                 Scalar,
@@ -1326,12 +1390,6 @@ fn build_nvalue_cte_inner(
         );
     }
     let proj_operand = &proj_operands[0];
-    let Some((_proj_col, proj_tag_type, group_expr)) =
-        resolve_proj_operand_parts(proj_operand, Some(Proj))
-    else {
-        return SelectStatement::default();
-    };
-
     let inner_q = match nvalue {
         ResolvedOperand::Aggregation(ResolvedAggregationNode::Count(inner)) => {
             build_count_nvalue_sql(
@@ -1350,54 +1408,21 @@ fn build_nvalue_cte_inner(
                 nest_ctx,
             )
         }
-        ResolvedOperand::Aggregation(
-            agg @ ResolvedAggregationNode::Arithmetic { op, inner },
-        ) => {
-            let is_string = agg.is_string_type();
-            let deduped =
-                build_unique_agg(src, inner, context, agg_ctx, nest_ctx);
-            let mut stmt = Query::select();
-            stmt.expr_as(
-                CustomFunc::as_representative(group_expr.clone()),
-                Group,
-            );
-            stmt.expr_as(
-                apply_arithmetic_agg(
-                    op,
-                    Expr::col((Deduped, Val)).into(),
-                    is_string,
-                ),
-                Nvalue,
-            );
-            stmt.from_as(src, Proj);
-            stmt.join_subquery(
-                sea_query::JoinType::InnerJoin,
-                deduped,
-                Deduped,
-                Expr::col((Proj, Col::ItemId)).equals((Deduped, Col::ItemId)),
-            );
-            stmt.and_where(
-                Expr::col((Proj, Col::ItemId)).in_subquery(
-                    Query::select()
-                        .column(Col::ItemId)
-                        .from(PickedIds)
-                        .to_owned(),
-                ),
-            );
-            if let Some(tt) = proj_tag_type {
-                stmt.and_where(Expr::col((Proj, Col::Type)).eq(tt));
-            }
-            if let ResolvedOperand::LabelGrouping {
-                storage, pattern, ..
-            } = proj_operand
-            {
-                stmt.cond_where(build_label_grouping_match_cond(
-                    storage, pattern,
-                ));
-            }
-            stmt.group_by_col(Group);
-            wrap_with_item_id(src, stmt, proj_operand)
-        }
+        ResolvedOperand::Aggregation(agg) => build_arithmetic_nvalue_sql(
+            src,
+            proj_operand,
+            agg,
+            context,
+            Some(
+                Query::select()
+                    .column(Col::ItemId)
+                    .from(PickedIds)
+                    .to_owned(),
+            ),
+            true,
+            agg_ctx,
+            nest_ctx,
+        ),
         _ => build_nvalue_standalone_subquery(
             src,
             proj_operand,
@@ -1420,108 +1445,269 @@ fn build_nvalue_cte_inner(
 
 // ── Nest / Pivot SQL ───────────────────────────────────────────────────────
 
-/// 多キー Nest の Pivot CTE を構築します。
-/// Pivot CTE の stmt 初期化とキーループ処理を共通化するヘルパー。
-/// Calculation キーの式生成だけをクロージャで差し替え可能にする。
-/// 戻り値: (構築途中の stmt, type_filters)
-fn build_pivot_keys_into_stmt(
-    src: &Src,
-    keys: &[ResolvedOperand],
-    calc_expr_fn: impl Fn(
-        &crate::query::lens_resolver::ResolvedCalculationNode,
-    ) -> SimpleExpr,
-) -> (SelectStatement, std::collections::HashSet<String>) {
-    let mut stmt = Query::select();
-    stmt.column(Col::ItemId);
-    stmt.expr_as(CustomFunc::any_value(Expr::col(Col::Rank)), Col::Rank);
-    stmt.expr_as(
-        CustomFunc::any_value(Expr::col(Col::ItemKind)),
-        Col::ItemKind,
-    );
-    stmt.from(src);
+pub(super) fn nest_key_alias(index: usize) -> Alias {
+    Alias::new(format!("key{index}"))
+}
 
-    let mut type_filters = std::collections::HashSet::new();
+pub(super) struct NestPivot<'a> {
+    pub(super) stmt: SelectStatement,
+    pub(super) type_filters: std::collections::HashSet<String>,
+    keys: &'a [ResolvedOperand],
+    multi_valued: Vec<usize>,
+    label_nvalues: Vec<String>,
+}
 
-    let union_type = CustomFunc::representative_union_type();
-    for (i, key) in keys.iter().enumerate() {
-        match key {
-            ResolvedOperand::TagRef { storage, .. } => match storage {
-                StorageMapping::Basic { tag_type, column } => {
-                    type_filters.insert(tag_type.as_str().to_string());
-                    let case_expr = Expr::case(
-                        Expr::col(Col::Type).eq(tag_type.as_str()),
-                        Expr::col(*column),
-                    );
-                    let max_expr: SimpleExpr = Func::max(case_expr).into();
-                    stmt.expr_as(
-                        CustomFunc::as_representative(max_expr.clone()),
-                        Alias::new(&format!("key{}", i)),
-                    );
-                    stmt.and_having(max_expr.is_not_null());
-                }
-                StorageMapping::Fixed(col) => {
-                    let max_expr = Expr::col(*col).max();
-                    stmt.expr_as(
-                        CustomFunc::as_representative(max_expr.clone()),
-                        Alias::new(&format!("key{}", i)),
-                    );
-                    stmt.and_having(max_expr.is_not_null());
-                }
-                StorageMapping::Composite => {
-                    // Representative は既にリストなのでそのまま（または UNION[] キャスト）
-                    stmt.expr_as(
-                        Expr::cust(format!(
-                            "CAST(\"{}\" AS {}[])",
-                            sea_query::Iden::to_string(
-                                &crate::db::Pronoun::Representative
-                            ),
-                            union_type
-                        )),
-                        Alias::new(&format!("key{}", i)),
-                    );
-                    // NULLチェック
-                    stmt.and_having(
-                        Expr::col(crate::db::Pronoun::Representative)
-                            .is_not_null(),
-                    );
-                }
-            },
-            ResolvedOperand::Calculation(calc) => {
-                collect_tag_types_from_operand(&calc.left, &mut type_filters);
-                collect_tag_types_from_operand(&calc.right, &mut type_filters);
-                let calc_expr = calc_expr_fn(calc);
-                stmt.expr_as(
-                    CustomFunc::as_representative(calc_expr.clone()),
-                    Alias::new(&format!("key{}", i)),
-                );
-                stmt.and_having(calc_expr.is_not_null());
-            }
-            ResolvedOperand::LabelGrouping {
-                tag_type, storage, ..
-            } => {
-                let group_expr = build_label_grouping_expr(key);
-                let max_expr: SimpleExpr = match storage {
-                    StorageMapping::Basic { .. } => {
-                        type_filters.insert(tag_type.as_str().to_string());
-                        let case_expr = Expr::case(
+impl<'a> NestPivot<'a> {
+    pub(super) fn new(
+        src: &Src,
+        keys: &'a [ResolvedOperand],
+        calc_expr_fn: impl Fn(
+            &crate::query::lens_resolver::ResolvedCalculationNode,
+        ) -> SimpleExpr,
+    ) -> Self {
+        let mut stmt = Query::select();
+        stmt.column(Col::ItemId);
+        stmt.expr_as(CustomFunc::any_value(Expr::col(Col::Rank)), Col::Rank);
+        stmt.expr_as(
+            CustomFunc::any_value(Expr::col(Col::ItemKind)),
+            Col::ItemKind,
+        );
+        stmt.from(src);
+        stmt.group_by_col(Col::ItemId);
+
+        let mut type_filters = std::collections::HashSet::new();
+        let mut multi_valued = Vec::new();
+
+        for (i, key) in keys.iter().enumerate() {
+            let value: SimpleExpr = match key {
+                ResolvedOperand::TagRef { storage, .. } => match storage {
+                    StorageMapping::Basic { tag_type, column } => {
+                        type_filters.insert(tag_type.clone());
+                        Expr::case(
                             Expr::col(Col::Type).eq(tag_type.as_str()),
-                            group_expr,
-                        );
-                        Func::max(case_expr).into()
+                            Expr::col(*column),
+                        )
+                        .into()
                     }
-                    _ => Func::max(group_expr).into(),
-                };
-                stmt.expr_as(
-                    CustomFunc::as_representative(max_expr.clone()),
-                    Alias::new(&format!("key{}", i)),
-                );
-                stmt.and_having(max_expr.is_not_null());
-            }
-            _ => {}
+                    StorageMapping::Fixed(col) => Expr::col(*col).into(),
+                    StorageMapping::Composite => {
+                        stmt.expr_as(
+                            Expr::cust(format!(
+                                "CAST(\"{}\" AS {}[])",
+                                sea_query::Iden::to_string(
+                                    &Pronoun::Representative
+                                ),
+                                CustomFunc::representative_union_type()
+                            )),
+                            nest_key_alias(i),
+                        );
+                        stmt.and_having(
+                            Expr::col(Pronoun::Representative).is_not_null(),
+                        );
+                        continue;
+                    }
+                },
+                ResolvedOperand::LabelGrouping {
+                    tag_type, storage, ..
+                } => {
+                    let group_expr = build_label_grouping_expr(key);
+                    match storage {
+                        StorageMapping::Basic { .. } => {
+                            type_filters.insert(tag_type.as_str().to_string());
+                            Expr::case(
+                                Expr::col(Col::Type).eq(tag_type.as_str()),
+                                group_expr,
+                            )
+                            .into()
+                        }
+                        _ => group_expr,
+                    }
+                }
+                ResolvedOperand::Calculation(calc) => {
+                    collect_tag_types_from_operand(
+                        &calc.left,
+                        &mut type_filters,
+                    );
+                    collect_tag_types_from_operand(
+                        &calc.right,
+                        &mut type_filters,
+                    );
+                    let calc_expr = calc_expr_fn(calc);
+                    stmt.expr_as(
+                        CustomFunc::as_representative(calc_expr.clone()),
+                        nest_key_alias(i),
+                    );
+                    stmt.and_having(calc_expr.is_not_null());
+                    continue;
+                }
+                _ => continue,
+            };
+            stmt.expr_as(
+                CustomFunc::list_distinct_non_null(value),
+                nest_key_alias(i),
+            );
+            multi_valued.push(i);
+        }
+
+        Self {
+            stmt,
+            type_filters,
+            keys,
+            multi_valued,
+            label_nvalues: Vec::new(),
         }
     }
 
-    (stmt, type_filters)
+    pub(super) fn add_nvalue(
+        &mut self,
+        nvalue: &ResolvedOperand,
+        alias: &str,
+        agg_ctx: &AggregationContext,
+    ) {
+        let last = self.keys.len() - 1;
+        if self.keys[last] == *nvalue && self.multi_valued.contains(&last) {
+            self.label_nvalues.push(alias.to_string());
+            return;
+        }
+        let (value, value_count) = build_item_nvalue_exprs(nvalue, agg_ctx);
+        self.stmt.expr_as(value, Alias::new(alias));
+        if let Some(value_count) = value_count {
+            self.stmt.expr_as(value_count, value_count_alias(alias));
+        }
+    }
+
+    /// 同じ SELECT に並べた unnest は組み合わせにならず横に並ぶため、1 キーずつ重ねる。
+    pub(super) fn into_rows(self) -> SelectStatement {
+        let last = self.keys.len() - 1;
+        self.multi_valued.iter().fold(self.stmt, |inner, &i| {
+            let label = CustomFunc::unnest(Expr::col(nest_key_alias(i)));
+            let mut rows = Query::select();
+            rows.expr(CustomFunc::star_replace(
+                nest_key_alias(i),
+                CustomFunc::as_representative(label.clone()),
+            ))
+            .from_subquery(inner, Sub);
+            if i == last {
+                for alias in &self.label_nvalues {
+                    rows.expr_as(
+                        comparable_label(&self.keys[last], label.clone()),
+                        Alias::new(alias.as_str()),
+                    );
+                }
+            }
+            rows
+        })
+    }
+}
+
+fn comparable_label(key: &ResolvedOperand, label: SimpleExpr) -> SimpleExpr {
+    let is_numeric_tag = matches!(
+        key,
+        ResolvedOperand::TagRef {
+            storage: StorageMapping::Basic { .. },
+            ..
+        }
+    ) && !key.is_string_type();
+    if is_numeric_tag {
+        CustomFunc::try_cast_double(label)
+    } else {
+        label
+    }
+}
+
+fn value_count_alias(alias: &str) -> Alias {
+    Alias::new(format!("{alias}_count"))
+}
+
+/// item 1 件の中で畳んだ nvalue と、`avg` のときだけ値の個数を返す。
+/// `group_nvalue_expr` がこれを group ごとに畳み直す。
+fn build_item_nvalue_exprs(
+    nvalue: &ResolvedOperand,
+    agg_ctx: &AggregationContext,
+) -> (SimpleExpr, Option<SimpleExpr>) {
+    let whole_item = build_agg_operand_eav_expr(nvalue, agg_ctx);
+    let ResolvedOperand::Aggregation(ResolvedAggregationNode::Arithmetic {
+        op,
+        inner,
+    }) = nvalue
+    else {
+        return (whole_item, None);
+    };
+    let is_avg = matches!(op, ArithmeticAggOp::Avg);
+    let (_, cond, operand) = inner.extract_agg_parts();
+    let row_operand = operand.filter(|operand| !operand.is_string_type());
+    let Some((operand, tag_type)) =
+        row_operand.and_then(|operand| Some((operand, row_tag_type(operand)?)))
+    else {
+        let value_count = is_avg.then(|| {
+            Expr::case(whole_item.clone().is_not_null(), Expr::val(1)).into()
+        });
+        return (whole_item, value_count);
+    };
+
+    let row_value = CustomFunc::try_cast_double(
+        build_resolved_operand_expr_for_arithmetic(operand, agg_ctx),
+    );
+    let row_value: SimpleExpr = match tag_type {
+        Some(tag_type) => {
+            Expr::case(Expr::col(Col::Type).eq(tag_type), row_value).into()
+        }
+        None => row_value,
+    };
+    let in_scope = |aggregate: SimpleExpr| -> SimpleExpr {
+        if cond.is_none() {
+            return aggregate;
+        }
+        let inner_ptr = inner.as_ref() as *const ResolvedNode as usize;
+        let picked = wrap_to_item_ids(
+            agg_ctx
+                .agg_filters
+                .get(&inner_ptr)
+                .expect("filter SQL must be pre-computed")
+                .clone(),
+        );
+        Expr::case(Expr::col(Col::ItemId).in_subquery(picked), aggregate).into()
+    };
+    let value = match op {
+        ArithmeticAggOp::Sum | ArithmeticAggOp::Avg => {
+            CustomFunc::sum_distinct(row_value.clone())
+        }
+        ArithmeticAggOp::Max => Func::max(row_value.clone()).into(),
+        ArithmeticAggOp::Min => Func::min(row_value.clone()).into(),
+    };
+    let value_count =
+        is_avg.then(|| in_scope(Expr::expr(row_value).count_distinct().into()));
+    (in_scope(value), value_count)
+}
+
+/// `NestPivot::add_nvalue` が item ごとに畳んだ値を、group ごとの集約値にまとめる。
+pub(super) fn group_nvalue_expr(
+    nvalue: &ResolvedOperand,
+    alias: &str,
+    over_group: impl Fn(SimpleExpr) -> SimpleExpr,
+) -> SimpleExpr {
+    let value = Expr::col(Alias::new(alias));
+    match nvalue {
+        ResolvedOperand::Aggregation(ResolvedAggregationNode::Count(_)) => {
+            over_group(Func::sum(value).into())
+        }
+        ResolvedOperand::Aggregation(ResolvedAggregationNode::Arithmetic {
+            op,
+            ..
+        }) => match op {
+            ArithmeticAggOp::Sum => over_group(Func::sum(value).into()),
+            ArithmeticAggOp::Avg => {
+                let total = over_group(Func::sum(value).into());
+                let value_count = over_group(
+                    Func::sum(Expr::col(value_count_alias(alias))).into(),
+                );
+                Expr::expr(total).binary(BinOper::Div, value_count)
+            }
+            ArithmeticAggOp::Max => over_group(Func::max(value).into()),
+            ArithmeticAggOp::Min => over_group(Func::min(value).into()),
+        },
+        _ => over_group(Func::max(value).into()),
+    }
 }
 
 /// 集約あり多キー Nest 用の Pivot CTE を構築します。
@@ -1531,20 +1717,19 @@ pub(super) fn build_nest_pivot_cte(
     nvalue: Option<&ResolvedOperand>,
     agg_ctx: &AggregationContext,
 ) -> SelectStatement {
-    let (mut stmt, type_filters) =
-        build_pivot_keys_into_stmt(src, keys, |calc| {
-            build_agg_calc_eav_expr(calc, agg_ctx)
-        });
+    let mut pivot = NestPivot::new(src, keys, |calc| {
+        build_agg_calc_eav_expr(calc, agg_ctx)
+    });
 
     if let Some(nv) = nvalue {
-        let nv_expr = build_agg_operand_eav_expr(nv, agg_ctx);
-        stmt.expr_as(nv_expr, Nvalue);
-    } else if !type_filters.is_empty() {
-        stmt.and_where(Expr::col(Col::Type).is_in(type_filters));
+        pivot.add_nvalue(nv, &Iden::to_string(&Nvalue), agg_ctx);
+    } else if !pivot.type_filters.is_empty() {
+        pivot
+            .stmt
+            .and_where(Expr::col(Col::Type).is_in(pivot.type_filters.clone()));
     }
 
-    stmt.group_by_col(Col::ItemId);
-    stmt
+    pivot.into_rows()
 }
 
 /// 集約なし多キー Nest 用の Pivot CTE を構築します。
@@ -1553,17 +1738,13 @@ pub(super) fn build_nest_pivot_cte_no_agg(
     src: &Src,
     keys: &[ResolvedOperand],
 ) -> SelectStatement {
-    let (mut stmt, type_filters) =
-        build_pivot_keys_into_stmt(src, keys, |calc| {
-            build_calculation_eav_expr(calc)
-        });
-
-    if !type_filters.is_empty() {
-        stmt.and_where(Expr::col(Col::Type).is_in(type_filters));
+    let mut pivot = NestPivot::new(src, keys, build_calculation_eav_expr);
+    if !pivot.type_filters.is_empty() {
+        pivot
+            .stmt
+            .and_where(Expr::col(Col::Type).is_in(pivot.type_filters.clone()));
     }
-
-    stmt.group_by_col(Col::ItemId);
-    stmt
+    pivot.into_rows()
 }
 
 /// 多キー Nest の nvalue Pivot 集計 SQL を構築します。
@@ -1587,15 +1768,17 @@ pub(super) fn build_nvalue_pivot_aggregate_sql(
         stmt.column(Alias::new(&format!("key{}", i)));
     }
 
-    let is_string = nvalue.is_string_type();
     let nval_expr = match nvalue {
         ResolvedOperand::Aggregation(ResolvedAggregationNode::Count(_)) => {
             Expr::col(Nvalue).count().into()
         }
+        ResolvedOperand::Aggregation(agg) if !agg.is_string_type() => {
+            group_nvalue_expr(nvalue, &Iden::to_string(&Nvalue), |expr| expr)
+        }
         ResolvedOperand::Aggregation(ResolvedAggregationNode::Arithmetic {
             op,
             ..
-        }) => apply_arithmetic_agg(op, Expr::col(Nvalue).into(), is_string),
+        }) => apply_arithmetic_agg(op, Expr::col(Nvalue).into(), true),
         _ => CustomFunc::any_value(Expr::col(Nvalue)).into(),
     };
 

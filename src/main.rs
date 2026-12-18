@@ -26,7 +26,7 @@ use ttfm::cli::format::{
 use ttfm::cli::progress::MultiStageProgressView;
 use ttfm::config::Config;
 use ttfm::db::Store;
-use ttfm::edit::{edit, replace, QueryType};
+use ttfm::edit::{decal, edit, replace, QueryType};
 use ttfm::safe_println;
 use ttfm::tag::TagRegistry;
 
@@ -386,8 +386,24 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 safe_println!("{}", format_replace_result(&resp));
             }
-            Commands::Decal { from: _, to: _ } => {
-                return Err("decal は未実装です".into());
+            Commands::Decal {
+                from,
+                type_query,
+                to,
+            } => {
+                let mut stdout = std::io::stdout();
+                let resp = decal(
+                    &store,
+                    &registry,
+                    from,
+                    type_query,
+                    to,
+                    write_opts,
+                    &mut ColorWarningSink {
+                        writer: &mut stdout,
+                    },
+                )?;
+                safe_println!("{}", format_tag_result(&resp));
             }
             Commands::Clear { .. } => unreachable!("Handled early"),
             Commands::Complete { .. } => unreachable!("Handled early"),

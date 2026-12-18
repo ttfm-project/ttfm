@@ -23,7 +23,7 @@
 //! 逆引き・表示は `Origin::within` / `Origin::short` / `Origin::block_lo` を直接使う。
 
 use crate::db::{Col, DuckDbFunc, Store, TargetTable, Tbl};
-use crate::types::Origin;
+use crate::types::{Origin, SType};
 use crate::util;
 use anyhow::{bail, Result};
 use sea_query::{Expr, Func, PostgresQueryBuilder, Query};
@@ -53,17 +53,42 @@ pub fn parse(s: &str) -> Result<i64> {
         .map_err(|_| anyhow::anyhow!("invalid item_id: {s}"))
 }
 
-/// origin の区画を採番ソースとして読む (TargetTable, 別名) の組。
-fn source_tables(origin: Origin) -> &'static [(TargetTable, Tbl)] {
+struct IdSource {
+    target: TargetTable,
+    alias: Tbl,
+    column: Col,
+    tag_type: Option<SType>,
+}
+
+const fn item_ids(target: TargetTable, alias: Tbl) -> IdSource {
+    IdSource {
+        target,
+        alias,
+        column: Col::ItemId,
+        tag_type: None,
+    }
+}
+
+static FILE_SOURCES: [IdSource; 4] = [
+    item_ids(TargetTable::FileReferences, Tbl::FileReferences),
+    item_ids(TargetTable::RemovedFiles, Tbl::RemovedFiles),
+    item_ids(TargetTable::UserTags, Tbl::UserTags),
+    IdSource {
+        target: TargetTable::UserTags,
+        alias: Tbl::UserTags,
+        column: Col::LabelInt,
+        tag_type: Some(SType::Filelink),
+    },
+];
+
+static REFERENCE_SOURCES: [IdSource; 1] =
+    [item_ids(TargetTable::ItemReferences, Tbl::ItemReferences)];
+
+/// origin の区画を採番ソースとして読む列の組。
+fn source_tables(origin: Origin) -> &'static [IdSource] {
     match origin {
-        Origin::File => &[
-            (TargetTable::FileReferences, Tbl::FileReferences),
-            (TargetTable::RemovedFiles, Tbl::RemovedFiles),
-            (TargetTable::UserTags, Tbl::UserTags),
-        ],
-        Origin::Builtin | Origin::User | Origin::Plugin => {
-            &[(TargetTable::ItemReferences, Tbl::ItemReferences)]
-        }
+        Origin::File => &FILE_SOURCES,
+        Origin::Builtin | Origin::User | Origin::Plugin => &REFERENCE_SOURCES,
     }
 }
 
@@ -73,20 +98,23 @@ fn max_in_block(store: &Store, origin: Origin) -> Result<i64> {
     let lo = origin.block_lo();
     let hi = origin.block_hi();
     let mut max = lo - 1;
-    for (target, alias) in source_tables(origin) {
-        let path = store.path_for_target(*target);
+    for source in source_tables(origin) {
+        let path = store.path_for_target(source.target);
         if !path.exists() {
             continue;
         }
         let path_str = path.to_string_lossy();
         let sql = Query::select()
             .expr(Func::cust(DuckDbFunc::Coalesce).args([
-                Expr::col(Col::ItemId).max().into(),
+                Expr::col(source.column).max().into(),
                 Expr::val(lo - 1).into(),
             ]))
-            .from_subquery(util::parquet_query(&path_str), *alias)
-            .and_where(Expr::col(Col::ItemId).gte(lo))
-            .and_where(Expr::col(Col::ItemId).lt(hi))
+            .from_subquery(util::parquet_query(&path_str), source.alias)
+            .and_where(Expr::col(source.column).gte(lo))
+            .and_where(Expr::col(source.column).lt(hi))
+            .and_where_option(
+                source.tag_type.map(|t| Expr::col(Col::Type).eq(t.as_str())),
+            )
             .to_string(PostgresQueryBuilder);
         let m: i64 = store.conn.query_row(&sql, [], |r| r.get(0))?;
         max = max.max(m);

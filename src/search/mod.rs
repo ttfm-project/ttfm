@@ -24,7 +24,7 @@ pub use eval::*;
 use crate::db::Store;
 use crate::response::SearchResponse;
 use crate::tag::TagRegistry;
-use crate::types::TagType;
+use crate::types::{ItemId, TagType};
 use anyhow::Result;
 
 /// 検索オプションを制御する構造体。
@@ -82,6 +82,10 @@ fn resolve_seed(seed: crate::types::Seed, cid: Option<&str>) -> u64 {
     }
 }
 
+pub(crate) fn result_cache(store: &Store) -> CacheManager {
+    CacheManager::new(store.db_dir.join("cache"), CACHE_MAX_BYTES)
+}
+
 /// クエリ文字列を使用してインデックスを検索します。
 pub fn search(
     store: &Store,
@@ -121,7 +125,7 @@ pub fn search(
     }
 
     // ここから先はキャッシュ有効が確定。CacheManager は必ず生成する。
-    let cache = CacheManager::new(store.db_dir.join("cache"), CACHE_MAX_BYTES);
+    let cache = result_cache(store);
     let seed_cid = (random && options.seed == crate::types::Seed::Default)
         .then(|| {
             options
@@ -179,6 +183,13 @@ pub fn search(
         SearchResponse::from_results(results, cid, has_more, n, offset, query);
     response.seed = used_seed;
     Ok(response)
+}
+
+pub fn item_ids_query(ids: impl IntoIterator<Item = ItemId>) -> String {
+    ids.into_iter()
+        .map(|id| format!("item_id:{id}"))
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// クエリ文字列を使用してインデックスを検索します。警告は破棄します。

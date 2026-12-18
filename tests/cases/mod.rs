@@ -16,7 +16,10 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::path::Path;
-use ttfm::response::SearchResponse;
+use ttfm::edit::{EditResponse, QueryType, WriteOptions};
+use ttfm::response::{Item, SearchResponse};
+use ttfm::tag::TagRegistry;
+use ttfm::Store;
 
 #[cfg(unix)]
 pub fn raise_fd_limit() {
@@ -84,6 +87,13 @@ pub(super) struct SharedFixture {
     pub root: tempfile::TempDir,
     pub store: std::sync::Mutex<ttfm::db::Store>,
     pub registry: ttfm::tag::TagRegistry,
+}
+
+impl SharedFixture {
+    pub fn connect(&self) -> (ttfm::db::Store, &ttfm::tag::TagRegistry) {
+        let store = self.store.lock().unwrap().try_clone().unwrap();
+        (store, &self.registry)
+    }
 }
 
 // ──────────────────────────────────────────────
@@ -509,11 +519,13 @@ mod test_chain_comparison;
 pub mod test_computation_fetching;
 pub mod test_confirm;
 pub mod test_date_regression;
+pub mod test_decal;
 pub mod test_definition_short_bench;
 pub mod test_discrepancy;
 pub mod test_edit;
 pub mod test_errors;
 pub mod test_eval;
+pub mod test_filelink;
 pub mod test_fs_operate;
 pub mod test_glob_values;
 pub mod test_installer;
@@ -524,6 +536,7 @@ pub mod test_label_calc;
 pub mod test_literal_ops;
 pub mod test_multi_stage_indexing_progress;
 pub mod test_nest;
+pub mod test_new_item;
 pub mod test_null_propagation;
 pub mod test_optimize_sql;
 pub mod test_order_and_random;
@@ -550,3 +563,61 @@ pub mod verify_search;
 pub mod verify_search_all;
 pub mod wasm_plugin_test;
 pub mod write_engine;
+
+pub(super) fn run_tag(
+    store: &Store,
+    registry: &TagRegistry,
+    q: &str,
+    e: &str,
+    options: WriteOptions,
+) -> anyhow::Result<EditResponse> {
+    ttfm::edit::edit(
+        store,
+        registry,
+        q,
+        Some(e),
+        QueryType::Tag,
+        None,
+        options,
+        &mut Vec::new(),
+    )
+}
+
+pub(super) fn tag(
+    store: &Store,
+    registry: &TagRegistry,
+    q: &str,
+    e: &str,
+) -> anyhow::Result<EditResponse> {
+    run_tag(store, registry, q, e, WriteOptions::noconfirm())
+}
+
+pub(super) fn untag(
+    store: &Store,
+    registry: &TagRegistry,
+    q: &str,
+    e: &str,
+) -> anyhow::Result<EditResponse> {
+    ttfm::edit::edit(
+        store,
+        registry,
+        q,
+        Some(e),
+        QueryType::Untag,
+        None,
+        WriteOptions::noconfirm(),
+        &mut Vec::new(),
+    )
+}
+
+pub(super) fn one(store: &Store, registry: &TagRegistry, q: &str) -> Item {
+    let mut items = find(store, registry, q);
+    assert_eq!(items.len(), 1, "{q}");
+    items.remove(0)
+}
+
+pub(super) fn values(item: &Item, tag_type: &str) -> Vec<String> {
+    let mut v = item.get_all_values(tag_type);
+    v.sort();
+    v
+}

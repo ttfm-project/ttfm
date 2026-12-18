@@ -87,7 +87,7 @@ pub(crate) fn run_triage(
     (results, dir_changed_results).to_ok()
 }
 
-fn allocate_file_ids(
+pub(crate) fn allocate_file_ids(
     store: &Store,
     count: usize,
     reserved_max_itemfile_id: Option<i64>,

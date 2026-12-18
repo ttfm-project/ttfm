@@ -1,5 +1,5 @@
 use crate::db::{Col, Store, TargetTable, Tbl};
-use crate::edit::modify::ResolvedNode;
+use crate::edit::modify::{self, ResolvedNode};
 use crate::edit::QueryType;
 use crate::indexing::indexer::top_level;
 use crate::itemfile::{
@@ -11,13 +11,18 @@ use crate::itemfile::{
 use crate::query::error::{Warning, WarningSink};
 use crate::response::Item;
 use crate::tag::{EditStrategy, FileAttr, TagRegistry};
-use crate::types::{ItemId, Label, PathComponents, SType, TagType};
+use crate::types::{
+    ItemId, ItemKind, Label, PathComponents, SType, TagType, TypedTag,
+};
 use crate::util::parquet_query;
 use anyhow::{anyhow, bail, Context, Result};
 use path_slash::PathExt as _;
 use sea_query::{Expr, PostgresQueryBuilder, Query};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt::{self, Formatter};
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 pub fn path_components(
@@ -98,6 +103,46 @@ pub struct FsDelete {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateSource {
+    Content(String),
+    Copy(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsCreate {
+    pub item: ItemId,
+    pub source: CreateSource,
+    pub to: PathBuf,
+    pub slot: Option<i64>,
+    pub members: Vec<(PathBuf, ItemId)>,
+    pub carried: Vec<TypedTag>,
+    pub(super) index_dir: PathBuf,
+}
+
+impl FsCreate {
+    pub fn entries(&self) -> impl Iterator<Item = (ItemId, PathBuf)> + '_ {
+        std::iter::once((self.item, self.to.clone())).chain(
+            self.members
+                .iter()
+                .map(|(rel, id)| (*id, self.to.join(rel))),
+        )
+    }
+}
+
+pub enum Place {
+    Path(PathBuf),
+    Itemfile(String),
+}
+
+pub struct CreateRequest {
+    pub item: ItemId,
+    pub source: CreateSource,
+    pub place: Place,
+    pub members: Vec<(PathBuf, ItemId)>,
+    pub carried: Vec<TypedTag>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FsHouse {
     pub item: ItemId,
     pub real_path: PathBuf,
@@ -141,6 +186,7 @@ pub struct NonEmptyDirPlan {
 #[derive(Default)]
 pub struct FsPlan {
     pub moves: Vec<FsMove>,
+    pub creates: Vec<FsCreate>,
     pub attrs: Vec<FsAttr>,
     pub deletes: Vec<FsDelete>,
     pub houses: Vec<FsHouse>,
@@ -155,6 +201,7 @@ pub struct FsPlan {
 impl FsPlan {
     pub fn merge(mut self, other: FsPlan) -> FsPlan {
         self.moves.extend(other.moves);
+        self.creates.extend(other.creates);
         self.attrs.extend(other.attrs);
         self.deletes.extend(other.deletes);
         self.houses.extend(other.houses);
@@ -217,6 +264,8 @@ pub struct AttrSet {
 #[derive(Default, Debug)]
 pub struct FsOutcome {
     pub moved: Vec<Moved>,
+    pub created: Vec<FsCreate>,
+    pub new_ids: HashMap<ItemId, ItemId>,
     pub attrs_set: Vec<AttrSet>,
     pub deleted: Vec<FsDelete>,
     pub housed: Vec<FsHouse>,
@@ -225,11 +274,15 @@ pub struct FsOutcome {
 
 impl FsOutcome {
     pub fn target_of(&self, item: &ItemId) -> Option<&PathBuf> {
-        self.moved.iter().find(|m| &m.item == item).map(|m| &m.to)
+        let moved = self.moved.iter().find(|m| &m.item == item).map(|m| &m.to);
+        moved.or_else(|| {
+            self.created.iter().find(|c| &c.item == item).map(|c| &c.to)
+        })
     }
 
     pub fn count(&self) -> usize {
         self.moved.len()
+            + self.created.len()
             + self.attrs_set.len()
             + self.deleted.len()
             + self.housed.len()
@@ -243,6 +296,7 @@ impl FsOutcome {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FsIssue {
+    NotANote(ItemId),
     SourceMissing(ItemId, PathBuf),
     ChainedMove(ItemId, PathBuf),
     TargetInsideSource(ItemId, PathBuf, PathBuf),
@@ -275,8 +329,12 @@ impl fmt::Display for FsIssue {
                 write!(f, "{i}: has several paths: {}", list.join(", "))
             }
             Self::NoLocation(i) => write!(f, "{i}: has no file to act on"),
-            Self::CreateUnsupported(i) => {
-                write!(f, "{i}: creating a file is not implemented yet")
+            Self::CreateUnsupported(i) => write!(
+                f,
+                "{i}: has no file, and only a full 'path:' can create one"
+            ),
+            Self::NotANote(i) => {
+                write!(f, "{i}: only a note can be given a file by 'path:'")
             }
             Self::DirectoryNotEmpty(i, p) => {
                 write!(f, "{i}: directory {p:?} is not empty")
@@ -341,7 +399,7 @@ fn is_real_dir(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn is_non_symlink(p: &Path) -> bool {
+pub(super) fn is_non_symlink(p: &Path) -> bool {
     std::fs::symlink_metadata(p)
         .map(|m| !m.file_type().is_symlink())
         .unwrap_or(false)
@@ -687,12 +745,14 @@ fn sort_paths_bottom_up(paths: &mut [PathBuf]) {
     });
 }
 
-struct DiskEntry {
-    path: PathBuf,
-    is_real_dir: bool,
+pub(super) struct DiskEntry {
+    pub path: PathBuf,
+    pub is_real_dir: bool,
 }
 
-fn collect_dir_disk_entries(dir_path: &Path) -> Result<Vec<DiskEntry>> {
+pub(super) fn collect_dir_disk_entries(
+    dir_path: &Path,
+) -> Result<Vec<DiskEntry>> {
     let mut entries = Vec::new();
     for entry in walkdir::WalkDir::new(dir_path).min_depth(1) {
         let entry =
@@ -1041,6 +1101,202 @@ fn plan_itemfile_tag(
     Ok(())
 }
 
+fn check_source(
+    plan: &mut FsPlan,
+    store: &Store,
+    registered_villas: &[PathBuf],
+    req: &CreateRequest,
+    to: &Path,
+) -> Result<bool> {
+    let CreateSource::Copy(from) = &req.source else {
+        return Ok(true);
+    };
+    if !from.exists() {
+        plan.issues
+            .push(FsIssue::SourceMissing(req.item, from.clone()));
+        return Ok(false);
+    }
+    if from.is_dir() {
+        reject_managed_contents(store, registered_villas, from)?;
+        let (source, target) =
+            (from.canonicalize()?, canonicalize_lenient(to)?);
+        if target != source && target.starts_with(&source) {
+            plan.issues.push(FsIssue::TargetInsideSource(
+                req.item,
+                from.clone(),
+                to.to_path_buf(),
+            ));
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn place_at_path(
+    plan: &mut FsPlan,
+    store: &Store,
+    registered_villas: &[PathBuf],
+    req: CreateRequest,
+    to: PathBuf,
+) -> Result<()> {
+    if !to.is_absolute() {
+        bail!(
+            "cannot create a file at relative path {to:?}; specify a full path"
+        );
+    }
+    if to.to_string_lossy().ends_with('/') || to.file_name().is_none() {
+        bail!("{to:?} does not name a file");
+    }
+    if !check_source(plan, store, registered_villas, &req, &to)? {
+        return Ok(());
+    }
+    let Some(index_dir) = check_destination(
+        &mut plan.issues,
+        store,
+        registered_villas,
+        req.item,
+        &to,
+    )?
+    else {
+        return Ok(());
+    };
+    plan.creates.push(FsCreate {
+        item: req.item,
+        source: req.source,
+        to,
+        slot: None,
+        members: req.members,
+        carried: req.carried,
+        index_dir,
+    });
+    Ok(())
+}
+
+fn place_in_itemfile(
+    plan: &mut FsPlan,
+    store: &Store,
+    registered_villas: &[PathBuf],
+    req: CreateRequest,
+    filename: String,
+    id: i64,
+) -> Result<()> {
+    if Path::new(&filename).file_name() != Some(OsStr::new(&filename)) {
+        bail!("{filename:?} cannot be the filename of an itemfile");
+    }
+    let slot_dir = store
+        .itemfile_dir()
+        .join(crate::itemfile::itemfile_dir_name(id));
+    let to = slot_dir.join(filename);
+    if !check_source(plan, store, registered_villas, &req, &to)? {
+        return Ok(());
+    }
+    ensure_itemfile_dest_vacant(plan, &slot_dir, id)?;
+    plan.creates.push(FsCreate {
+        item: req.item,
+        source: req.source,
+        to,
+        slot: Some(id),
+        members: vec![],
+        carried: req.carried,
+        index_dir: slot_dir,
+    });
+    Ok(())
+}
+
+fn next_itemfile_ids(
+    store: &Store,
+    registered_villas: &[PathBuf],
+    count: usize,
+) -> Result<Vec<i64>> {
+    let on_disk = crate::itemfile::scan_accessible_itemfiles(
+        &store.itemfile_dir(),
+        registered_villas,
+        &store.db_created_hash()?,
+    )?;
+    crate::indexing::triage::allocate_file_ids(
+        store,
+        count,
+        on_disk.items.iter().map(|(id, _)| *id).max(),
+    )
+}
+
+pub fn plan_creates(
+    store: &Store,
+    registry: &TagRegistry,
+    requests: Vec<CreateRequest>,
+) -> Result<FsPlan> {
+    let registered_villas = store.try_villa_paths()?;
+    let slots = requests
+        .iter()
+        .filter(|r| matches!(r.place, Place::Itemfile(_)))
+        .count();
+    let mut ids =
+        next_itemfile_ids(store, &registered_villas, slots)?.into_iter();
+    let mut plan = FsPlan::default();
+    for mut req in requests {
+        match std::mem::replace(&mut req.place, Place::Itemfile(String::new()))
+        {
+            Place::Path(to) => {
+                place_at_path(&mut plan, store, &registered_villas, req, to)?
+            }
+            Place::Itemfile(name) => place_in_itemfile(
+                &mut plan,
+                store,
+                &registered_villas,
+                req,
+                name,
+                ids.next().unwrap(),
+            )?,
+        }
+    }
+    check_free_space(&mut plan)?;
+    mark_outside_index(store, registry, &mut plan)?;
+    Ok(plan)
+}
+
+fn plan_note_file(
+    plan: &mut FsPlan,
+    store: &Store,
+    registry: &TagRegistry,
+    item: &Item,
+    nodes: &[ResolvedNode],
+    registered_villas: &[PathBuf],
+) -> Result<()> {
+    let Some(node) = nodes
+        .iter()
+        .find(|n| n.tag_type == TagType::Base(SType::Path))
+    else {
+        plan.issues.push(FsIssue::CreateUnsupported(item.id));
+        return Ok(());
+    };
+    if item.item_kind != ItemKind::Note {
+        plan.issues.push(FsIssue::NotANote(item.id));
+        return Ok(());
+    }
+    let to = PathBuf::from(label_of(node)?.as_str());
+    for n in nodes
+        .iter()
+        .filter(|n| n.strategy == EditStrategy::SetFileAttr)
+    {
+        plan.attrs.push(FsAttr {
+            item: item.id,
+            from: to.clone(),
+            attr: file_attr_of(&n.tag_type, &label_of(n)?, registry)?,
+            is_itemfile: false,
+        });
+    }
+    let req = CreateRequest {
+        item: item.id,
+        source: CreateSource::Content(
+            item.get_tag_value("content").unwrap_or_default(),
+        ),
+        place: Place::Path(to.clone()),
+        members: vec![],
+        carried: modify::carried_tags(item, registry).cloned().collect(),
+    };
+    place_at_path(plan, store, registered_villas, req, to)
+}
+
 fn plan_regular_tag(
     plan: &mut FsPlan,
     store: &Store,
@@ -1081,8 +1337,14 @@ fn plan_regular_tag(
     }
     let from = match paths.as_slice() {
         [] if writes_path(nodes) => {
-            plan.issues.push(FsIssue::CreateUnsupported(item.id));
-            return Ok(());
+            return plan_note_file(
+                plan,
+                store,
+                registry,
+                item,
+                nodes,
+                registered_villas,
+            );
         }
         [] => {
             plan.issues.push(FsIssue::NoLocation(item.id));
@@ -1270,6 +1532,48 @@ fn plan_untag_item_id(
     Ok(())
 }
 
+fn check_destination(
+    issues: &mut Vec<FsIssue>,
+    store: &Store,
+    registered_villas: &[PathBuf],
+    item: ItemId,
+    to: &Path,
+) -> Result<Option<PathBuf>> {
+    if is_managed_excluded_path(
+        to,
+        &store.db_dir,
+        &store.itemfile_dir(),
+        registered_villas,
+        &store.villa_dir_name(),
+    ) {
+        bail!("cannot put a file into TTFM managed directory: {to:?}");
+    }
+    let parent = to.parent().unwrap_or(Path::new(""));
+    if parent.exists() && !writable(parent) {
+        issues.push(FsIssue::TargetNotWritable(item, to.to_path_buf()));
+        return Ok(None);
+    }
+    Ok(Some(canonical_index_dir(to)?))
+}
+
+fn reject_managed_contents(
+    store: &Store,
+    registered_villas: &[PathBuf],
+    dir: &Path,
+) -> Result<()> {
+    if contains_managed_dir(
+        dir,
+        &store.db_dir,
+        &store.itemfile_dir(),
+        registered_villas,
+    ) {
+        bail!(
+            "cannot move or copy a directory containing TTFM managed directory: {dir:?}"
+        );
+    }
+    Ok(())
+}
+
 fn checked_move(
     issues: &mut Vec<FsIssue>,
     store: &Store,
@@ -1286,36 +1590,16 @@ fn checked_move(
     if to == from {
         return Ok(None);
     }
-    if is_managed_excluded_path(
-        &to,
-        &store.db_dir,
-        &store.itemfile_dir(),
-        registered_villas,
-        &store.villa_dir_name(),
-    ) {
-        bail!("cannot move file into TTFM managed directory: {:?}", to);
+    if !is_itemfile_restore && from.is_dir() {
+        reject_managed_contents(store, registered_villas, &from)?;
     }
-    if !is_itemfile_restore
-        && from.is_dir()
-        && contains_managed_dir(
-            &from,
-            &store.db_dir,
-            &store.itemfile_dir(),
-            registered_villas,
-        )
-    {
-        bail!(
-            "cannot move directory containing TTFM managed directory: {:?}",
-            from
-        );
-    }
-    let parent = to.parent().unwrap_or(Path::new(""));
-    if parent.exists() && !writable(parent) {
-        issues.push(FsIssue::TargetNotWritable(item, to));
+    let Some(index_dir) =
+        check_destination(issues, store, registered_villas, item, &to)?
+    else {
         return Ok(None);
-    }
+    };
+    let parent = to.parent().unwrap_or(Path::new(""));
     let crossed = device_of(&from)? != device_of(existing_parent(parent))?;
-    let index_dir = canonical_index_dir(&to)?;
     Ok(Some(FsMove {
         item,
         from,
@@ -1377,29 +1661,39 @@ fn classify_targets(plan: &mut FsPlan) {
     plan.issues.extend(verdicts.into_iter().flatten());
 }
 
-fn bytes_per_target_dir(plan: &FsPlan) -> Result<Vec<(PathBuf, u64)>> {
-    let mut totals: Vec<(PathBuf, u64)> = vec![];
-    for m in &plan.moves {
-        if !m.crossed {
-            continue;
-        }
-        let dir = existing_parent(&m.to).to_path_buf();
-        let size = std::fs::metadata(&m.from)?.len();
-        match totals.iter_mut().find(|(d, _)| *d == dir) {
-            Some((_, n)) => *n += size,
-            None => totals.push((dir, size)),
+fn add_total(totals: &mut Vec<(PathBuf, u64)>, dir: &Path, size: u64) {
+    match totals.iter_mut().find(|(d, _)| d == dir) {
+        Some((_, n)) => *n += size,
+        None => totals.push((dir.to_path_buf(), size)),
+    }
+}
+
+fn tree_size(path: &Path) -> Result<u64> {
+    let mut total = 0;
+    for entry in walkdir::WalkDir::new(path) {
+        let entry = entry?;
+        if entry.file_type().is_file() {
+            total += entry.metadata()?.len();
         }
     }
-    for h in &plan.houses {
-        if !h.crossed {
-            continue;
-        }
-        let dir = existing_parent(&h.itemfile_path).to_path_buf();
+    Ok(total)
+}
+
+fn bytes_per_target_dir(plan: &FsPlan) -> Result<Vec<(PathBuf, u64)>> {
+    let mut totals: Vec<(PathBuf, u64)> = vec![];
+    for m in plan.moves.iter().filter(|m| m.crossed) {
+        let size = std::fs::metadata(&m.from)?.len();
+        add_total(&mut totals, existing_parent(&m.to), size);
+    }
+    for h in plan.houses.iter().filter(|h| h.crossed) {
         let size = std::fs::metadata(&h.real_path)?.len();
-        match totals.iter_mut().find(|(d, _)| *d == dir) {
-            Some((_, n)) => *n += size,
-            None => totals.push((dir, size)),
-        }
+        add_total(&mut totals, existing_parent(&h.itemfile_path), size);
+    }
+    for c in &plan.creates {
+        let CreateSource::Copy(from) = &c.source else {
+            continue;
+        };
+        add_total(&mut totals, existing_parent(&c.to), tree_size(from)?);
     }
     Ok(totals)
 }
@@ -1413,34 +1707,67 @@ pub(super) fn check_free_space(plan: &mut FsPlan) -> Result<()> {
     Ok(())
 }
 
-fn copy_and_delete(from: &Path, to: &Path) -> Result<()> {
+#[derive(Clone, Copy)]
+enum CopiedMtime {
+    Keep,
+    Now,
+}
+
+fn copy_file(from: &Path, to: &Path, mtime: CopiedMtime) -> Result<()> {
+    let meta = std::fs::metadata(from)?;
+    std::fs::copy(from, to)?;
+    let time = match mtime {
+        CopiedMtime::Keep => {
+            filetime::FileTime::from_last_modification_time(&meta)
+        }
+        CopiedMtime::Now => filetime::FileTime::now(),
+    };
+    filetime::set_file_mtime(to, time).map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn copy_symlink(from: &Path, to: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+        .map_err(Into::into)
+}
+
+#[cfg(windows)]
+fn copy_symlink(from: &Path, to: &Path) -> Result<()> {
+    let target = std::fs::read_link(from)?;
+    if from.is_dir() {
+        std::os::windows::fs::symlink_dir(target, to)?;
+    } else {
+        std::os::windows::fs::symlink_file(target, to)?;
+    }
+    Ok(())
+}
+
+fn copy_tree(from: &Path, to: &Path, mtime: CopiedMtime) -> Result<()> {
     if from.is_file() {
-        let meta = std::fs::metadata(from)?;
-        std::fs::copy(from, to)?;
-        filetime::set_file_mtime(
-            to,
-            filetime::FileTime::from_last_modification_time(&meta),
-        )?;
-        std::fs::remove_file(from)?;
-        return Ok(());
+        return copy_file(from, to, mtime);
     }
     std::fs::create_dir_all(to)?;
     for entry in walkdir::WalkDir::new(from).min_depth(1) {
         let entry = entry?;
-        let rel = entry.path().strip_prefix(from)?;
-        let target = to.join(rel);
+        let target = to.join(entry.path().strip_prefix(from)?);
         if entry.file_type().is_dir() {
             std::fs::create_dir_all(&target)?;
+        } else if entry.file_type().is_symlink() {
+            copy_symlink(entry.path(), &target)?;
         } else {
-            let meta = std::fs::metadata(entry.path())?;
-            std::fs::copy(entry.path(), &target)?;
-            filetime::set_file_mtime(
-                &target,
-                filetime::FileTime::from_last_modification_time(&meta),
-            )?;
+            copy_file(entry.path(), &target, mtime)?;
         }
     }
-    std::fs::remove_dir_all(from)?;
+    Ok(())
+}
+
+fn copy_and_delete(from: &Path, to: &Path) -> Result<()> {
+    copy_tree(from, to, CopiedMtime::Keep)?;
+    if from.is_file() {
+        std::fs::remove_file(from)?;
+    } else {
+        std::fs::remove_dir_all(from)?;
+    }
     Ok(())
 }
 
@@ -1535,7 +1862,14 @@ pub fn mark_outside_index(
         .moves
         .iter()
         .chain(candidates)
-        .map(|m| (m.index_dir.as_path(), existing_parent(&m.index_dir)))
+        .map(|m| &m.index_dir)
+        .chain(
+            plan.creates
+                .iter()
+                .filter(|c| c.slot.is_none())
+                .map(|c| &c.index_dir),
+        )
+        .map(|dir| (dir.as_path(), existing_parent(dir)))
         .collect();
     let parents: Vec<&Path> = anchors.iter().map(|(_, a)| *a).collect();
     let indexed = crate::indexing::indexer::Indexer::new(store, registry)
@@ -1614,6 +1948,7 @@ fn attr_paths(outcome: &FsOutcome) -> Vec<PathBuf> {
 fn has_itemfile_activity(outcome: &FsOutcome) -> bool {
     !outcome.housed.is_empty()
         || outcome.moved.iter().any(|m| m.is_itemfile_restore)
+        || outcome.created.iter().any(|c| c.slot.is_some())
         || outcome.attrs_set.iter().any(|a| a.is_itemfile)
         || outcome.deleted.iter().any(|d| d.is_itemfile)
 }
@@ -1666,6 +2001,13 @@ fn reindex_ranges(
         .moved
         .iter()
         .map(|m| m.index_dir.clone())
+        .chain(
+            outcome
+                .created
+                .iter()
+                .filter(|c| c.slot.is_none())
+                .map(|c| c.index_dir.clone()),
+        )
         .chain(attr_roots)
         .chain(parents)
         .collect();
@@ -1731,6 +2073,12 @@ fn abort(
         .map(|m| format!("{:?}", m.to))
         .chain(
             outcome
+                .created
+                .iter()
+                .map(|c| format!("{:?} (created)", c.to)),
+        )
+        .chain(
+            outcome
                 .housed
                 .iter()
                 .map(|h| format!("{:?} (housed)", h.itemfile_path)),
@@ -1752,6 +2100,21 @@ fn abort(
         "failed on {failed:?}: {cause}\ncompleted before the failure:\n{}",
         done.join("\n")
     )
+}
+
+fn create_one(c: &FsCreate) -> Result<()> {
+    if let (Some(_), Some(slot_dir)) = (c.slot, c.to.parent()) {
+        std::fs::create_dir_all(slot_dir)?;
+    }
+    match &c.source {
+        CreateSource::Content(body) => OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&c.to)?
+            .write_all(body.as_bytes())
+            .map_err(Into::into),
+        CreateSource::Copy(from) => copy_tree(from, &c.to, CopiedMtime::Now),
+    }
 }
 
 fn move_path(m: &FsMove) -> Result<()> {
@@ -1818,6 +2181,13 @@ fn perform(
             is_itemfile_restore: m.is_itemfile_restore,
         });
     }
+    for c in &plan.creates {
+        if let Err(e) = create_one(c) {
+            crate::itemfile::remove_empty_itemfile_slot(&c.to);
+            return Err((c.to.clone(), e));
+        }
+        outcome.created.push(c.clone());
+    }
     for a in &plan.attrs {
         let path = outcome.target_of(&a.item).unwrap_or(&a.from).clone();
         set_attr(&path, &a.attr).map_err(|e| (path.clone(), e))?;
@@ -1844,6 +2214,32 @@ fn perform(
         outcome.deleted_itemfiles.push(d.clone());
     }
     Ok(())
+}
+
+fn created_ids(
+    store: &Store,
+    created: &[FsCreate],
+) -> Result<HashMap<ItemId, ItemId>> {
+    let keys: Vec<(ItemId, String)> = created
+        .iter()
+        .filter(|c| c.slot.is_none())
+        .flat_map(FsCreate::entries)
+        .filter_map(|(item, path)| {
+            Some((
+                item,
+                canonical_location(&path)?.to_slash_lossy().to_string(),
+            ))
+        })
+        .collect();
+    let paths: Vec<String> = keys.iter().map(|(_, p)| p.clone()).collect();
+    let by_path = query_locations_by_paths(store, &paths)?;
+    let indexed = keys.iter().filter_map(|(item, p)| {
+        Some((*item, ItemId::Stored(*by_path.get(p)?)))
+    });
+    let slots = created
+        .iter()
+        .filter_map(|c| Some((c.item, ItemId::Stored(c.slot?))));
+    Ok(indexed.chain(slots).collect())
 }
 
 pub fn apply(
@@ -1888,6 +2284,7 @@ pub fn apply(
         return abort(store, registry, &plan, outcome, &failed, cause);
     }
     reindex(store, registry, &plan, &outcome)?;
+    outcome.new_ids = created_ids(store, &outcome.created)?;
     Ok(outcome)
 }
 
@@ -1956,6 +2353,207 @@ mod tests {
             tags,
             item_count: None,
         }
+    }
+
+    fn note(id: i64, body: &str) -> Item {
+        let mut item = located_item(id, &[]);
+        item.item_kind = crate::ItemKind::Note;
+        item.tags
+            .push(TypedTag::new(SType::Content, body), Origin::User);
+        item
+    }
+
+    fn node_of(stype: SType, value: &str) -> Vec<ResolvedNode> {
+        vec![ResolvedNode {
+            tag_type: TagType::Base(stype),
+            label: Some(Label::from(value)),
+            strategy: EditStrategy::Relocate,
+        }]
+    }
+
+    #[test]
+    fn tagging_path_on_items_without_files() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let store = open_test_store(&base.join("home/db"), &reg);
+        let x = base.join("x.md");
+        let plan = plan_fs(
+            &store,
+            &reg,
+            vec![(note(0, "body"), node_of(SType::Path, x.to_str().unwrap()))],
+            QueryType::Tag,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.creates[0].source,
+            CreateSource::Content("body".into())
+        );
+        assert_eq!(plan.creates[0].to, x);
+
+        let mut definition = note(0, "");
+        definition.item_kind = crate::ItemKind::Tag;
+        let plan = plan_fs(
+            &store,
+            &reg,
+            vec![(definition, node_of(SType::Path, x.to_str().unwrap()))],
+            QueryType::Tag,
+        )
+        .unwrap();
+        assert!(matches!(plan.issues[..], [FsIssue::NotANote(..)]));
+
+        let plan = plan_fs(
+            &store,
+            &reg,
+            vec![(note(0, ""), node_of(SType::Filename, "x.md"))],
+            QueryType::Tag,
+        )
+        .unwrap();
+        assert!(matches!(plan.issues[..], [FsIssue::CreateUnsupported(..)]));
+
+        assert!(plan_fs(
+            &store,
+            &reg,
+            vec![(note(0, ""), node_of(SType::Path, "x.md"))],
+            QueryType::Tag,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn itemfile_ids_start_after_the_slots_on_disk() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_test_store(&dir.path().join("home/db"), &reg);
+        let slot =
+            store
+                .itemfile_dir()
+                .join(crate::itemfile::itemfile_dir_name(
+                    Origin::File.block_lo() + 9,
+                ));
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join("a"), "").unwrap();
+        assert_eq!(
+            next_itemfile_ids(&store, &[], 1).unwrap(),
+            [Origin::File.block_lo() + 10]
+        );
+    }
+
+    fn indexed_store(
+        names: &[&str],
+    ) -> (Store, TagRegistry, tempfile::TempDir, PathBuf) {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap().join("files");
+        std::fs::create_dir_all(&base).unwrap();
+        for n in names {
+            std::fs::write(base.join(n), n).unwrap();
+        }
+        let store = open_test_store(&dir.path().join("home/db"), &reg);
+        crate::indexing::indexer::Indexer::new(&store, &reg)
+            .run(&[&base], None, false)
+            .unwrap();
+        (store, reg, dir, base)
+    }
+
+    fn create(item: ItemId, source: CreateSource, to: PathBuf) -> FsCreate {
+        let index_dir = to.parent().unwrap().to_path_buf();
+        FsCreate {
+            item,
+            source,
+            to,
+            slot: None,
+            members: vec![],
+            carried: vec![],
+            index_dir,
+        }
+    }
+
+    #[test]
+    fn apply_creates_indexes_and_reports_ids() {
+        let (store, reg, _dir, base) = indexed_store(&["a.txt"]);
+        let (x, y) = (ItemId::Stored(0), ItemId::new_volatile());
+        let creates = vec![
+            create(x, CreateSource::Content("body".into()), base.join("x.md")),
+            create(
+                y,
+                CreateSource::Copy(base.join("a.txt")),
+                base.join("y.txt"),
+            ),
+        ];
+        let outcome = apply(
+            &store,
+            &reg,
+            FsPlan {
+                creates,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(base.join("x.md")).unwrap(), b"body");
+        assert_eq!(
+            std::fs::read(base.join("y.txt")).unwrap(),
+            std::fs::read(base.join("a.txt")).unwrap()
+        );
+        assert!(outcome.new_ids[&x].is_file() && outcome.new_ids[&y].is_file());
+        assert_ne!(outcome.new_ids[&x], outcome.new_ids[&y]);
+    }
+
+    #[test]
+    fn apply_creates_an_itemfile_in_its_reserved_slot() {
+        let (store, reg, _dir, _base) = indexed_store(&["a.txt"]);
+        let id = Origin::File.block_lo() + 40;
+        let to = store
+            .itemfile_dir()
+            .join(crate::itemfile::itemfile_dir_name(id))
+            .join("memo.txt");
+        let c = FsCreate {
+            slot: Some(id),
+            ..create(
+                ItemId::new_volatile(),
+                CreateSource::Content(String::new()),
+                to,
+            )
+        };
+        let outcome = apply(
+            &store,
+            &reg,
+            FsPlan {
+                creates: vec![c.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.new_ids[&c.item], ItemId::Stored(id));
+        assert_eq!(query_locations_by_items(&store, &[id]).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_copies_everything_and_sets_the_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        std::fs::create_dir_all(from.join("empty")).unwrap();
+        std::fs::create_dir_all(from.join("real")).unwrap();
+        std::fs::write(from.join("old.txt"), "o").unwrap();
+        std::os::unix::fs::symlink(from.join("real"), from.join("link"))
+            .unwrap();
+        filetime::set_file_mtime(
+            from.join("old.txt"),
+            filetime::FileTime::from_unix_time(1_000_000_000, 0),
+        )
+        .unwrap();
+        copy_tree(&from, &to, CopiedMtime::Now).unwrap();
+        let mtime = |p: &Path| {
+            filetime::FileTime::from_last_modification_time(
+                &std::fs::metadata(p).unwrap(),
+            )
+        };
+        assert!(to.join("empty").is_dir());
+        assert!(std::fs::symlink_metadata(to.join("link"))
+            .unwrap()
+            .is_symlink());
+        assert!(mtime(&to.join("old.txt")) > mtime(&from.join("old.txt")));
     }
 
     #[test]

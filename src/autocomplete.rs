@@ -25,6 +25,7 @@ use sea_query::{PostgresQueryBuilder, Query};
 pub enum TtqlRole {
     Search,
     Edit { is_untag: bool },
+    TypeQuery,
 }
 
 pub fn is_inside_quotes(sub: &str) -> bool {
@@ -216,6 +217,7 @@ pub enum CompletionContext {
         prefix: String,
         span: (usize, usize),
     },
+    TypeQuery(Box<CompletionContext>),
     None,
 }
 
@@ -236,6 +238,8 @@ fn detect_command_and_arg_start(raw_line: &str) -> Option<(&str, usize)> {
         ("u ", "u"),
         ("replace ", "r"),
         ("r ", "r"),
+        ("decal ", "d"),
+        ("d ", "d"),
         ("index ", "i"),
         ("i ", "i"),
         ("o ", "o"),
@@ -247,6 +251,55 @@ fn detect_command_and_arg_start(raw_line: &str) -> Option<(&str, usize)> {
         }
     }
     None
+}
+
+fn quoted_arg_starts(sub: &str, arg_start: usize) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut i = arg_start;
+    while starts.len() < 2 {
+        i += sub[i..].len() - sub[i..].trim_start().len();
+        starts.push(i);
+        if !sub[i..].starts_with('"') {
+            return starts;
+        }
+        let mut in_escape = false;
+        let mut close = None;
+        for (j, c) in sub[i + 1..].char_indices() {
+            if in_escape {
+                in_escape = false;
+            } else if c == '\\' {
+                in_escape = true;
+            } else if c == '"' {
+                let after = &sub[i + 1 + j + 1..];
+                if after.starts_with(char::is_whitespace) {
+                    close = Some(i + 1 + j + 1);
+                    break;
+                }
+            }
+        }
+        match close {
+            Some(end) => i = end,
+            None => return starts,
+        }
+    }
+    i += sub[i..].len() - sub[i..].trim_start().len();
+    starts.push(i);
+    starts
+}
+
+fn parse_decal_context(
+    sub: &str,
+    arg_start: usize,
+    pos: usize,
+) -> CompletionContext {
+    let starts = quoted_arg_starts(sub, arg_start);
+    let start = *starts.last().unwrap();
+    let text = sub[start..].strip_prefix('"').unwrap_or(&sub[start..]);
+    let ctx = parse_query_context(text, pos);
+    match starts.len() {
+        2 => CompletionContext::TypeQuery(Box::new(ctx)),
+        _ => ctx,
+    }
 }
 
 fn parse_index_context(
@@ -562,6 +615,9 @@ pub fn parse_completion_context(
     }
 
     let sub = &raw_line[..pos];
+    if cmd == "d" {
+        return parse_decal_context(sub, arg_start, pos);
+    }
     if matches!(cmd, "t" | "u" | "r") {
         if let Some(ctx) = parse_edit_context(sub, arg_start, pos, cmd == "u") {
             return ctx;
@@ -585,6 +641,9 @@ pub fn parse_ttql_context(ttql: &str, role: TtqlRole) -> CompletionContext {
         TtqlRole::Edit { is_untag } => {
             parse_edit_args_context(ttql, 0, ttql.len(), is_untag)
         }
+        TtqlRole::TypeQuery => CompletionContext::TypeQuery(Box::new(
+            parse_query_context(ttql, ttql.len()),
+        )),
     }
 }
 
@@ -1388,6 +1447,16 @@ fn candidates_for_context(
                 .take(limit)
                 .collect()
         }
+        CompletionContext::TypeQuery(inner) => candidates_for_context(
+            store, registry, *inner, in_quotes, mode, offset, limit,
+        )
+        .into_iter()
+        .filter(|c| match c.kind {
+            CandidateKind::Operator => matches!(c.raw.trim(), "|" | "-"),
+            CandidateKind::Function => false,
+            _ => true,
+        })
+        .collect(),
         CompletionContext::None => vec![],
     };
     unify_candidate_quotes(&mut list, in_quotes, mode);
@@ -2156,6 +2225,45 @@ mod candidate_tests {
             fetch_tag_candidates(&store, &reg, "parentdir", "alpha", 0, 10)
                 .unwrap();
         assert!(!pd.iter().any(|p| p.contains("alpha")));
+    }
+
+    #[test]
+    fn decal_arguments_have_their_own_contexts() {
+        let ctx = |line: &str| parse_completion_context(line, line.len());
+        assert_eq!(ctx("d \"ext"), parse_query_context("ext", 6));
+        assert!(matches!(
+            ctx("d \"a:b\" \"pro"),
+            CompletionContext::TypeQuery(_)
+        ));
+        assert_eq!(ctx("d \"a:b\" \"*:\" ext"), parse_query_context("ext", 16));
+    }
+
+    #[test]
+    fn type_query_offers_only_its_own_operators() {
+        let (_dir, store, reg) = setup_test_store_with_files(&["a.rs"]);
+        let raws = |ttql: &str| -> Vec<String> {
+            resolve_ttql_candidates(
+                &store,
+                &reg,
+                ttql,
+                TtqlRole::TypeQuery,
+                0,
+                100,
+            )
+            .into_iter()
+            .map(|c| c.raw)
+            .collect()
+        };
+        let ops = raws("project: ");
+        assert_eq!(
+            ops.iter().map(|r| r.trim()).collect::<Vec<_>>(),
+            ["|", "-"]
+        );
+        let types = raws("co");
+        assert!(
+            types.iter().any(|r| r.starts_with("content"))
+                && !types.iter().any(|r| r.starts_with("count"))
+        );
     }
 
     #[test]

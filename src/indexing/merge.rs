@@ -19,7 +19,7 @@ use super::{append_to_target, union_and_save};
 use crate::db::{BiticalType, Col, CustomFunc, Store, TargetTable, Tbl};
 use crate::indexing::indexer::TaggingResult;
 use crate::tag::TagRegistry;
-use crate::types::{Bitical, ItemId};
+use crate::types::{Bitical, ItemId, SType};
 use crate::util::{self, ExecuteSql, IdenExt};
 use anyhow::Result;
 use duckdb::{Connection, ToSql};
@@ -650,11 +650,24 @@ pub(crate) fn record_removed_files_unconditional(
     record_removed_files_impl(conn, store, deleted_ids, false)
 }
 
+fn protected_ids(user_tags: impl Fn() -> SelectStatement) -> SelectStatement {
+    let linked = Query::select()
+        .expr_as(Expr::col(Col::LabelInt), Col::ItemId)
+        .from_subquery(user_tags(), Tbl::UserTags)
+        .and_where(Expr::col(Col::Type).eq(SType::Filelink.as_str()))
+        .to_owned();
+    Query::select()
+        .column(Col::ItemId)
+        .from_subquery(user_tags(), Tbl::UserTags)
+        .union(UnionType::Distinct, linked)
+        .to_owned()
+}
+
 fn record_removed_files_impl(
     conn: &Connection,
     store: &Store,
     deleted_ids: &[ItemId],
-    require_user_tags: bool,
+    only_protected: bool,
 ) -> Result<()> {
     if deleted_ids.is_empty() {
         return Ok(());
@@ -665,11 +678,7 @@ fn record_removed_files_impl(
     let removed_at =
         Expr::val(chrono::Utc::now().timestamp()).cast_as(BiticalType::Integer);
 
-    let tagged = Query::select()
-        .distinct()
-        .column(Col::ItemId)
-        .from_subquery(path(TargetTable::UserTags), Tbl::UserTags)
-        .to_owned();
+    let protected = protected_ids(|| path(TargetTable::UserTags));
 
     let mut loc_rows = Query::select()
         .column((Tbl::Locations, Col::ItemId))
@@ -698,10 +707,10 @@ fn record_removed_files_impl(
             Expr::col((Tbl::Locations, Col::ItemId)).is_in(ids_i64.clone()),
         )
         .to_owned();
-    if require_user_tags {
+    if only_protected {
         loc_rows.and_where(
             Expr::col((Tbl::Locations, Col::ItemId))
-                .in_subquery(tagged.clone()),
+                .in_subquery(protected.clone()),
         );
     }
 
@@ -745,9 +754,10 @@ fn record_removed_files_impl(
                 .not_in_subquery(loc_ids),
         )
         .to_owned();
-    if require_user_tags {
+    if only_protected {
         if_rows.and_where(
-            Expr::col((Tbl::FileReferences, Col::ItemId)).in_subquery(tagged),
+            Expr::col((Tbl::FileReferences, Col::ItemId))
+                .in_subquery(protected),
         );
     }
 
@@ -893,6 +903,7 @@ fn merge_and_save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{SType, TypedTag};
     use sea_query::Alias;
     use tempfile::tempdir;
 
@@ -1353,6 +1364,95 @@ mod tests {
             |r| r.get(0),
         )?;
         assert!((before..=after).contains(&removed_at));
+        Ok(())
+    }
+
+    fn store_with_indexed_files(
+        ids: &[i64],
+        user_tags: &[(i64, TypedTag)],
+    ) -> Result<(Store, tempfile::TempDir)> {
+        let dir = tempdir()?;
+        let store = Store::open(dir.path().join("db"))?;
+        let registry = TagRegistry::with_standard();
+        crate::indexing::Indexer::new(&store, &registry).initialize_tables()?;
+        let copy = |target: TargetTable, select: String| -> Result<()> {
+            let path = store.path_for_target(target);
+            store.conn.execute(
+                &format!(
+                    "COPY ({select}) TO '{}' (FORMAT PARQUET)",
+                    path.to_string_lossy()
+                ),
+                [],
+            )?;
+            Ok(())
+        };
+        let rows = |f: &dyn Fn(i64) -> String| {
+            ids.iter().map(|id| f(*id)).collect::<Vec<_>>().join(", ")
+        };
+        copy(
+            TargetTable::FileReferences,
+            format!(
+                "SELECT * FROM (VALUES {}) AS t(item_id, rank, file_id, size, mtime, is_dir)",
+                rows(&|id| format!(
+                    "({id}::BIGINT, 0::BIGINT, gen_random_uuid(), 1::BIGINT, 1::BIGINT, false)"
+                ))
+            ),
+        )?;
+        copy(
+            TargetTable::Locations,
+            format!(
+                "SELECT * FROM (VALUES {}) AS t(item_id, path, parentdir, filename, extension, scan_hash, basename_scan_hash)",
+                rows(&|id| format!(
+                    "({id}::BIGINT, '/x/{id}.txt', '/x', '{id}.txt', 'txt', 0::BIGINT, 0::BIGINT)"
+                ))
+            ),
+        )?;
+        let tag_rows: Vec<String> = user_tags
+            .iter()
+            .map(|(item, tag)| {
+                let Bitical::Integer(n) = tag.value() else {
+                    panic!("integer tags only")
+                };
+                format!(
+                    "({item}::BIGINT, '{}', NULL::VARCHAR, {n}::BIGINT)",
+                    tag.tag_type().as_str()
+                )
+            })
+            .collect();
+        copy(
+            TargetTable::UserTags,
+            format!(
+                "SELECT * FROM (VALUES {}) AS t(item_id, type, label_str, label_int)",
+                tag_rows.join(", ")
+            ),
+        )?;
+        Ok((store, dir))
+    }
+
+    fn removed_file_ids(store: &Store) -> Result<Vec<i64>> {
+        let path = store.path_for_target(TargetTable::RemovedFiles);
+        let mut stmt = store.conn.prepare(&format!(
+            "SELECT item_id FROM read_parquet('{}') ORDER BY item_id",
+            path.to_string_lossy()
+        ))?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    #[test]
+    fn a_linked_item_without_tags_is_recorded_as_removed() -> Result<()> {
+        let (store, _dir) = store_with_indexed_files(
+            &[10, 11],
+            &[(0, TypedTag::new(SType::Filelink, 10))],
+        )?;
+        record_removed_files(
+            &store.conn,
+            &store,
+            &[ItemId::Stored(10), ItemId::Stored(11)],
+        )?;
+        assert_eq!(removed_file_ids(&store)?, [10]);
         Ok(())
     }
 }

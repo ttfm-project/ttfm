@@ -15,7 +15,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use crate::cases::{find, path_q, reindex, setup};
+use crate::cases::{apply_tags_batch, find, path_q, reindex, setup};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use ttfm::{
@@ -24,7 +24,7 @@ use ttfm::{
     edit::{
         confirm::{
             ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
-            NonEmptyDirChoice, ReplaceChoice, TargetConflict,
+            IncludeDirChoice, NonEmptyDirChoice, ReplaceChoice, TargetConflict,
         },
         edit, edit_with_io, edit_with_prompt, replace_with_prompt,
         EditResponse, QueryType, WriteOptions,
@@ -106,6 +106,13 @@ impl ConfirmPrompt for MockPrompt {
             }))
     }
 
+    fn ask_include_dir(
+        &mut self,
+        _dirs: &[PathBuf],
+    ) -> anyhow::Result<IncludeDirChoice> {
+        Ok(IncludeDirChoice::Cancel)
+    }
+
     fn ask_conflict_resolution(
         &mut self,
         _item: &ItemId,
@@ -149,6 +156,36 @@ impl ConfirmPrompt for MockPrompt {
     }
 }
 
+fn prompted(
+    store: &Store,
+    registry: &TagRegistry,
+    (q, e, t): (&str, &str, QueryType),
+    prompt: &mut MockPrompt,
+) -> EditResponse {
+    edit_with_prompt(
+        store,
+        registry,
+        q,
+        Some(e),
+        t,
+        None,
+        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+        &mut Vec::new(),
+        prompt,
+    )
+    .unwrap()
+}
+
+fn choosing(label: &str, for_all: bool) -> MockPrompt {
+    MockPrompt {
+        replace_answer: Some(ReplaceChoice {
+            label: Label::from(label),
+            for_all,
+        }),
+        ..MockPrompt::default()
+    }
+}
+
 #[test]
 fn prompt_yes_applies_changes_with_structured_summary() {
     let (store, registry, _d, root) = setup(&["a.txt"]);
@@ -187,419 +224,337 @@ fn prompt_yes_applies_changes_with_structured_summary() {
 }
 
 #[test]
-fn prompt_interactive_conflict_serial_resolves() {
+fn the_prompt_summarizes_what_the_edit_would_change() {
     let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
-    let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
+    let specs = [
+        (root.join("a.txt"), "project:A memo:wip"),
+        (root.join("b.txt"), "area:x area:y"),
+    ];
+    apply_tags_batch(&store, &registry, &specs).unwrap();
+    tag_item(&store, &registry, "type:status", "strategy:replace");
+    let summary = |q: &str, e: &str, t| {
+        let mut prompt = MockPrompt {
+            answer: false,
+            ..choosing("x", false)
+        };
+        let res = prompted(&store, &registry, (q, e, t), &mut prompt);
+        assert_eq!((res.updated, res.deleted, res.fs_ops), (0, 0, 0), "{q}");
+        prompt.recorded_summary.unwrap()
+    };
+    let (tag, untag) = (QueryType::Tag, QueryType::Untag);
+
+    let housing = summary("extension:txt", "path:", untag);
+    assert_eq!(
+        (housing.fs_ops, housing.housed_files, housing.deleted_files),
+        (2, 2, 0)
+    );
+    assert!(housing
+        .to_string()
+        .contains("[WARNING: 2 files will be housed into itemfile]"));
+    let stored = find(&store, &registry, "item_id:*").len();
+    assert_eq!(summary("*:*", "project:A", untag).matched_items, stored);
+    for (q, e, tag_ops) in [
+        ("extension:txt", "status:done", 2),
+        ("filename:b.txt & area:*", "status:{1}", 1),
+        ("tag:\"project:A\"", "rank:100 memo:x", 2),
+    ] {
+        assert_eq!(summary(q, e, tag).tag_ops, tag_ops, "{q}");
+    }
+
+    let a = path_q(&root.join("a.txt"));
+    for (old, new, start, tag_ops, housed) in [
+        (
+            "project:A",
+            "state:A",
+            "Replace project:A → state:A\n",
+            2,
+            0,
+        ),
+        (
+            "project:A & memo:wip",
+            "memo:done",
+            "Replace project:A & memo:wip → memo:done\nTarget: memo:wip\n",
+            2,
+            0,
+        ),
+        (a.as_str(), "project:B", "Replace path:", 1, 1),
+    ] {
+        let mut prompt = MockPrompt {
+            answer: false,
+            ..MockPrompt::default()
+        };
+        replace_with_prompt(
+            &store,
+            &registry,
+            old,
+            new,
+            WriteOptions::interactive().on_confirm(ConfirmMode::Always),
+            &mut Vec::new(),
+            &mut prompt,
+        )
+        .unwrap();
+        assert_eq!(prompt.confirmations, 1, "{old}");
+        let summary = prompt.recorded_summary.unwrap();
+        let text = summary.to_string();
+        assert!(text.starts_with(start), "{old}: {text}");
+        assert_eq!(
+            (summary.tag_ops, summary.housed_files, summary.deleted_files),
+            (tag_ops, housed, 0),
+            "{old}"
+        );
+        let warning = "[WARNING: 1 files will be housed into itemfile]";
+        assert_eq!(text.contains(warning), housed == 1, "{old}: {text}");
+    }
+    assert!(root.join("a.txt").exists() && root.join("b.txt").exists());
+}
+
+#[test]
+fn a_declined_or_aborted_move_keeps_the_files() {
+    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
+    let both = "filename:a.txt | filename:b.txt";
+    let exists = |f: &str| root.join(f).exists();
+    let answered = |q: &str, opts, answer: &[u8]| {
+        let mut output = Vec::new();
+        let res = edit_with_io(
+            &store,
+            &registry,
+            q,
+            Some("filename:new.txt"),
+            QueryType::Tag,
+            None,
+            opts,
+            &mut Vec::new(),
+            &mut Cursor::new(answer),
+            &mut output,
+        )
+        .map(|res| res.fs_ops);
+        (res, String::from_utf8(output).unwrap())
+    };
+    let always = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
+    let (declined, asked) = answered("filename:a.txt", always, b"n\n");
+    assert_eq!(declined.unwrap(), 0);
+    assert!(asked.contains("[y/N]"), "{asked}");
+    let (_, named) = answered(both, WriteOptions::interactive(), b"1\n");
+
+    let error = |q: &str, e: &str| {
+        let opts = WriteOptions::noconfirm().on_conflict(ConflictPolicy::Abort);
+        let (t, warnings) = (QueryType::Tag, &mut Vec::new());
+        edit(&store, &registry, q, Some(e), t, None, opts, warnings)
+            .unwrap_err()
+            .to_string()
+    };
+    for text in [named, error(both, "filename:new.txt")] {
+        assert!(text.contains("duplicates another target"), "{text}");
+        assert!(!text.contains("already exists"), "{text}");
+    }
+    let err = error("filename:a.txt", "filename:b.txt");
+    assert!(err.contains("already exists"), "{err}");
+    assert!(exists("a.txt") && exists("b.txt") && !exists("new.txt"));
+}
+
+#[test]
+fn a_taken_filename_follows_the_conflict_policy() {
+    let (store, registry, _d, root) =
+        setup(&["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"]);
+    let tag = QueryType::Tag;
     let mut prompt = MockPrompt {
         conflict_answer: ConflictChoice::Serial,
         ..MockPrompt::default()
     };
-    let res = edit_with_prompt(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some("filename:b.txt"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
+    let edit_q = ("filename:a.txt", "filename:b.txt", tag);
+    let res = prompted(&store, &registry, edit_q, &mut prompt);
     assert_eq!(res.fs_ops, 1);
-    assert!(root.join("b.txt").exists());
-    assert!(root.join("b_1.txt").exists());
-}
 
-#[test]
-fn prompt_interactive_replace_resolution_with_cache() {
-    let (store, registry, _d, _root) = setup(&["a.txt"]);
-    tag_item(&store, &registry, "filename:a.txt", "project:alpha");
-    tag_item(&store, &registry, "filename:a.txt", "project:beta");
-
-    let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
-    let mut prompt = MockPrompt {
-        replace_answer: Some(ReplaceChoice {
-            label: Label::from("beta"),
-            for_all: true,
-        }),
-        ..MockPrompt::default()
+    let with = |q: &str, e: &str, opts: WriteOptions| {
+        edit(
+            &store,
+            &registry,
+            q,
+            Some(e),
+            tag,
+            None,
+            opts,
+            &mut Vec::new(),
+        )
+        .unwrap()
     };
-    let res = edit_with_prompt(
-        &store,
-        &registry,
-        "project:*",
-        Some("name:{1}"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert!(res.updated > 0);
-    assert!(!find(&store, &registry, "name:beta").is_empty());
-}
-
-#[test]
-fn prompt_interactive_hardlink_path_selection() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let sub = root.join("sub");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::hard_link(root.join("a.txt"), sub.join("a.txt")).unwrap();
-    reindex(&store, &registry, &root);
-
-    let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
-    let mut prompt = MockPrompt {
-        hardlink_answer: HardlinkChoice::Selected(vec![0]),
-        ..MockPrompt::default()
-    };
-    let res = edit_with_prompt(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some("filename:renamed.txt"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
+    let serial = WriteOptions::noconfirm().on_conflict(ConflictPolicy::Serial);
+    let res = with("filename:c.txt", "filename:d.txt", serial);
     assert_eq!(res.fs_ops, 1);
-    assert!(root.join("renamed.txt").exists());
-    assert!(sub.join("a.txt").exists());
-}
+    for file in ["b.txt", "b_1.txt", "d.txt", "d_1.txt"] {
+        assert!(root.join(file).exists(), "{file}");
+    }
 
-#[test]
-fn test_hardlink_interactive_candidate_move_index_alignment() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let sub = root.join("sub");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::hard_link(root.join("a.txt"), sub.join("a.txt")).unwrap();
-    reindex(&store, &registry, &root);
-
-    let dest = root.join("dest");
-    let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
-    let mut prompt = MockPrompt {
-        hardlink_answer: HardlinkChoice::Selected(vec![0]),
-        ..MockPrompt::default()
-    };
-    let res = edit_with_prompt(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some(&format!("parentdir:{}", dest.display())),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!(res.fs_ops, 1);
-}
-
-#[test]
-fn prompt_no_cancels_operation() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
-    let mut input = Cursor::new(b"n\n");
-    let mut output = Vec::new();
-    let res = edit_with_io(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some("filename:renamed.txt"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-        &mut input,
-        &mut output,
-    )
-    .unwrap();
-    assert_eq!(res.fs_ops, 0);
-    assert!(root.join("a.txt").exists());
-    assert!(!root.join("renamed.txt").exists());
-}
-
-#[test]
-fn conflict_abort_aborts_and_reports_error_when_target_exists() {
-    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
-    let opts = WriteOptions::noconfirm().on_conflict(ConflictPolicy::Abort);
-    let res = edit(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some("filename:b.txt"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-    );
-    assert!(res.is_err());
-    assert!(root.join("a.txt").exists());
-    assert!(root.join("b.txt").exists());
-}
-
-#[test]
-fn conflict_skip_skips_conflicting_item_and_syncs_db_actions() {
-    let (store, registry, _d, root) = setup(&["a.txt", "c.txt"]);
-    let opts = WriteOptions::noconfirm()
+    let skip = WriteOptions::noconfirm()
         .on_conflict(ConflictPolicy::Skip)
         .skip_scope(SkipScope::Item);
-    let res = edit(
-        &store,
-        &registry,
-        "filename:a.txt | filename:c.txt",
-        Some("filename:b.txt project:active"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let res = with(
+        "filename:e.txt | filename:f.txt",
+        "filename:new.txt project:active",
+        skip,
+    );
     assert!(res.has_skipped);
     assert_eq!(res.fs_ops, 1);
-    assert!(root.join("a.txt").exists());
-    assert!(
-        find(&store, &registry, "filename:a.txt & project:active").is_empty()
-    );
-    assert!(
-        !find(&store, &registry, "filename:b.txt & project:active").is_empty()
-    );
+    assert!(root.join("e.txt").exists());
+    let active = find(&store, &registry, "project:active");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].raw_repr(), "new.txt");
 }
 
 #[test]
-fn conflict_serial_renames_with_numeric_suffix() {
-    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
-    let opts = WriteOptions::noconfirm().on_conflict(ConflictPolicy::Serial);
-    let res = edit(
+fn several_values_of_a_single_value_type_follow_the_choice() {
+    let (store, registry, _d, root) =
+        setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+    let two = "project:A project:B";
+    let named = format!("{two} name:original");
+    let specs = [("a", two), ("b", two), ("c", named.as_str()), ("d", two)]
+        .map(|(f, tags)| (root.join(format!("{f}.txt")), tags));
+    apply_tags_batch(&store, &registry, &specs).unwrap();
+    let (tag, edit_q) = (QueryType::Tag, "name:{1}");
+    let count = |q: &str| find(&store, &registry, q).len();
+
+    let mut prompt = choosing("B", true);
+    let chosen = ("filename:a.txt & project:*", edit_q, tag);
+    let res = prompted(&store, &registry, chosen, &mut prompt);
+    assert_eq!(res.updated, 1);
+    assert_eq!(count("filename:a.txt & name:B"), 1);
+
+    for (file, policy, name) in [
+        ("b.txt", ConflictPolicy::First, "A"),
+        ("c.txt", ConflictPolicy::Skip, "original"),
+    ] {
+        let q = format!("filename:{file} & project:*");
+        let opts = WriteOptions::noconfirm().on_conflict(policy);
+        let warnings = &mut Vec::new();
+        edit(
+            &store,
+            &registry,
+            &q,
+            Some(edit_q),
+            tag,
+            None,
+            opts,
+            warnings,
+        )
+        .unwrap();
+        assert_eq!(count(&format!("filename:{file} & name:{name}")), 1);
+    }
+
+    let res = replace_with_prompt(
         &store,
         &registry,
-        "filename:a.txt",
-        Some("filename:b.txt"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-    )
-    .unwrap();
-    assert_eq!(res.fs_ops, 1);
-    assert!(root.join("b.txt").exists());
-    assert!(root.join("b_1.txt").exists());
-}
-
-#[test]
-fn conflict_first_picks_first_candidate_for_replace() {
-    let (store, registry, _d, _root) = setup(&["a.txt"]);
-    tag_item(&store, &registry, "filename:a.txt", "project:alpha");
-    tag_item(&store, &registry, "filename:a.txt", "project:beta");
-
-    let opts = WriteOptions::noconfirm().on_conflict(ConflictPolicy::First);
-    let res = edit(
-        &store,
-        &registry,
-        "project:*",
-        Some("name:{1}"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-    )
-    .unwrap();
-    assert!(res.updated > 0);
-    assert!(!find(&store, &registry, "name:alpha").is_empty());
-}
-
-#[test]
-fn hardlink_abort_aborts_and_lists_paths() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    std::fs::hard_link(root.join("a.txt"), root.join("a_link.txt")).unwrap();
-    reindex(&store, &registry, &root);
-
-    let opts = WriteOptions::noconfirm().on_hardlink(HardlinkPolicy::Abort);
-    let res = edit(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some("filename:c.txt"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-    );
-    assert!(res.is_err());
-    let err_str = res.unwrap_err().to_string();
-    assert!(err_str.contains("a.txt"));
-    assert!(err_str.contains("a_link.txt"));
-}
-
-#[test]
-fn hardlink_all_moves_all_links() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let sub = root.join("sub");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::hard_link(root.join("a.txt"), sub.join("a.txt")).unwrap();
-    reindex(&store, &registry, &root);
-
-    let opts = WriteOptions::noconfirm().on_hardlink(HardlinkPolicy::All);
-    let res = edit(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some("filename:renamed.txt"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-    )
-    .unwrap();
-    assert_eq!(res.fs_ops, 2);
-    assert!(root.join("renamed.txt").exists());
-    assert!(sub.join("renamed.txt").exists());
-}
-
-#[test]
-fn conflict_skip_preserves_existing_replace_tag() {
-    let (store, registry, _d, _root) = setup(&["a.txt"]);
-    tag_item(&store, &registry, "filename:a.txt", "name:original");
-    tag_item(&store, &registry, "filename:a.txt", "project:alpha");
-    tag_item(&store, &registry, "filename:a.txt", "project:beta");
-
-    let opts = WriteOptions::noconfirm().on_conflict(ConflictPolicy::Skip);
-    let _res = edit(
-        &store,
-        &registry,
-        "project:*",
-        Some("name:{1}"),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-    )
-    .unwrap();
-    assert!(!find(&store, &registry, "name:original").is_empty());
-}
-
-#[test]
-fn hardlink_all_moves_all_links_to_new_directory() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let sub = root.join("sub");
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::hard_link(root.join("a.txt"), sub.join("a_sub.txt")).unwrap();
-    reindex(&store, &registry, &root);
-
-    let new_dir = root.join("new_parent/nested");
-    let opts = WriteOptions::noconfirm().on_hardlink(HardlinkPolicy::All);
-    let res = edit(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some(&format!("parentdir:{}", new_dir.to_str().unwrap())),
-        QueryType::Tag,
-        None,
-        opts,
-        &mut Vec::new(),
-    )
-    .unwrap();
-    assert_eq!(res.fs_ops, 2);
-    assert!(new_dir.join("a.txt").exists());
-    assert!(new_dir.join("a_sub.txt").exists());
-}
-
-#[test]
-fn untag_confirm_counts_only_items_it_can_untag() {
-    let (store, registry, _d, _root) = setup(&["a.txt"]);
-    tag_item(&store, &registry, "filename:a.txt", "project:A");
-    let mut prompt = MockPrompt::default();
-    edit_with_prompt(
-        &store,
-        &registry,
-        "*:*",
-        Some("project:A"),
-        QueryType::Untag,
-        None,
+        "filename:d.txt & project:*",
+        edit_q,
         WriteOptions::interactive().on_confirm(ConfirmMode::Always),
         &mut Vec::new(),
-        &mut prompt,
+        &mut choosing("B", false),
     )
     .unwrap();
-    let stored = find(&store, &registry, "item_id:*").len();
-    assert_eq!(prompt.recorded_summary.unwrap().matched_items, stored);
+    assert_eq!((res.updated, res.deleted), (1, 1));
+    assert_eq!(count("filename:d.txt & name:B & project:A"), 1);
+    assert_eq!(count("filename:d.txt & project:B"), 0);
 }
 
 #[test]
-fn replace_tag_counts_one_modification_per_label() {
-    let (store, registry, _d, _root) = setup(&["a.txt", "b.txt"]);
-    tag_item(&store, &registry, "type:status", "strategy:replace");
-    let mut prompt = MockPrompt::default();
-    edit_with_prompt(
-        &store,
-        &registry,
-        "extension:txt",
-        Some("status:done"),
-        QueryType::Tag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!(prompt.recorded_summary.unwrap().tag_ops, 2);
-}
-
-#[test]
-fn replace_conflict_counts_one_modification_per_label() {
-    let (store, registry, _d, _root) = setup(&["beta.txt"]);
-    tag_item(&store, &registry, "type:status", "strategy:replace");
-    tag_item(
-        &store,
-        &registry,
-        "filename:beta.txt",
-        "project:ttfm project:other",
-    );
-    let mut prompt = MockPrompt {
-        replace_answer: Some(ReplaceChoice {
-            label: Label::from("ttfm"),
-            for_all: false,
-        }),
-        ..MockPrompt::default()
+fn hardlinks_move_as_chosen() {
+    let (store, registry, _d, root) =
+        setup(&["a.txt", "b.txt", "c.txt", "d.txt", "sub/x.txt"]);
+    for (file, link) in [
+        ("a.txt", "sub/a.txt"),
+        ("b.txt", "sub/b_link.txt"),
+        ("c.txt", "sub/c.txt"),
+        ("d.txt", "sub/d.txt"),
+    ] {
+        std::fs::hard_link(root.join(file), root.join(link)).unwrap();
+    }
+    reindex(&store, &registry, &root);
+    let exists = |f: &str| root.join(f).exists();
+    let with = |policy, q: &str, e: &str| {
+        let opts = WriteOptions::noconfirm().on_hardlink(policy);
+        let (t, warnings) = (QueryType::Tag, &mut Vec::new());
+        edit(&store, &registry, q, Some(e), t, None, opts, warnings)
     };
-    edit_with_prompt(
-        &store,
-        &registry,
-        "filename:beta.txt & project:*",
-        Some("status:{1}"),
-        QueryType::Tag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!(prompt.recorded_summary.unwrap().tag_ops, 1);
+    let into = |dir: &str| format!("parentdir:{}", root.join(dir).display());
+
+    let err = with(HardlinkPolicy::Abort, "filename:b.txt", "filename:z.txt")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("/b.txt") && err.contains("b_link.txt"),
+        "{err}"
+    );
+
+    for (q, e, moved) in [
+        (
+            "filename:a.txt",
+            "filename:renamed.txt".to_string(),
+            ["renamed.txt", "sub/renamed.txt"],
+        ),
+        (
+            "filename:b.txt",
+            into("new/nested"),
+            ["new/nested/b.txt", "new/nested/b_link.txt"],
+        ),
+    ] {
+        assert_eq!(with(HardlinkPolicy::All, q, &e).unwrap().fs_ops, 2, "{q}");
+        assert!(moved.into_iter().all(exists), "{q}");
+    }
+
+    for (q, e, moved) in [
+        ("filename:c.txt", "filename:one.txt".to_string(), "one.txt"),
+        ("filename:d.txt", into("dest"), "dest/d.txt"),
+    ] {
+        let mut prompt = MockPrompt {
+            hardlink_answer: HardlinkChoice::Selected(vec![0]),
+            ..MockPrompt::default()
+        };
+        let edit_q = (q, e.as_str(), QueryType::Tag);
+        let res = prompted(&store, &registry, edit_q, &mut prompt);
+        assert_eq!(res.fs_ops, 1, "{q}");
+        assert!(exists(moved), "{q}");
+    }
+    assert!(exists("sub/c.txt") && exists("sub/d.txt"));
 }
 
 #[test]
-fn unmaterialized_item_counts_one_modification_per_label() {
-    let (store, registry, _d, _root) = setup(&["beta.txt"]);
-    tag_item(&store, &registry, "filename:beta.txt", "project:ttfm");
-    let mut prompt = MockPrompt::default();
-    edit_with_prompt(
-        &store,
-        &registry,
-        "tag:\"project:ttfm\"",
-        Some("rank:100 memo:x"),
-        QueryType::Tag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!(prompt.recorded_summary.unwrap().tag_ops, 2);
+fn a_move_asks_before_indexing_a_directory_outside_the_index() {
+    let (store, registry, _d, root) = setup(&["a.txt", "sub/x.txt"]);
+    let base = root.parent().unwrap().to_path_buf();
+    let (outside, alias) = (base.join("outside"), base.join("alias"));
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("ext")).unwrap();
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    reindex(&store, &registry, &root);
+    let move_to = |from: &Path, to: &Path| {
+        let mut prompt = MockPrompt {
+            index_answer: false,
+            ..MockPrompt::default()
+        };
+        let (q, e) = (path_q(from), path_q(to));
+        let edit_q = (q.as_str(), e.as_str(), QueryType::Tag);
+        let res = prompted(&store, &registry, edit_q, &mut prompt);
+        (prompt.index_asked, res.fs_ops)
+    };
+
+    let a = root.join("a.txt");
+    for (from, to, asked) in [
+        (&a, outside.join("a.txt"), &outside),
+        (&a, root.join("ext/a.txt"), &outside),
+        (&root, base.join("renamed"), &base),
+    ] {
+        assert_eq!(move_to(from, &to), (vec![asked.clone()], 0), "{to:?}");
+        assert!(a.exists(), "{to:?}");
+    }
+    let mut from = a;
+    for (to, real) in [
+        (root.join("x/y/a.txt"), root.join("x/y/a.txt")),
+        (root.join("sub/../b.txt"), root.join("b.txt")),
+        (alias.join("c.txt"), root.join("c.txt")),
+    ] {
+        assert_eq!(move_to(&from, &to), (vec![], 1), "{to:?}");
+        assert_eq!(find(&store, &registry, &path_q(&real)).len(), 1);
+        from = real;
+    }
 }
 
 #[test]
@@ -607,366 +562,84 @@ fn piped_stdin_without_yes_asks_confirmation() -> anyhow::Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let ttfm_bin = env!("CARGO_BIN_EXE_ttfm");
-    let dir = tempfile::tempdir()?;
-    let root = dir.path().canonicalize()?;
-    let ttfm_home = root.join(".ttfm");
-    let files = root.join("files");
+    let home = tempfile::tempdir()?;
+    let files = home.path().canonicalize()?.join("files");
     std::fs::create_dir_all(&files)?;
-    std::fs::write(files.join("notes.md"), "x")?;
     std::fs::write(files.join("beta.txt"), "b")?;
-    let run =
-        |args: &[&str], input: &str| -> anyhow::Result<std::process::Output> {
-            let mut child = Command::new(ttfm_bin)
-                .env("TTFM_HOME", &ttfm_home)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?;
-            child.stdin.take().unwrap().write_all(input.as_bytes())?;
-            Ok(child.wait_with_output()?)
-        };
+    let registry = TagRegistry::with_standard();
+    let opened = || -> anyhow::Result<Store> {
+        let store = Store::open(home.path().join("db"))?;
+        ttfm::indexing::Indexer::new(&store, &registry).initialize_tables()?;
+        Ok(store)
+    };
+    let store = opened()?;
+    reindex(&store, &registry, &files);
+    tag_item(&store, &registry, "type:status", "strategy:replace");
+    let two = "project:ttfm project:other";
+    tag_item(&store, &registry, "filename:beta.txt", two);
+    drop(store);
 
-    run(&["index", files.to_str().unwrap()], "")?;
-    run(&["-y", "tag", "filename:notes.md", "project:cx2"], "")?;
+    let run = |args: &[&str], input: &str| -> anyhow::Result<String> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ttfm"))
+            .env("TTFM_HOME", home.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(input.as_bytes())?;
+        Ok(String::from_utf8(child.wait_with_output()?.stderr)?)
+    };
+    let count = |q: &str| -> anyhow::Result<usize> {
+        Ok(find(&opened()?, &registry, q).len())
+    };
 
-    let cancelled = run(&["untag", "*:*", "project:cx2"], "n\n")?;
-    assert!(String::from_utf8_lossy(&cancelled.stderr)
-        .contains("Apply these changes? [y/N]: "));
-    let kept = run(&["search", "--short", "project:"], "")?;
-    assert!(String::from_utf8_lossy(&kept.stdout).contains("cx2"));
+    let asked = run(&["untag", "*:*", "project:ttfm"], "n\n")?;
+    assert!(asked.contains("Apply these changes? [y/N]: "), "{asked}");
+    assert_eq!(count("project:ttfm & project:other")?, 1);
 
-    run(&["-y", "untag", "*:*", "project:cx2"], "")?;
-    let removed = run(&["search", "--short", "project:"], "")?;
-    assert!(!String::from_utf8_lossy(&removed.stdout).contains("cx2"));
-
-    run(&["-y", "tag", "type:status", "strategy:replace"], "")?;
-    run(
-        &[
-            "-y",
-            "tag",
-            "filename:beta.txt",
-            "project:ttfm project:other",
-        ],
-        "",
-    )?;
-    let chosen = run(
-        &["tag", "filename:beta.txt & project:*", "status:{1}"],
-        "2\ny\n",
-    )?;
-    assert!(String::from_utf8_lossy(&chosen.stderr).contains("Choice [1-4]: "));
-    let status =
-        run(&["search", "--short", "filename:beta.txt & status:"], "")?;
-    assert!(String::from_utf8_lossy(&status.stdout).contains("ttfm"));
+    let q = "filename:beta.txt & project:*";
+    let asked = run(&["tag", q, "status:{1}"], "2\ny\n")?;
+    assert!(asked.contains("Choice [1-4]: "), "{asked}");
+    assert_eq!(count("filename:beta.txt & status:ttfm")?, 1);
     Ok(())
 }
 
 #[test]
-fn relocate_target_duplicate_aborts_with_duplicate_message() {
-    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
-    let err = edit(
-        &store,
-        &registry,
-        "filename:a.txt | filename:b.txt",
-        Some("filename:same.txt"),
-        QueryType::Tag,
-        None,
-        WriteOptions::noconfirm(),
-        &mut Vec::new(),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("duplicates another target"), "{err}");
-    assert!(!err.contains("already exists"), "{err}");
-    assert!(root.join("a.txt").exists() && root.join("b.txt").exists());
-    assert!(!root.join("same.txt").exists());
-}
-
-#[test]
-fn relocate_target_duplicate_prompt_names_duplicate() {
-    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
-    let mut input = Cursor::new(b"1\n".to_vec());
-    let mut output = Vec::new();
-    let _ = edit_with_io(
-        &store,
-        &registry,
-        "filename:a.txt | filename:b.txt",
-        Some("filename:same.txt"),
-        QueryType::Tag,
-        None,
-        WriteOptions::interactive(),
-        &mut Vec::new(),
-        &mut input,
-        &mut output,
-    );
-    let out = String::from_utf8(output).unwrap();
-    assert!(out.contains("duplicates another target"), "{out}");
-    assert!(!out.contains("already exists"), "{out}");
-    assert!(!root.join("same.txt").exists());
-}
-
-#[test]
-fn path_untag_prompt_warns_the_file_count_and_no_keeps_the_files() {
-    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
-    let mut prompt = MockPrompt {
-        answer: false,
-        ..MockPrompt::default()
-    };
-    let res = edit_with_prompt(
-        &store,
-        &registry,
-        "extension:txt",
-        Some("path:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    let summary = prompt.recorded_summary.unwrap();
-    assert_eq!(summary.fs_ops, 2);
-    assert_eq!(summary.housed_files, 2);
-    assert_eq!(summary.deleted_files, 0);
-    assert!(summary
-        .to_string()
-        .contains("[WARNING: 2 files will be housed into itemfile]"));
-    assert_eq!(res.fs_ops, 0);
-    assert!(root.join("a.txt").exists() && root.join("b.txt").exists());
-}
-
-fn index_prompt(answer: bool) -> MockPrompt {
-    MockPrompt {
-        index_answer: answer,
-        ..MockPrompt::default()
-    }
-}
-
-fn move_interactively(
-    store: &Store,
-    registry: &TagRegistry,
-    q: &str,
-    to: &Path,
-    prompt: &mut MockPrompt,
-) -> EditResponse {
-    edit_with_prompt(
-        store,
-        registry,
-        q,
-        Some(&path_q(to)),
-        QueryType::Tag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        prompt,
-    )
-    .unwrap()
-}
-
-#[test]
-fn path_edit_out_of_the_indexed_directories_asks_and_no_keeps_the_file() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let outside = root.parent().unwrap().join("outside");
-    std::fs::create_dir(&outside).unwrap();
-    let mut prompt = index_prompt(false);
-    let res = move_interactively(
-        &store,
-        &registry,
-        "filename:a.txt",
-        &outside.join("a.txt"),
-        &mut prompt,
-    );
-    assert_eq!(prompt.index_asked, vec![outside]);
-    assert_eq!(res.fs_ops, 0);
-    assert!(root.join("a.txt").exists());
-}
-
-#[test]
-fn path_edit_renaming_an_indexing_directory_asks_to_index_its_parent() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let base = root.parent().unwrap().to_path_buf();
-    let mut prompt = index_prompt(false);
-    let res = move_interactively(
-        &store,
-        &registry,
-        &path_q(&root),
-        &base.join("renamed"),
-        &mut prompt,
-    );
-    assert_eq!(prompt.index_asked, vec![base]);
-    assert_eq!(res.fs_ops, 0);
-    assert!(root.join("a.txt").exists());
-}
-
-#[test]
-fn path_edit_inside_the_indexed_directories_does_not_ask_to_index() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let mut prompt = index_prompt(false);
-    let res = move_interactively(
-        &store,
-        &registry,
-        "filename:a.txt",
-        &root.join("x/y/a.txt"),
-        &mut prompt,
-    );
-    assert!(prompt.index_asked.is_empty());
-    assert_eq!(res.fs_ops, 1);
-    assert!(root.join("x/y/a.txt").exists());
-}
-
-#[test]
-fn path_edit_through_a_symlink_out_of_the_index_asks_with_the_real_directory() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let elsewhere = root.parent().unwrap().join("elsewhere");
-    std::fs::create_dir(&elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, root.join("ext")).unwrap();
-    reindex(&store, &registry, &root);
-    let mut prompt = index_prompt(false);
-    let res = move_interactively(
-        &store,
-        &registry,
-        "filename:a.txt",
-        &root.join("ext/a.txt"),
-        &mut prompt,
-    );
-    assert_eq!(prompt.index_asked, vec![elsewhere.clone()]);
-    assert_eq!(res.fs_ops, 0);
-    assert!(root.join("a.txt").exists());
-}
-
-#[test]
-fn path_edit_through_dot_dot_inside_the_index_does_not_ask_to_index() {
-    let (store, registry, _d, root) = setup(&["a.txt", "sub/x.txt"]);
-    let mut prompt = index_prompt(false);
-    let res = move_interactively(
-        &store,
-        &registry,
-        "filename:a.txt",
-        &root.join("sub/../b.txt"),
-        &mut prompt,
-    );
-    assert!(prompt.index_asked.is_empty());
-    assert_eq!(res.fs_ops, 1);
-    assert_eq!(
-        find(&store, &registry, &path_q(&root.join("b.txt"))).len(),
-        1
-    );
-}
-
-#[test]
-fn path_edit_through_a_symlink_to_the_index_does_not_ask_to_index() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let alias = root.parent().unwrap().join("alias");
-    std::os::unix::fs::symlink(&root, &alias).unwrap();
-    let mut prompt = index_prompt(false);
-    let res = move_interactively(
-        &store,
-        &registry,
-        "filename:a.txt",
-        &alias.join("b.txt"),
-        &mut prompt,
-    );
-    assert!(prompt.index_asked.is_empty());
-    assert_eq!(res.fs_ops, 1);
-    assert!(root.join("b.txt").exists());
-}
-
-#[test]
-fn replace_asks_once_with_old_and_new() {
-    let (store, registry, _d, _root) = setup(&["a.txt"]);
-    tag_item(&store, &registry, "filename:a.txt", "project:A");
-    let mut prompt = MockPrompt::default();
-    let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
-    replace_with_prompt(
-        &store,
-        &registry,
-        "project:A",
-        "status:A",
-        opts,
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!(prompt.confirmations, 1);
-    let summary = prompt.recorded_summary.unwrap();
-    assert!(summary
-        .to_string()
-        .starts_with("Replace project:A → status:A\n"));
-    assert_eq!(summary.tag_ops, 2);
-}
-
-#[test]
-fn replace_choice_deletes_only_the_old_label_behind_the_chosen_new() {
-    let (store, registry, _d, _root) = setup(&["a.txt"]);
-    tag_item(&store, &registry, "filename:a.txt", "project:A project:B");
-    let mut prompt = MockPrompt {
-        replace_answer: Some(ReplaceChoice {
-            label: Label::from("B"),
-            for_all: false,
-        }),
-        ..MockPrompt::default()
-    };
-    let res = replace_with_prompt(
-        &store,
-        &registry,
-        "project:*",
-        "name:{1}",
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!((res.updated, res.deleted), (1, 1));
-    assert_eq!(find(&store, &registry, "name:B & project:A").len(), 1);
-    assert!(find(&store, &registry, "project:B").is_empty());
-}
-
-#[test]
-fn replace_prompt_warns_that_files_will_be_deleted() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let mut prompt = MockPrompt {
-        answer: false,
-        ..MockPrompt::default()
-    };
-    replace_with_prompt(
-        &store,
-        &registry,
-        &path_q(&root.join("a.txt")),
-        "project:A",
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    let summary = prompt.recorded_summary.unwrap();
-    assert_eq!(summary.housed_files, 1);
-    assert_eq!(summary.deleted_files, 0);
-    assert!(summary
-        .to_string()
-        .contains("[WARNING: 1 files will be housed into itemfile]"));
-    assert!(root.join("a.txt").exists());
-}
-
-#[test]
-fn replace_prompt_names_the_target_under_old_and_new() {
-    let (store, registry, _d, _root) = setup(&["a.txt"]);
-    tag_item(&store, &registry, "filename:a.txt", "project:A status:wip");
-    let mut prompt = MockPrompt {
-        answer: false,
-        ..MockPrompt::default()
-    };
-    replace_with_prompt(
-        &store,
-        &registry,
-        "project:A & status:wip",
-        "status:done",
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert!(prompt.recorded_summary.unwrap().to_string().starts_with(
-        "Replace project:A & status:wip → status:done\nTarget: status:wip\n"
-    ));
+fn an_edit_that_asks_nothing_does_not_wait_for_stdin() {
+    let held = std::io::stdin().lock();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = TagRegistry::with_standard();
+        let store = ttfm::db::Store::open(dir.path().join(".ttfm/db")).unwrap();
+        ttfm::indexing::Indexer::new(&store, &registry)
+            .initialize_tables()
+            .unwrap();
+        let options = WriteOptions::noconfirm;
+        crate::cases::tag(&store, &registry, "note:memo", "kind:a").unwrap();
+        ttfm::edit::replace(
+            &store,
+            &registry,
+            "kind:a",
+            "kind:b",
+            options(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        ttfm::edit::decal(
+            &store,
+            &registry,
+            "kind:b",
+            "kind:",
+            "new::",
+            options(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        done.send(()).unwrap();
+    });
+    let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
+    drop(held);
+    outcome.expect("the edit waited for stdin");
 }

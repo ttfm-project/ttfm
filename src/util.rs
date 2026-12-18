@@ -479,6 +479,15 @@ pub fn drop_glob_escapes(s: &str) -> String {
     result
 }
 
+pub fn escape_globs(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let escape = matches!(c, '*' | '?' | '[' | ']' | '\\');
+            escape.then_some('\\').into_iter().chain([c])
+        })
+        .collect()
+}
+
 pub fn literal_unless_glob(pattern: String) -> String {
     if is_glob_pattern(&pattern) {
         pattern
@@ -748,4 +757,21 @@ mod tests {
         assert!(ym_start < ym_end);
         // 2013/1/1 00:00:00 〜 2013/1/31 23:59:59 のはず
     }
+}
+
+pub fn list_paths(paths: &[std::path::PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("{p:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn distinct<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    items.into_iter().fold(Vec::new(), |mut out, x| {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+        out
+    })
 }

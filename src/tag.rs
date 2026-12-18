@@ -901,6 +901,7 @@ impl TagRegistry {
         reg.register(RemovedFileIsDirFn);
         reg.register(RemovedFileFn);
         reg.register(ItemfileFn);
+        reg.register(FilelinkFn);
         reg
     }
 
@@ -2204,6 +2205,58 @@ impl Edit for ItemIdFn {
         Label::other(Bitical::Integer(id)).to_ok()
     }
 }
+fn interpret_item_id(
+    stype: SType,
+    first: &Operand,
+    op: ComparisonOp,
+    label: &Label,
+) -> Result<QueryNode> {
+    let s = label.as_str();
+    if crate::util::is_glob_pattern(&s) {
+        if let Some(Ok(crate::query::format::ItemIdRange { lo, hi })) =
+            crate::query::format::ItemIdRange::parse(&s)
+        {
+            return QueryNode::And(vec![
+                QueryNode::Comparison(ComparisonNode {
+                    first: first.clone(),
+                    rest: vec![(
+                        ComparisonOp::Label(BasicOp::Ge),
+                        Operand::Literal(TypedTag::new(stype, lo).label),
+                    )],
+                }),
+                QueryNode::Comparison(ComparisonNode {
+                    first: first.clone(),
+                    rest: vec![(
+                        ComparisonOp::Label(BasicOp::Le),
+                        Operand::Literal(TypedTag::new(stype, hi).label),
+                    )],
+                }),
+            ])
+            .to_ok();
+        }
+        if !crate::util::is_full_match_glob(&s) {
+            return Err(crate::query::error::tag_value_not_interpretable(
+                stype.as_str(),
+                &s,
+            ));
+        }
+        return QueryNode::Comparison(ComparisonNode {
+            first: first.clone(),
+            rest: vec![(op, Operand::Literal(label.clone()))],
+        })
+        .to_ok();
+    }
+    let normalized =
+        Label::other(crate::db::identifier::parse(&s).map_err(|_| {
+            crate::query::error::tag_value_not_interpretable(stype.as_str(), &s)
+        })?);
+    QueryNode::Comparison(ComparisonNode {
+        first: first.clone(),
+        rest: vec![(op, Operand::Literal(normalized))],
+    })
+    .to_ok()
+}
+
 impl Query for ItemIdFn {
     fn logical_role(&self) -> LogicalRole {
         LogicalRole::Fixed
@@ -2217,56 +2270,51 @@ impl Query for ItemIdFn {
         op: ComparisonOp,
         label: &Label,
     ) -> Result<QueryNode> {
-        let s = label.as_str();
-        if crate::util::is_glob_pattern(&s) {
-            if let Some(Ok(crate::query::format::ItemIdRange { lo, hi })) =
-                crate::query::format::ItemIdRange::parse(&s)
-            {
-                return QueryNode::And(vec![
-                    QueryNode::Comparison(ComparisonNode {
-                        first: first.clone(),
-                        rest: vec![(
-                            ComparisonOp::Label(BasicOp::Ge),
-                            Operand::Literal(
-                                TypedTag::new(SType::ItemId, lo).label,
-                            ),
-                        )],
-                    }),
-                    QueryNode::Comparison(ComparisonNode {
-                        first: first.clone(),
-                        rest: vec![(
-                            ComparisonOp::Label(BasicOp::Le),
-                            Operand::Literal(
-                                TypedTag::new(SType::ItemId, hi).label,
-                            ),
-                        )],
-                    }),
-                ])
-                .to_ok();
-            }
-            if !crate::util::is_full_match_glob(&s) {
-                return Err(crate::query::error::tag_value_not_interpretable(
-                    "item_id", &s,
-                ));
-            }
-            return QueryNode::Comparison(ComparisonNode {
-                first: first.clone(),
-                rest: vec![(op, Operand::Literal(label.clone()))],
-            })
-            .to_ok();
-        }
-        let normalized =
-            Label::other(crate::db::identifier::parse(&s).map_err(|_| {
-                crate::query::error::tag_value_not_interpretable("item_id", &s)
-            })?);
-        QueryNode::Comparison(ComparisonNode {
-            first: first.clone(),
-            rest: vec![(op, Operand::Literal(normalized))],
-        })
-        .to_ok()
+        interpret_item_id(SType::ItemId, first, op, label)
     }
     fn expand_projection(&self, tagtype: &TagType) -> QueryNode {
         QueryNode::base_nest(Operand::from(tagtype.clone()))
+    }
+}
+
+// --- FilelinkFn ---
+pub(crate) struct FilelinkFn;
+impl TagFunction for FilelinkFn {
+    fn name(&self) -> &str {
+        SType::Filelink.into()
+    }
+    fn query(&self) -> &dyn Query {
+        self
+    }
+    fn edit(&self) -> Option<&dyn Edit> {
+        Some(self)
+    }
+}
+impl Edit for FilelinkFn {
+    fn strategy(&self) -> EditStrategy {
+        EditStrategy::Append
+    }
+    fn validate(&self, raw: &str, _quoted: bool) -> Result<Label> {
+        let id = crate::db::identifier::parse(raw)?;
+        if Origin::within(id) != Origin::File {
+            bail!(
+                "filelink needs the id of an item with a file, such as File(2): {raw:?}"
+            );
+        }
+        Label::other(Bitical::Integer(id)).to_ok()
+    }
+}
+impl Query for FilelinkFn {
+    fn logical_type(&self) -> LogicalType {
+        LogicalType::Integer
+    }
+    fn interpret(
+        &self,
+        first: &Operand,
+        op: ComparisonOp,
+        label: &Label,
+    ) -> Result<QueryNode> {
+        interpret_item_id(SType::Filelink, first, op, label)
     }
 }
 
@@ -2751,6 +2799,22 @@ impl Query for ItemfileFn {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn filelink_keeps_an_integer_and_reads_the_local_form() {
+        let reg = TagRegistry::with_standard();
+        let edit = reg.edit_of(&SType::Filelink.into()).unwrap();
+        let label = edit.validate("File(2)", false).unwrap();
+        assert_eq!(
+            label.value(),
+            Bitical::Integer(Origin::File.block_lo() + 2)
+        );
+        assert_eq!(
+            TypedTag::retag(SType::Filelink, &label).as_str(),
+            "File(2)"
+        );
+        assert!(edit.validate("User(2)", false).is_err());
+    }
 
     struct SimpleTag;
     impl TagFunction for SimpleTag {

@@ -28,18 +28,22 @@ use crate::cli::interactive::state::State;
 use crate::cli::progress::MultiStageProgressView;
 use crate::config::Config;
 use crate::db::Store;
+use crate::edit::new_target::NewTarget;
+use crate::edit::EditResponse;
 use crate::edit::{
-    edit_with_io, refresh_query, replace_with_io, QueryType, WriteOptions,
+    decal_with_io, edit_with_io, refresh_query, replace_with_io, QueryType,
+    WriteOptions,
 };
 use crate::indexing::Indexer;
 use crate::query::error::OrderKeyNotApplicable;
 use crate::response::SearchResponse;
-use crate::search::{search, SearchOptions};
+use crate::search::{result_cache, search, SearchOptions};
 use crate::tag::TagRegistry;
-use crate::types::{ItemId, Order, SType, Seed, TypedTag};
+use crate::types::{ItemId, Order, Seed};
 
 pub const INTERACTIVE_PAGE_SIZE: usize = 20;
 const MAX_HOUSED_REFRESH_IDS: usize = 20;
+const MAX_EDITED_REFRESH_IDS: usize = 1000;
 
 const REORDER_GUIDE: &str = "Use 'o default' to return to the default order, or 'o <order>' to choose another.";
 
@@ -57,6 +61,11 @@ pub enum Command {
     Replace {
         old: String,
         new: String,
+    },
+    Decal {
+        from: String,
+        type_query: String,
+        to: String,
     },
     Index(Vec<PathBuf>),
     ClearIndex {
@@ -107,10 +116,16 @@ impl fmt::Display for CommandParseError {
                 )
             }
             CommandParseError::QuoteRequired(cmd) => {
-                let (first, second) = argument_names(cmd);
+                let (last, quoted) = argument_names(cmd).split_last().unwrap();
+                let usage: Vec<String> = quoted
+                    .iter()
+                    .map(|a| format!("\"<{a}>\""))
+                    .chain([format!("<{last}>")])
+                    .collect();
                 write!(
                     f,
-                    "First argument to '{cmd}' must be enclosed in double quotes: {cmd} \"<{first}>\" <{second}>"
+                    "Arguments to '{cmd}' except the last must be enclosed in double quotes: {cmd} {}",
+                    usage.join(" ")
                 )
             }
             CommandParseError::MissingArgument(arg) => {
@@ -172,18 +187,19 @@ fn strip_matching_quotes(s: &str) -> &str {
     s
 }
 
-fn argument_names(cmd_name: &str) -> (&'static str, &'static str) {
+fn argument_names(cmd_name: &str) -> &'static [&'static str] {
     match cmd_name {
-        "r" => ("old", "new"),
-        _ => ("search_query", "edit_query"),
+        "r" => &["old", "new"],
+        "d" => &["from", "type_query", "to"],
+        _ => &["search_query", "edit_query"],
     }
 }
 
-pub fn parse_quoted_search_and_rest(
-    rest: &str,
+fn take_quoted<'a>(
+    rest: &'a str,
     cmd_name: &str,
-) -> Result<(String, String), CommandParseError> {
-    let (first, second) = argument_names(cmd_name);
+    argument: &str,
+) -> Result<(String, &'a str), CommandParseError> {
     let trimmed = rest.trim_start();
     if !trimmed.starts_with('"') {
         return Err(CommandParseError::QuoteRequired(cmd_name.to_string()));
@@ -206,41 +222,52 @@ pub fn parse_quoted_search_and_rest(
             }
         }
     }
-
-    if let Some(idx) = close_pos {
-        let raw_search_query = &after_open[..idx];
-        let search_query = raw_search_query.replace("\\\"", "\"");
-        if search_query.trim().is_empty() {
-            return Err(CommandParseError::MissingArgument(first.to_string()));
-        }
-        let remaining = after_open[idx + 1..].trim();
-        if remaining.is_empty() {
-            return Err(CommandParseError::MissingArgument(second.to_string()));
-        }
-        let edit_query = if remaining == "\"\"" {
-            if matches!(cmd_name, "u" | "r") {
-                return Err(CommandParseError::MissingArgument(
-                    second.to_string(),
-                ));
-            }
-            String::new()
-        } else if remaining.starts_with('"')
-            && remaining.ends_with('"')
-            && remaining.len() >= 2
-        {
-            let inner = &remaining[1..remaining.len() - 1];
-            if !inner.contains('"') || inner.contains("\\\"") {
-                inner.replace("\\\"", "\"").trim().to_string()
-            } else {
-                remaining.to_string()
-            }
-        } else {
-            remaining.to_string()
-        };
-        Ok((search_query, edit_query))
-    } else {
-        Err(CommandParseError::QuoteRequired(cmd_name.to_string()))
+    let Some(idx) = close_pos else {
+        return Err(CommandParseError::QuoteRequired(cmd_name.to_string()));
+    };
+    let value = after_open[..idx].replace("\\\"", "\"");
+    if value.trim().is_empty() {
+        return Err(CommandParseError::MissingArgument(argument.to_string()));
     }
+    Ok((value, &after_open[idx + 1..]))
+}
+
+fn last_argument(
+    rest: &str,
+    cmd_name: &str,
+    argument: &str,
+) -> Result<String, CommandParseError> {
+    let remaining = rest.trim();
+    if remaining.is_empty() {
+        return Err(CommandParseError::MissingArgument(argument.to_string()));
+    }
+    if remaining == "\"\"" {
+        if matches!(cmd_name, "u" | "r" | "d") {
+            return Err(CommandParseError::MissingArgument(
+                argument.to_string(),
+            ));
+        }
+        return Ok(String::new());
+    }
+    if remaining.starts_with('"')
+        && remaining.ends_with('"')
+        && remaining.len() >= 2
+    {
+        let inner = &remaining[1..remaining.len() - 1];
+        if !inner.contains('"') || inner.contains("\\\"") {
+            return Ok(inner.replace("\\\"", "\"").trim().to_string());
+        }
+    }
+    Ok(remaining.to_string())
+}
+
+pub fn parse_quoted_search_and_rest(
+    rest: &str,
+    cmd_name: &str,
+) -> Result<(String, String), CommandParseError> {
+    let names = argument_names(cmd_name);
+    let (first, rest) = take_quoted(rest, cmd_name, names[0])?;
+    Ok((first, last_argument(rest, cmd_name, names[1])?))
 }
 
 pub fn parse_command(
@@ -307,6 +334,19 @@ pub fn parse_command(
             }
             let (old, new) = parse_quoted_search_and_rest(rest, "r")?;
             Ok(Command::Replace { old, new })
+        }
+        "d" => {
+            if !is_searched {
+                return Err(CommandParseError::DisabledInInit('d'));
+            }
+            let names = argument_names("d");
+            let (from, rest) = take_quoted(rest, "d", names[0])?;
+            let (type_query, rest) = take_quoted(rest, "d", names[1])?;
+            Ok(Command::Decal {
+                from,
+                type_query,
+                to: last_argument(rest, "d", names[2])?,
+            })
         }
         "i" => {
             if is_searched {
@@ -378,8 +418,7 @@ pub fn parse_command(
 }
 
 fn render_response<W: Write>(
-    resp: &crate::response::SearchResponse,
-    query: &str,
+    resp: SearchResponse,
     state: &mut State,
     store: &Store,
     registry: &TagRegistry,
@@ -393,8 +432,8 @@ fn render_response<W: Write>(
     let paging = print_results_with_options(
         store,
         registry,
-        resp,
-        query,
+        &resp,
+        &resp.query,
         INTERACTIVE_PAGE_SIZE,
         output,
         FormatOptions {
@@ -413,46 +452,25 @@ fn render_response<W: Write>(
     } else {
         None
     });
+    state.set_page(resp);
     print_menu(output, state)?;
     Ok(())
 }
 
-fn render_current_page<W: Write, E: Write>(
+fn redraw_page<W: Write>(
     state: &mut State,
     store: &Store,
     registry: &TagRegistry,
     output: &mut W,
-    err_out: &mut E,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (query, cid, page_start, order, seed) = match state {
-        State::Searched {
-            query,
-            cid,
-            page_start,
-            order,
-            seed,
-            ..
-        } => (
-            query.clone(),
-            cid.clone(),
-            *page_start,
-            order.clone(),
-            *seed,
-        ),
-        _ => return Ok(()),
+    let Some(mut page) = state.take_page() else {
+        return Ok(());
     };
-    let opts = SearchOptions {
-        n: Some(INTERACTIVE_PAGE_SIZE),
-        offset: Some(page_start),
-        cid,
-        cache: true,
-        order,
-        seed,
-        short: false,
-    };
-    let mut sink = ColorWarningSink { writer: err_out };
-    let resp = search(store, registry, &query, opts, &mut sink)?;
-    render_response(&resp, &query, state, store, registry, output)
+    page.progress.is_done = !page
+        .cid
+        .as_deref()
+        .is_some_and(|cid| result_cache(store).is_generating(cid));
+    render_response(page, state, store, registry, output)
 }
 
 fn housed_refresh_query(housed_items: &[ItemId]) -> Option<String> {
@@ -462,14 +480,29 @@ fn housed_refresh_query(housed_items: &[ItemId]) -> Option<String> {
     if housed_items.len() > MAX_HOUSED_REFRESH_IDS {
         return Some("itemfile:*".to_string());
     }
-    let parts: Vec<String> = housed_items
-        .iter()
-        .map(|id| {
-            let label = TypedTag::new(SType::ItemId, id.as_i64()).as_str();
-            format!("item_id:{label}")
-        })
-        .collect();
-    Some(parts.join(" | "))
+    Some(crate::search::item_ids_query(housed_items.iter().copied()))
+}
+
+fn edited_items_query<W: Write>(
+    resp: &EditResponse,
+    output: &mut W,
+) -> std::io::Result<Option<String>> {
+    if resp.edited_items.is_empty() {
+        return Ok(None);
+    }
+    if resp.edited_items.len() > MAX_EDITED_REFRESH_IDS {
+        writeln!(
+            output,
+            "Showing {MAX_EDITED_REFRESH_IDS} of {} edited items.",
+            resp.edited_items.len()
+        )?;
+    }
+    Ok(Some(crate::search::item_ids_query(
+        resp.edited_items
+            .iter()
+            .take(MAX_EDITED_REFRESH_IDS)
+            .copied(),
+    )))
 }
 
 fn report_refresh_error<W: Write, E: Write>(
@@ -653,7 +686,7 @@ fn render_search_response<W: Write>(
         resp.total_count,
         resp.has_more,
     );
-    render_response(&resp, query, state, store, registry, output)
+    render_response(resp, state, store, registry, output)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -759,8 +792,20 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             writeln!(output, "{}", format_tag_result(&resp))?;
 
             if resp.updated > 0 || resp.deleted > 0 || resp.fs_ops > 0 {
-                refresh_after_edit(
-                    &search_query,
+                let creates =
+                    matches!(NewTarget::parse(&search_query), Ok(Some(_)));
+                let edited = if creates || !resp.renumbered.is_empty() {
+                    edited_items_query(&resp, output)?
+                } else {
+                    None
+                };
+                let query = edited
+                    .as_deref()
+                    .filter(|_| creates)
+                    .unwrap_or(&search_query);
+                refresh_after_edit_with_fallback(
+                    query,
+                    edited.as_deref(),
                     state,
                     store,
                     registry,
@@ -850,13 +895,59 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             };
             writeln!(output, "{}", format_replace_result(&resp))?;
             if resp.updated > 0 || resp.deleted > 0 || resp.fs_ops > 0 {
-                refresh_after_edit(
-                    &refresh_query(&old, &new, registry),
+                let edited = if resp.renumbered.is_empty() {
+                    None
+                } else {
+                    edited_items_query(&resp, output)?
+                };
+                let query = refresh_query(&old, &new, registry);
+                refresh_after_edit_with_fallback(
+                    &query,
+                    edited.as_deref(),
                     state,
                     store,
                     registry,
                     output,
                     err_out,
+                )?;
+            }
+        }
+        Command::Decal {
+            from,
+            type_query,
+            to,
+        } => {
+            let resp = match decal_with_io(
+                store,
+                registry,
+                &from,
+                &type_query,
+                &to,
+                write_options,
+                &mut sink,
+                input,
+                output,
+            ) {
+                Ok(r) => r,
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(is_prompt_cancelled) =>
+                {
+                    writeln!(output, "Cancelled.")?;
+                    print_menu(output, state)?;
+                    return Ok(true);
+                }
+                Err(e) => {
+                    writeln!(err_out, "Error: {e}")?;
+                    state.clear();
+                    print_menu(output, state)?;
+                    return Ok(true);
+                }
+            };
+            writeln!(output, "{}", format_tag_result(&resp))?;
+            if let Some(query) = edited_items_query(&resp, output)? {
+                refresh_after_edit(
+                    &query, state, store, registry, output, err_out,
                 )?;
             }
         }
@@ -932,7 +1023,7 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             };
             if let Some(next) = next_opt {
                 state.push_col_offset(next);
-                render_current_page(state, store, registry, output, err_out)?;
+                redraw_page(state, store, registry, output)?;
             } else {
                 writeln!(output, "No more columns.")?;
                 print_menu(output, state)?;
@@ -941,7 +1032,7 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
         Command::PrevCols => {
             if state.can_prev_cols() {
                 state.pop_col_offset();
-                render_current_page(state, store, registry, output, err_out)?;
+                redraw_page(state, store, registry, output)?;
             } else {
                 writeln!(output, "Already at first columns.")?;
                 print_menu(output, state)?;
@@ -1092,6 +1183,7 @@ Commands:
   t \"<search_query>\" <edit> \x1b[2m# Add or update tags (empty store)\x1b[0m n \x1b[2m# Next page of search results\x1b[0m
   u \"<search_query>\" <tag>  \x1b[2m# Remove tags from matched items\x1b[0m  < \x1b[2m# Show left columns (horizontal scroll)\x1b[0m
   r \"<old>\" <new>           \x1b[2m# Replace the last tag of <old>\x1b[0m
+  d \"<from>\" \"<types>\" <to> \x1b[2m# Copy tags of <from> to <to> (or new::)\x1b[0m
   i <paths>...              \x1b[2m# Index directories (Init only)\x1b[0m   > \x1b[2m# Show right columns (horizontal scroll)\x1b[0m
   clear [all [<id> | *]]     \x1b[2m# Clear file index or database\x1b[0m    h \x1b[2m# Show this help\x1b[0m / m \x1b[2m# Show menu\x1b[0m
   q                         \x1b[2m# Clear search context / Quit\x1b[0m
@@ -1172,6 +1264,7 @@ pub fn print_menu<W: Write>(out: &mut W, state: &State) -> std::io::Result<()> {
                 "t \x1b[2mtag\x1b[0m".to_string(),
                 "u \x1b[2muntag\x1b[0m".to_string(),
                 "r \x1b[2mreplace\x1b[0m".to_string(),
+                "d \x1b[2mdecal\x1b[0m".to_string(),
             ];
             if shape.applies_order {
                 items.push("o \x1b[2morder\x1b[0m".to_string());
@@ -1211,6 +1304,33 @@ mod tests {
             false,
         );
         state
+    }
+
+    #[test]
+    fn d_takes_two_quoted_arguments_and_the_rest() {
+        assert_eq!(
+            parse_command(
+                "d \"tag:\\\"a:b\\\"\" \"*: - path:\" new:::/to/{1}",
+                true
+            ),
+            Ok(Command::Decal {
+                from: "tag:\"a:b\"".into(),
+                type_query: "*: - path:".into(),
+                to: "new:::/to/{1}".into()
+            })
+        );
+        assert_eq!(
+            parse_command("d \"a:b\" *: new::", true),
+            Err(CommandParseError::QuoteRequired("d".into()))
+        );
+        assert_eq!(
+            parse_command("d \"a:b\" \"*:\"", true),
+            Err(CommandParseError::MissingArgument("to".into()))
+        );
+        assert_eq!(
+            parse_command("d \"a:b\" \"*:\" new::", false),
+            Err(CommandParseError::DisabledInInit('d'))
+        );
     }
 
     #[test]

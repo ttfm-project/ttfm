@@ -644,12 +644,19 @@ pub fn print_simple_results_to_writer(
     Ok(())
 }
 
+fn push_renumbered(msg: &mut String, resp: &EditResponse) {
+    for (old, new) in &resp.renumbered {
+        msg.push_str(&format!(", {old} → {new}"));
+    }
+}
+
 pub fn format_tag_result(resp: &EditResponse) -> String {
     let mut msg =
         format!("Updated tags: {}, files: {}", resp.updated, resp.fs_ops);
     if resp.new_items > 0 {
         msg.push_str(&format!(", Add Items: {}", resp.new_items));
     }
+    push_renumbered(&mut msg, resp);
     msg.push('.');
     if resp.has_skipped {
         msg.push_str(" (Some items skipped)");
@@ -681,6 +688,7 @@ pub fn format_replace_result(resp: &EditResponse) -> String {
     if resp.new_items > 0 {
         msg.push_str(&format!(", Add Items: {}", resp.new_items));
     }
+    push_renumbered(&mut msg, resp);
     msg.push('.');
     if resp.has_skipped {
         msg.push_str(" (Some items skipped)");
@@ -690,6 +698,26 @@ pub fn format_replace_result(resp: &EditResponse) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tag_and_replace_results_show_the_old_and_new_id_of_a_note() {
+        use crate::types::{ItemId, Origin};
+        let renumbered = vec![(
+            ItemId::Stored(0),
+            ItemId::Stored(Origin::File.block_lo() + 4),
+        )];
+        let resp = EditResponse {
+            updated: 1,
+            fs_ops: 1,
+            renumbered,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_tag_result(&resp),
+            "Updated tags: 1, files: 1, User(0) → File(4)."
+        );
+        assert!(format_replace_result(&resp).ends_with(", User(0) → File(4)."));
+    }
+
     use super::*;
     use crate::response::Representative;
     use crate::types::{ItemId, ItemKind, Origin, SType, TypedTag};

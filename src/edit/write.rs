@@ -19,6 +19,22 @@ pub enum WriteAction {
 }
 
 impl WriteAction {
+    pub(crate) fn item(&self) -> ItemId {
+        match self {
+            WriteAction::Add { item, .. }
+            | WriteAction::Delete { item, .. } => *item,
+        }
+    }
+
+    pub(crate) fn with_item(self, item: ItemId) -> Self {
+        match self {
+            WriteAction::Add { tags, .. } => WriteAction::Add { item, tags },
+            WriteAction::Delete { tags, .. } => {
+                WriteAction::Delete { item, tags }
+            }
+        }
+    }
+
     pub(crate) fn replaced_tags(
         &self,
     ) -> impl Iterator<Item = (ItemId, &TypedTag)> {
@@ -37,6 +53,14 @@ impl WriteAction {
 pub enum TagOp {
     Append(TypedTag),
     Replace(TypedTag),
+}
+
+impl TagOp {
+    pub(crate) fn tag(&self) -> &TypedTag {
+        match self {
+            TagOp::Append(t) | TagOp::Replace(t) => t,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -293,7 +317,6 @@ pub fn write(
                 let item_id = item.as_i64();
                 let mut item_kind: Option<String> = None;
                 let mut content: Option<String> = None;
-                let mut name: Option<String> = None;
 
                 for op in tags {
                     let tag = match op {
@@ -306,10 +329,6 @@ pub fn write(
                         TagType::Base(SType::Content) => {
                             content = Some(tag.as_str())
                         }
-                        TagType::Base(SType::Name) => {
-                            name = Some(tag.as_str());
-                            ut_inserts.push((item_id, tag));
-                        }
                         _ => ut_inserts.push((item_id, tag)),
                     }
                 }
@@ -317,18 +336,15 @@ pub fn write(
                 if item_kind.is_some() || content.is_some() {
                     let rank =
                         determine_initial_rank(&item_ranks, registry, item_id);
-                    let name_str = name.or_else(|| {
-                        (Origin::within(item_id) == Origin::Builtin)
-                            .then(|| {
-                                let offset = (item_id
-                                    - Origin::Builtin.block_lo())
-                                    as u32;
-                                registry
-                                    .builtin_name_for_offset(offset)
-                                    .map(|s| s.to_string())
-                            })
-                            .flatten()
-                    });
+                    let name_str = (Origin::within(item_id) == Origin::Builtin)
+                        .then(|| {
+                            let offset =
+                                (item_id - Origin::Builtin.block_lo()) as u32;
+                            registry
+                                .builtin_name_for_offset(offset)
+                                .map(|s| s.to_string())
+                        })
+                        .flatten();
                     ir_inserts.push((
                         item_id,
                         Some(rank),

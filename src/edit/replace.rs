@@ -1,4 +1,7 @@
-use super::confirm::{self, ConfirmPrompt, IoConfirmPrompt, ReplaceSummary};
+use super::confirm::{
+    self, ConfirmPrompt, IoConfirmPrompt, ReplaceSummary, StdinLines,
+    SummaryNotes,
+};
 use super::modify::{effective_strategy, resolve_nodes, ResolvedNode};
 use super::parse::{parse_edit_query, EditQuery};
 use super::search_and_apply_captures::{
@@ -33,7 +36,6 @@ pub fn replace(
     options: WriteOptions,
     sink: &mut dyn WarningSink,
 ) -> Result<EditResponse> {
-    let stdin = std::io::stdin();
     replace_with_io(
         store,
         registry,
@@ -41,7 +43,7 @@ pub fn replace(
         new,
         options,
         sink,
-        &mut stdin.lock(),
+        &mut StdinLines::default(),
         &mut std::io::stderr(),
     )
 }
@@ -149,12 +151,15 @@ pub fn replace_with_prompt(
         skipped,
         &item_edits,
         &options,
-        cast.clone(),
-        Some(ReplaceSummary {
-            old: old.to_string(),
-            new: new.to_string(),
-            target: old[target.span.clone()].to_string(),
-        }),
+        SummaryNotes {
+            cast_info: cast.clone(),
+            replacing: Some(ReplaceSummary {
+                old: old.to_string(),
+                new: new.to_string(),
+                target: old[target.span.clone()].to_string(),
+            }),
+            ..Default::default()
+        },
         prompt,
     )?
     else {

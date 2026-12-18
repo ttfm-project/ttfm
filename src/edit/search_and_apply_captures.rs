@@ -7,6 +7,7 @@ use crate::response::Item;
 use crate::search::SearchOptions;
 use crate::tag::{self, TagRegistry};
 use crate::types::{TagType, TypedTag};
+use crate::util::escape_globs;
 use anyhow::{anyhow, bail, Result};
 use pest::iterators::{Pair, Pairs};
 use pest::Parser as _;
@@ -212,19 +213,17 @@ impl Unit {
 pub(super) fn braced_parts(q: &EditQuery) -> impl Iterator<Item = &str> {
     q.nodes.iter().flat_map(|n| {
         n.tag_type
-            .parts
-            .iter()
-            .chain(n.label.iter().flat_map(|l| l.parts.iter()))
-            .filter_map(|p| match p {
-                LeafPart::Braced(s) => Some(s.as_str()),
-                LeafPart::Text(_) => None,
-            })
+            .braced()
+            .chain(n.label.iter().flat_map(EditQueryLeaf::braced))
     })
 }
 
-fn resolve_refs(parsed: &EditQuery, total: usize) -> Result<HashSet<usize>> {
+pub(super) fn resolve_refs<'a>(
+    braced: impl Iterator<Item = &'a str>,
+    total: usize,
+) -> Result<HashSet<usize>> {
     let mut referenced = HashSet::new();
-    for braced in braced_parts(parsed) {
+    for braced in braced {
         let n: usize = braced.parse().map_err(|_| {
             anyhow!("capture reference {{{braced}}} is not a number")
         })?;
@@ -358,7 +357,9 @@ fn hits_for_unit(reg: &TagRegistry, item: &Item, unit: &Unit) -> Vec<Binding> {
     bindings_of(unit, raw)
 }
 
-fn cartesian_bindings(axes: Vec<Vec<Binding>>) -> Vec<HashMap<usize, String>> {
+pub(super) type Captured = HashMap<usize, String>;
+
+fn cartesian_bindings(axes: Vec<Vec<Binding>>) -> Vec<Captured> {
     axes.into_iter().fold(vec![HashMap::new()], |acc, hits| {
         acc.into_iter()
             .flat_map(|base| {
@@ -372,9 +373,9 @@ fn cartesian_bindings(axes: Vec<Vec<Binding>>) -> Vec<HashMap<usize, String>> {
     })
 }
 
-fn materialise_leaf(
+pub(super) fn materialise_leaf(
     leaf: &EditQueryLeaf,
-    bindings: &HashMap<usize, String>,
+    bindings: &Captured,
 ) -> Option<EditQueryLeaf> {
     let mut parts = Vec::with_capacity(leaf.parts.len());
     for part in &leaf.parts {
@@ -383,7 +384,7 @@ fn materialise_leaf(
             LeafPart::Braced(s) => {
                 let n: usize =
                     s.parse().expect("resolve_refs already validated this");
-                parts.push(LeafPart::Text(bindings.get(&n)?.clone()));
+                parts.push(LeafPart::Text(escape_globs(bindings.get(&n)?)));
             }
         }
     }
@@ -408,26 +409,26 @@ fn has_unescaped_metachar(text: &str) -> bool {
 }
 
 // 捕捉値（Braced）は対象外。ユーザーが書いた Text だけを見る。
-pub(super) fn reject_glob(parsed: &EditQuery) -> Result<()> {
-    for node in &parsed.nodes {
-        let leaves = std::iter::once(&node.tag_type).chain(node.label.iter());
-        for leaf in leaves {
-            for part in &leaf.parts {
-                if let LeafPart::Text(s) = part {
-                    if has_unescaped_metachar(s) {
-                        bail!("EditQuery value {s:?} contains an unescaped glob metacharacter");
-                    }
-                }
+pub(super) fn reject_glob_leaf(leaf: &EditQueryLeaf) -> Result<()> {
+    for part in &leaf.parts {
+        if let LeafPart::Text(s) = part {
+            if has_unescaped_metachar(s) {
+                bail!("EditQuery value {s:?} contains an unescaped glob metacharacter");
             }
         }
     }
     Ok(())
 }
 
-fn materialise(
-    parsed: &EditQuery,
-    bindings: &HashMap<usize, String>,
-) -> Vec<EditQueryNode> {
+pub(super) fn reject_glob(parsed: &EditQuery) -> Result<()> {
+    parsed
+        .nodes
+        .iter()
+        .flat_map(|n| std::iter::once(&n.tag_type).chain(&n.label))
+        .try_for_each(reject_glob_leaf)
+}
+
+fn materialise(parsed: &EditQuery, bindings: &Captured) -> Vec<EditQueryNode> {
     let mut out = Vec::new();
     for n in &parsed.nodes {
         let Some(tag_type) = materialise_leaf(&n.tag_type, bindings) else {
@@ -449,27 +450,29 @@ fn is_axis(unit: &Unit, referenced: &HashSet<usize>) -> bool {
     unit.numbers().iter().any(|n| referenced.contains(n))
 }
 
+fn captured(
+    units: &[Unit],
+    referenced: &HashSet<usize>,
+    hits: impl Fn(usize, &Unit) -> Vec<Binding>,
+) -> Vec<Captured> {
+    cartesian_bindings(
+        units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| is_axis(u, referenced))
+            .map(|(i, u)| hits(i, u))
+            .collect(),
+    )
+}
+
 fn expand(
     parsed: &EditQuery,
     units: &[Unit],
     referenced: &HashSet<usize>,
     hits: impl Fn(usize, &Unit) -> Vec<Binding>,
 ) -> EditQuery {
-    let candidates: Vec<Vec<Binding>> = units
-        .iter()
-        .enumerate()
-        .filter(|(_, u)| is_axis(u, referenced))
-        .map(|(i, u)| hits(i, u))
-        .collect();
-
-    if candidates.is_empty() {
-        return EditQuery {
-            nodes: materialise(parsed, &HashMap::new()),
-        };
-    }
-
     let mut out: Vec<EditQueryNode> = Vec::new();
-    for bindings in cartesian_bindings(candidates) {
+    for bindings in captured(units, referenced, hits) {
         for node in materialise(parsed, &bindings) {
             if !out.contains(&node) {
                 out.push(node);
@@ -479,6 +482,40 @@ fn expand(
     EditQuery { nodes: out }
 }
 
+pub(super) fn search_with_captures<'a>(
+    store: &Store,
+    registry: &TagRegistry,
+    search_query: &str,
+    braced: impl Iterator<Item = &'a str>,
+    sink: &mut dyn WarningSink,
+) -> Result<Vec<(Item, Vec<Captured>)>> {
+    let braced: Vec<&str> = braced.collect();
+    let (units, total) = if braced.is_empty() {
+        (Vec::new(), 0)
+    } else {
+        collect_units(search_query, sink)?
+    };
+    let referenced = resolve_refs(braced.into_iter(), total)?;
+    let mut resp = crate::search::search(
+        store,
+        registry,
+        search_query,
+        SearchOptions::default(),
+        sink,
+    )?;
+    resp.query_into_tags();
+    Ok(resp
+        .results
+        .into_iter()
+        .map(|item| {
+            let found = captured(&units, &referenced, |_, u| {
+                hits_for_unit(registry, &item, u)
+            });
+            (item, found)
+        })
+        .collect())
+}
+
 fn apply_captures(
     item: &Item,
     parsed: &EditQuery,
@@ -486,7 +523,7 @@ fn apply_captures(
     total: usize,
     reg: &TagRegistry,
 ) -> Result<EditQuery> {
-    let referenced = resolve_refs(parsed, total)?;
+    let referenced = resolve_refs(braced_parts(parsed), total)?;
     Ok(expand(parsed, units, &referenced, |_, u| {
         hits_for_unit(reg, item, u)
     }))
@@ -524,7 +561,7 @@ impl TargetCapture {
         parsed: &EditQuery,
         tag: &TypedTag,
     ) -> Result<Option<EditQuery>> {
-        let referenced = resolve_refs(parsed, self.total)?;
+        let referenced = resolve_refs(braced_parts(parsed), self.total)?;
         let target = &self.units[self.target];
         let Unit::Pair { ty, label } = target else {
             unreachable!("TargetCapture::new keeps only a Pair as the target")
@@ -1074,6 +1111,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bound_value_is_kept_as_it_is() {
+        let leaf = EditQueryLeaf {
+            parts: vec![
+                LeafPart::Text("a\\*".to_string()),
+                LeafPart::Braced("1".to_string()),
+            ],
+            quoted: true,
+        };
+        for value in ["b\\*c", "b\\\\c", "[b]?", "b\\"] {
+            let bindings = HashMap::from([(1, value.to_string())]);
+            let bound = materialise_leaf(&leaf, &bindings).unwrap();
+            assert_eq!(bound.value(), format!("a*{value}"));
+        }
+    }
+
+    #[test]
     fn metachar_from_bound_value_is_accepted() {
         let reg = reg();
         let item = item_with(vec![TypedTag::new("project", "a*b")]);
@@ -1161,5 +1214,56 @@ mod tests {
         assert!(warnings[0]
             .to_string()
             .contains("Wildcard patterns inside 'q(...)'"));
+    }
+
+    fn store_with_files(
+        names: &[&str],
+    ) -> (Store, TagRegistry, tempfile::TempDir) {
+        let registry = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap().join("files");
+        std::fs::create_dir_all(&base).unwrap();
+        for n in names {
+            std::fs::write(base.join(n), n).unwrap();
+        }
+        let store = Store::open(dir.path().join("home/db")).unwrap();
+        let indexer = crate::indexing::indexer::Indexer::new(&store, &registry);
+        indexer.initialize_tables().unwrap();
+        indexer.run(&[&base], None, false).unwrap();
+        (store, registry, dir)
+    }
+
+    #[test]
+    fn each_item_carries_its_own_captures() {
+        let (store, registry, _dir) = store_with_files(&["a.txt", "b.txt"]);
+        let mut sink: Vec<crate::query::error::Warning> = Vec::new();
+        let found = search_with_captures(
+            &store,
+            &registry,
+            "filename:*.txt",
+            ["1"].into_iter(),
+            &mut sink,
+        )
+        .unwrap();
+        let mut seen: Vec<(String, String)> = found
+            .iter()
+            .map(|(item, caps)| (item.raw_repr(), caps[0][&1].clone()))
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("a.txt".to_string(), "a".to_string()),
+                ("b.txt".to_string(), "b".to_string())
+            ]
+        );
+        assert!(search_with_captures(
+            &store,
+            &registry,
+            "filename:a.txt",
+            ["1"].into_iter(),
+            &mut sink,
+        )
+        .is_err());
     }
 }

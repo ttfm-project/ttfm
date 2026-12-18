@@ -55,11 +55,10 @@ fn test_build_optimized_merged_projection_sql_logical() {
         SELECT DISTINCT "item_id", "rank", "item_kind" FROM "oneview"
         WHERE "type" = 'parentdir' AND (list_value(CAST("label_str" AS UNION("string" VARCHAR, "integer" BIGINT, "double" DOUBLE, "boolean" BOOLEAN, "uuid" UUID)))) IN (
             SELECT "group" FROM (
-                SELECT list_value(CAST("proj"."label_str" AS UNION("string" VARCHAR, "integer" BIGINT, "double" DOUBLE, "boolean" BOOLEAN, "uuid" UUID))) AS "group"
-                FROM "oneview" AS "proj"
+                SELECT list_value(CAST("proj"."label" AS UNION("string" VARCHAR, "integer" BIGINT, "double" DOUBLE, "boolean" BOOLEAN, "uuid" UUID))) AS "group"
+                FROM (SELECT DISTINCT "item_id", "label_str" AS "label" FROM "oneview" WHERE "type" = 'parentdir') AS "proj"
                 INNER JOIN "oneview" AS "view" ON "proj"."item_id" = "view"."item_id"
-                WHERE "proj"."type" = 'parentdir'
-                GROUP BY "proj"."label_str"
+                GROUP BY "proj"."label"
                 HAVING COUNT(DISTINCT (CASE WHEN ("view"."item_id" IN (SELECT "item_id" FROM (SELECT "item_id", "rank", "item_kind" FROM (SELECT DISTINCT "item_id", "rank", "item_kind" FROM "oneview" WHERE "type" = 'extension' AND "label_str" = 'rs') AS "sub" INTERSECT (SELECT "item_id", "rank", "item_kind" FROM (SELECT DISTINCT "item_id", "rank", "item_kind" FROM "oneview" WHERE "type" = 'is_dir' AND "label_bool" = FALSE) AS "sub")) AS "nv_filter")) THEN "view"."item_id" ELSE NULL END)) > 0
                 AND SUM((CASE WHEN ("view"."type" = 'size') THEN COALESCE("view"."label_int", "view"."label_double", TRY_CAST("view"."label_str" AS DOUBLE)) ELSE NULL END)) > 1000
             ) AS "filter"
@@ -100,11 +99,10 @@ fn test_build_optimized_merged_projection_sql_arithmetic() {
         SELECT DISTINCT "item_id", "rank", "item_kind" FROM "oneview"
         WHERE "type" = 'parentdir' AND (list_value(CAST("label_str" AS UNION("string" VARCHAR, "integer" BIGINT, "double" DOUBLE, "boolean" BOOLEAN, "uuid" UUID)))) IN (
             SELECT "group" FROM (
-                SELECT list_value(CAST("proj"."label_str" AS UNION("string" VARCHAR, "integer" BIGINT, "double" DOUBLE, "boolean" BOOLEAN, "uuid" UUID))) AS "group"
-                FROM "oneview" AS "proj"
+                SELECT list_value(CAST("proj"."label" AS UNION("string" VARCHAR, "integer" BIGINT, "double" DOUBLE, "boolean" BOOLEAN, "uuid" UUID))) AS "group"
+                FROM (SELECT DISTINCT "item_id", "label_str" AS "label" FROM "oneview" WHERE "type" = 'parentdir') AS "proj"
                 INNER JOIN "oneview" AS "view" ON "proj"."item_id" = "view"."item_id"
-                WHERE "proj"."type" = 'parentdir'
-                GROUP BY "proj"."label_str"
+                GROUP BY "proj"."label"
                 HAVING CAST(COUNT(DISTINCT (CASE WHEN ("view"."item_id" IN (SELECT "item_id" FROM (SELECT "item_id", "rank", "item_kind" FROM (SELECT DISTINCT "item_id", "rank", "item_kind" FROM "oneview" WHERE "type" = 'extension' AND "label_str" = 'rs') AS "sub" INTERSECT (SELECT "item_id", "rank", "item_kind" FROM (SELECT DISTINCT "item_id", "rank", "item_kind" FROM "oneview" WHERE "type" = 'is_dir' AND "label_bool" = FALSE) AS "sub")) AS "nv_filter")) THEN "view"."item_id" ELSE NULL END)) AS DOUBLE)
                     / CAST(COUNT(DISTINCT "view"."item_id") AS DOUBLE)
                 > 100
@@ -149,11 +147,10 @@ fn test_build_optimized_merged_projection_sql_comparison() {
         SELECT DISTINCT "item_id", "rank", "item_kind" FROM "oneview"
         WHERE "type" = 'parentdir' AND (list_value(CAST("label_str" AS UNION("string" VARCHAR, "integer" BIGINT, "double" DOUBLE, "boolean" BOOLEAN, "uuid" UUID)))) IN (
             SELECT "group" FROM (
-                SELECT list_value(CAST("proj"."label_str" AS UNION("string" VARCHAR, "integer" BIGINT, "double" DOUBLE, "boolean" BOOLEAN, "uuid" UUID))) AS "group"
-                FROM "oneview" AS "proj"
+                SELECT list_value(CAST("proj"."label" AS UNION("string" VARCHAR, "integer" BIGINT, "double" DOUBLE, "boolean" BOOLEAN, "uuid" UUID))) AS "group"
+                FROM (SELECT DISTINCT "item_id", "label_str" AS "label" FROM "oneview" WHERE "type" = 'parentdir') AS "proj"
                 INNER JOIN "oneview" AS "view" ON "proj"."item_id" = "view"."item_id"
-                WHERE "proj"."type" = 'parentdir'
-                GROUP BY "proj"."label_str"
+                GROUP BY "proj"."label"
                 HAVING COUNT(DISTINCT (CASE WHEN ("view"."type" = 'size') THEN "view"."item_id" ELSE NULL END)) = SUM((CASE WHEN ("view"."type" = 'size') THEN COALESCE("view"."label_int", "view"."label_double", TRY_CAST("view"."label_str" AS DOUBLE)) ELSE NULL END))
             ) AS "filter"
         )

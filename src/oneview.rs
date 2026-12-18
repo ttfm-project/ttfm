@@ -275,6 +275,7 @@ fn build_item_ref_query(col: Col, items_path: &str) -> String {
         crate::util::parquet_query(items_path),
         Tbl::ItemReferences,
     );
+    q.and_where(Expr::col((Tbl::ItemReferences, col)).is_not_null());
 
     q.to_string(PostgresQueryBuilder)
 }

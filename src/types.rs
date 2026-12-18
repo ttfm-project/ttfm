@@ -1533,10 +1533,10 @@ impl TypedTag {
     /// （値そのものは `Label` が保持し、型に応じた読み方は `TypedTag` が決める）。
     pub fn as_str(&self) -> String {
         match (&self.tag_type, &self.label.value) {
-            (TagType::Base(SType::ItemId), Bitical::Integer(i)) => {
-                let o = Origin::within(*i);
-                format!("{}({})", o.short(), i - o.block_lo())
-            }
+            (
+                TagType::Base(SType::ItemId | SType::Filelink),
+                Bitical::Integer(i),
+            ) => ItemId::Stored(*i).to_string(),
             _ => self.label.as_str(),
         }
     }
@@ -1793,6 +1793,7 @@ pub enum SType {
     RemovedFileMtime,
     RemovedFileIsDir,
     Itemfile,
+    Filelink,
 }
 
 impl SType {
@@ -1848,6 +1849,7 @@ impl SType {
             Self::RemovedFileMtime => "removed_file_mtime",
             Self::RemovedFileIsDir => "removed_file_is_dir",
             Self::Itemfile => "itemfile",
+            Self::Filelink => "filelink",
         }
     }
 
@@ -1912,6 +1914,7 @@ impl std::str::FromStr for SType {
             "removed_file_mtime" => Ok(Self::RemovedFileMtime),
             "removed_file_is_dir" => Ok(Self::RemovedFileIsDir),
             "itemfile" => Ok(Self::Itemfile),
+            "filelink" => Ok(Self::Filelink),
             _ => Err(format!("Unknown SType: {}", s)),
         }
     }

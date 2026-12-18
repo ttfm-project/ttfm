@@ -42,58 +42,6 @@ fn setup_completion_env(
 }
 
 #[test]
-fn test_cli_complete_subcommand_process_execution() -> anyhow::Result<()> {
-    let ttfm_bin = env!("CARGO_BIN_EXE_ttfm");
-    let dir = tempfile::tempdir()?;
-    let ttfm_home = dir.path().join("ttfm_home");
-    std::fs::create_dir_all(&ttfm_home)?;
-
-    let files_dir = dir.path().join("files");
-    std::fs::create_dir_all(&files_dir)?;
-    std::fs::write(files_dir.join("main.rs"), "fn main() {}")?;
-
-    let index_status = std::process::Command::new(ttfm_bin)
-        .env("TTFM_HOME", &ttfm_home)
-        .args(["index", files_dir.to_str().unwrap()])
-        .status()?;
-    assert!(index_status.success());
-
-    // 1. CLI complete コマンドで型名補完 (s ext -> extension:)
-    let out_ext = std::process::Command::new(ttfm_bin)
-        .env("TTFM_HOME", &ttfm_home)
-        .args(["complete", "--shell", "bash", "--", "ttfm search ext"])
-        .output()?;
-    assert!(
-        out_ext.status.success(),
-        "complete failed: {}",
-        String::from_utf8_lossy(&out_ext.stderr)
-    );
-    let stdout_ext = String::from_utf8(out_ext.stdout)?;
-    assert!(stdout_ext.lines().any(|line| line == "extension:"));
-
-    // 2. CLI complete コマンドでタグ値補完 (s extension:r -> rs)
-    let out_val = std::process::Command::new(ttfm_bin)
-        .env("TTFM_HOME", &ttfm_home)
-        .args([
-            "complete",
-            "--shell",
-            "bash",
-            "--",
-            "ttfm search extension:r",
-        ])
-        .output()?;
-    assert!(
-        out_val.status.success(),
-        "complete failed: {}",
-        String::from_utf8_lossy(&out_val.stderr)
-    );
-    let stdout_val = String::from_utf8(out_val.stdout)?;
-    assert!(stdout_val.lines().any(|line| line == "rs"));
-
-    Ok(())
-}
-
-#[test]
 fn test_cli_complete_read_only_no_db_side_effects() -> anyhow::Result<()> {
     let ttfm_bin = env!("CARGO_BIN_EXE_ttfm");
     let dir = tempfile::tempdir()?;
@@ -1818,16 +1766,6 @@ struct Replay {
     canary: bool,
 }
 
-fn run_ttfm(home: &std::path::Path, args: &[&str]) {
-    let ttfm_bin = env!("CARGO_BIN_EXE_ttfm");
-    let status = std::process::Command::new(ttfm_bin)
-        .env("TTFM_HOME", home)
-        .args(args)
-        .status()
-        .unwrap();
-    assert!(status.success(), "run_ttfm failed for args: {args:?}");
-}
-
 fn prepend_path(bin_dir: &std::path::Path) -> std::ffi::OsString {
     let current_path = std::env::var_os("PATH").unwrap_or_default();
     let mut new_path = bin_dir.as_os_str().to_os_string();
@@ -1865,24 +1803,27 @@ fn longest_common_prefix(strings: &[String]) -> String {
     first[..len].to_string()
 }
 
-fn setup_shell_fixture() -> (tempfile::TempDir, std::path::PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let files = dir.path().join("files");
-    std::fs::create_dir_all(&files).unwrap();
-    for name in [
-        "test$(touch canary).txt",
-        "it's.txt",
-        "a!b.txt",
-        "my file.txt",
-        "nl\nname.txt",
-        "baz.txt",
-    ] {
-        std::fs::write(files.join(name), "x").unwrap();
-    }
-    run_ttfm(&home, &["index", files.to_str().unwrap()]);
-    run_ttfm(&home, &["-y", "tag", "filename:baz.txt", "project:x"]);
-    (dir, home)
+fn shell_fixture() -> (&'static Path, &'static Path) {
+    static FIXTURE: std::sync::OnceLock<(TempDir, PathBuf)> =
+        std::sync::OnceLock::new();
+    let (dir, home) = FIXTURE.get_or_init(|| {
+        let (store, registry, dir, _root) = setup_completion_env(&[
+            "test$(touch canary).txt",
+            "it's.txt",
+            "c!b.txt",
+            "my file.txt",
+            "nl\nname.txt",
+            "baz.txt",
+            "aug.o",
+            "author=tanaka.txt",
+            "main.rs",
+        ]);
+        crate::cases::tag(&store, &registry, "filename:baz.txt", "project:x")
+            .unwrap();
+        let home = store.db_dir.parent().unwrap().to_path_buf();
+        (dir, home)
+    });
+    (dir.path(), home)
 }
 
 fn bash_complete_and_replay(
@@ -1946,152 +1887,92 @@ const WB_DEFAULT: &str = " \t\n\"'><=;|&(:";
 const WB_NO_COLON: &str = " \t\n\"'><=;|&(";
 
 #[test]
-fn test_bash_completion_unquoted_escapes_shell_metacharacters() {
-    let (dir, home) = setup_shell_fixture();
-    let line = "ttfm search filename:test";
-    let r = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        line,
-        WB_DEFAULT,
-        line.find(':').unwrap() + 1,
-        None,
-    );
-    assert_eq!(
-        r.argv,
-        ["ttfm", "search", "filename:\"test$(touch canary).txt\""]
-    );
-    assert!(!r.canary);
-}
+fn test_bash_completion_survives_shell_quoting() {
+    let (dir, home) = shell_fixture();
+    let canary = "filename:\"test$(touch canary).txt\"";
+    let (closed, au) = (format!("{canary} "), "filename:\"au".to_string());
+    let (dbl, sgl) = (Some('"'), Some('\''));
+    for (line, quote, count, argv) in [
+        ("search filename:test", None, 1, vec![canary.to_string()]),
+        ("search 'filename:test", sgl, 2, vec![closed.clone()]),
+        ("search \"filename:test", dbl, 2, vec![closed]),
+        (
+            "search 'filename:it",
+            sgl,
+            2,
+            vec!["filename:\"it's.txt\" ".into()],
+        ),
+        (
+            "search \"filename:c",
+            dbl,
+            2,
+            vec!["filename:c!b.txt ".into()],
+        ),
+        (
+            "tag 'filename:baz.txt' 'proj",
+            sgl,
+            2,
+            vec!["filename:baz.txt".into(), "project:".into()],
+        ),
+        ("search \"filename:au", dbl, 2, vec![au.clone()]),
+        ("search 'filename:au", sgl, 2, vec![au.clone()]),
+        ("search filename:au", None, 2, vec![au]),
+    ] {
+        let line = format!("ttfm {line}");
+        let start = quote.unwrap_or(':');
+        let r = bash_complete_and_replay(
+            home,
+            dir,
+            &line,
+            WB_DEFAULT,
+            line.rfind(start).unwrap() + 1,
+            quote,
+        );
+        assert_eq!(r.replies.len(), count, "{line}: {:?}", r.replies);
+        assert_eq!(r.argv[2..], argv, "{line}");
+        assert!(!r.canary, "{line}");
+        assert!(r.replies.iter().all(|c| !c.contains("\\!")), "{line}");
+    }
 
-#[test]
-fn test_bash_completion_single_quoted_keeps_quote_open() {
-    let (dir, home) = setup_shell_fixture();
-    let line = "ttfm search 'filename:test";
-    let r = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        line,
-        WB_DEFAULT,
-        line.find('\'').unwrap() + 1,
-        Some('\''),
-    );
-    assert_eq!(r.replies.len(), 2);
-    assert_eq!(
-        r.argv,
-        ["ttfm", "search", "filename:\"test$(touch canary).txt\" "]
-    );
-    assert!(!r.canary);
-}
-
-#[test]
-fn test_bash_completion_double_quoted_escapes_dollar_and_quote() {
-    let (dir, home) = setup_shell_fixture();
-    let line = "ttfm search \"filename:test";
-    let r = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        line,
-        WB_DEFAULT,
-        line.find('"').unwrap() + 1,
-        Some('"'),
-    );
-    assert_eq!(
-        r.argv,
-        ["ttfm", "search", "filename:\"test$(touch canary).txt\" "]
-    );
-    assert!(!r.canary);
-}
-
-#[test]
-fn test_bash_completion_single_quote_inside_label() {
-    let (dir, home) = setup_shell_fixture();
-    let line = "ttfm search 'filename:it";
-    let r = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        line,
-        WB_DEFAULT,
-        line.find('\'').unwrap() + 1,
-        Some('\''),
-    );
-    assert_eq!(r.argv, ["ttfm", "search", "filename:\"it's.txt\" "]);
-}
-
-#[test]
-fn test_bash_completion_bang_inside_double_quotes() {
-    let (dir, home) = setup_shell_fixture();
-    let line = "ttfm search \"filename:a";
-    let r = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        line,
-        WB_DEFAULT,
-        line.find('"').unwrap() + 1,
-        Some('"'),
-    );
-    assert_eq!(r.argv, ["ttfm", "search", "filename:a!b.txt "]);
-    assert!(r.replies.iter().all(|c| !c.contains("\\!")));
-}
-
-#[test]
-fn test_bash_completion_respects_wordbreaks_without_colon() {
-    let (dir, home) = setup_shell_fixture();
     let line = "ttfm search filename:my";
-    let r = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        line,
-        WB_NO_COLON,
-        "ttfm search ".len(),
-        None,
-    );
+    let start = "ttfm search ".len();
+    let r = bash_complete_and_replay(home, dir, line, WB_NO_COLON, start, None);
     assert_eq!(r.argv, ["ttfm", "search", "filename:\"my file.txt\""]);
+
+    for (line, quote) in
+        [("ttfm search 'filename:nl", sgl), ("ttfm index ", None)]
+    {
+        let start = line.rfind(quote.unwrap_or(' ')).unwrap() + 1;
+        let r =
+            bash_complete_and_replay(home, dir, line, WB_DEFAULT, start, quote);
+        assert!(r.replies.is_empty(), "{line}: {:?}", r.replies);
+    }
 }
 
 #[test]
-fn test_bash_completion_drops_control_character_candidates() {
-    let (dir, home) = setup_shell_fixture();
-    let line = "ttfm search 'filename:nl";
-    let r = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        line,
-        WB_DEFAULT,
-        line.find('\'').unwrap() + 1,
-        Some('\''),
-    );
-    assert!(r.replies.is_empty());
-}
-
-#[test]
-fn test_bash_completion_index_defers_to_shell_filenames() {
-    let (dir, home) = setup_shell_fixture();
-    let line = "ttfm index ";
-    let r = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        line,
-        WB_DEFAULT,
-        line.len(),
-        None,
-    );
-    assert!(r.replies.is_empty());
-}
-
-#[test]
-fn test_bash_completion_tag_edit_argument() {
-    let (dir, home) = setup_shell_fixture();
-    let line = "ttfm tag 'filename:baz.txt' 'proj";
-    let r = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        line,
-        WB_DEFAULT,
-        line.rfind('\'').unwrap() + 1,
-        Some('\''),
-    );
-    assert_eq!(r.argv, ["ttfm", "tag", "filename:baz.txt", "project:"]);
+fn test_cli_complete_offers_what_each_argument_accepts() -> anyhow::Result<()> {
+    let (_dir, home) = shell_fixture();
+    for (line, candidate, offered) in [
+        ("ttfm search ext", "extension:", true),
+        ("ttfm search extension:r", "rs", true),
+        ("ttfm search mime", "mimetype:", true),
+        ("ttfm tag filename:main.rs mime", "mimetype:", false),
+        ("ttfm replace proj", "project:", true),
+        ("ttfm replace project:x proj", "project:", true),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ttfm"))
+            .env("TTFM_HOME", home)
+            .args(["complete", "--shell", "bash", "--", line])
+            .output()?;
+        assert!(out.status.success(), "{line}: {out:?}");
+        let stdout = String::from_utf8(out.stdout)?;
+        assert_eq!(
+            stdout.lines().any(|l| l == candidate),
+            offered,
+            "{line}: {stdout:?}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -2131,14 +2012,14 @@ fn test_cli_complete_subcommands_without_existing_db() -> anyhow::Result<()> {
 
 #[test]
 fn test_bash_completion_fallback_only_on_non_ttql_context() {
-    let (dir, home) = setup_shell_fixture();
+    let (dir, home) = shell_fixture();
     let bin_dir = Path::new(env!("CARGO_BIN_EXE_ttfm")).parent().unwrap();
     let script =
         concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/completion/ttfm.bash");
     let out = Command::new("bash")
-        .current_dir(dir.path())
+        .current_dir(dir)
         .env("PATH", prepend_path(bin_dir))
-        .env("TTFM_HOME", &home)
+        .env("TTFM_HOME", home)
         .args([
             "-c",
             &format!(
@@ -2170,54 +2051,6 @@ _ttfm_completion
             "compopt:+o default +o bashdefault",
         ]
     );
-}
-
-#[test]
-fn test_bash_completion_requote_preserves_typed_prefix() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let files = dir.path().join("files");
-    std::fs::create_dir_all(&files).unwrap();
-    for name in ["aug.o", "author=tanaka.txt"] {
-        std::fs::write(files.join(name), "x").unwrap();
-    }
-    run_ttfm(&home, &["index", files.to_str().unwrap()]);
-
-    let dbl = "ttfm search \"filename:au";
-    let r_dbl = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        dbl,
-        WB_DEFAULT,
-        dbl.find('"').unwrap() + 1,
-        Some('"'),
-    );
-    assert_eq!(r_dbl.replies.len(), 2);
-    assert_eq!(r_dbl.argv, ["ttfm", "search", "filename:\"au"]);
-
-    let sgl = "ttfm search 'filename:au";
-    let r_sgl = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        sgl,
-        WB_DEFAULT,
-        sgl.find('\'').unwrap() + 1,
-        Some('\''),
-    );
-    assert_eq!(r_sgl.replies.len(), 2);
-    assert_eq!(r_sgl.argv, ["ttfm", "search", "filename:\"au"]);
-
-    let unq = "ttfm search filename:au";
-    let r_unq = bash_complete_and_replay(
-        &home,
-        dir.path(),
-        unq,
-        WB_DEFAULT,
-        unq.find(':').unwrap() + 1,
-        None,
-    );
-    assert_eq!(r_unq.replies.len(), 2);
-    assert_eq!(r_unq.argv, ["ttfm", "search", "filename:\"au"]);
 }
 
 #[test]
@@ -2275,61 +2108,6 @@ fn test_edit_query_tag_relocate_suppresses_labels_while_untag_allows() {
     let untag_path = "u \"filename:notes.md\" \"path:";
     let untag_res = completer.complete(untag_path, untag_path.len());
     assert!(untag_res.iter().any(|s| s.value.contains("notes.md")));
-}
-
-#[test]
-fn test_cli_complete_loads_plugin_types_in_search_and_edit(
-) -> anyhow::Result<()> {
-    let ttfm_bin = env!("CARGO_BIN_EXE_ttfm");
-    let dir = tempfile::tempdir()?;
-    let ttfm_home = dir.path().join("ttfm_home");
-    std::fs::create_dir_all(&ttfm_home)?;
-    let files_dir = dir.path().join("files");
-    std::fs::create_dir_all(&files_dir)?;
-    std::fs::write(files_dir.join("main.rs"), "fn main() {}")?;
-
-    let status = std::process::Command::new(ttfm_bin)
-        .env("TTFM_HOME", &ttfm_home)
-        .args(["index", files_dir.to_str().unwrap()])
-        .status()?;
-    assert!(status.success());
-
-    let line_search = "ttfm search mime";
-    let out_search = std::process::Command::new(ttfm_bin)
-        .env("TTFM_HOME", &ttfm_home)
-        .args([
-            "complete",
-            "--shell",
-            "bash",
-            "--offset",
-            "12",
-            "--point",
-            &line_search.len().to_string(),
-            "--",
-            line_search,
-        ])
-        .output()?;
-    let search_str = String::from_utf8(out_search.stdout)?;
-    assert!(search_str.lines().any(|l| l == "mimetype:"));
-
-    let line_edit = "ttfm tag filename:main.rs mime";
-    let out_edit = std::process::Command::new(ttfm_bin)
-        .env("TTFM_HOME", &ttfm_home)
-        .args([
-            "complete",
-            "--shell",
-            "bash",
-            "--offset",
-            "26",
-            "--point",
-            &line_edit.len().to_string(),
-            "--",
-            line_edit,
-        ])
-        .output()?;
-    let edit_str = String::from_utf8(out_edit.stdout)?;
-    assert!(!edit_str.lines().any(|l| l == "mimetype:"));
-    Ok(())
 }
 
 #[test]
@@ -2426,32 +2204,4 @@ fn test_paging_menu_quick_completes_prefix_and_keeps_substring_menu() {
     assert_eq!(editor.get_buffer(), "s path:sub");
     assert!(paging_menu.is_active());
     assert_eq!(paging_menu.get_values().len(), 1);
-}
-
-#[test]
-fn test_cli_complete_replace_old_as_search_and_new_as_edit(
-) -> anyhow::Result<()> {
-    let ttfm_bin = env!("CARGO_BIN_EXE_ttfm");
-    let dir = tempfile::tempdir()?;
-    let ttfm_home = dir.path().join("ttfm_home");
-    let files_dir = dir.path().join("files");
-    std::fs::create_dir_all(&files_dir)?;
-    std::fs::write(files_dir.join("a.txt"), "a")?;
-    let run = |args: &[&str]| {
-        Command::new(ttfm_bin)
-            .env("TTFM_HOME", &ttfm_home)
-            .args(args)
-            .output()
-    };
-    run(&["index", files_dir.to_str().unwrap()])?;
-    run(&["-y", "tag", "filename:a.txt", "status:A"])?;
-    for line in ["ttfm replace sta", "ttfm replace status:A sta"] {
-        let point = line.len().to_string();
-        let out = run(&[
-            "complete", "--shell", "bash", "--point", &point, "--", line,
-        ])?;
-        let stdout = String::from_utf8(out.stdout)?;
-        assert!(stdout.lines().any(|l| l == "status:"), "{line}: {stdout:?}");
-    }
-    Ok(())
 }

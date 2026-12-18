@@ -32,7 +32,8 @@ use agg_pieces::{
     build_agg_calc_subquery, build_agg_calc_subquery_nest, build_agg_nest,
     build_agg_operand_eav_expr, build_nest_pivot_cte,
     build_nest_pivot_cte_no_agg, build_nvalue_cte, build_nvalue_cte_nest,
-    build_nvalue_standalone_subquery, resolve_count_target,
+    build_nvalue_standalone_subquery, group_nvalue_expr, nest_key_alias,
+    resolve_count_target, NestPivot,
 };
 #[cfg(test)]
 use agg_pieces::{
@@ -605,9 +606,9 @@ mod tests {
 
         // サブクエリ形式: SUM("val")
         assert!(sql_str.contains("SUM(\"val\")"));
-        // サブクエリ内での抽出
-        assert!(sql_str.contains("any_value(\"label_int\") AS \"val\""));
-        assert!(sql_str.contains("\"type\" IN ('size')"));
+        assert!(sql_str
+            .contains("SELECT DISTINCT \"item_id\", \"label_int\" AS \"val\""));
+        assert!(sql_str.contains("\"type\" = 'size'"));
     }
 
     #[test]
@@ -655,12 +656,12 @@ mod tests {
 
         // サブクエリ形式: SUM("val")
         assert!(sql_str.contains("SUM(\"val\")"));
-        assert!(sql_str.contains("any_value(\"size\") AS \"val\""));
+        assert!(sql_str
+            .contains("SELECT DISTINCT \"item_id\", \"size\" AS \"val\""));
 
         // project フィルタ
         assert!(sql_str
             .contains("WHERE \"type\" = 'project' AND \"label_str\" = 'ttfm'"));
-        assert!(sql_str.contains("GROUP BY \"item_id\""));
     }
 
     #[test]

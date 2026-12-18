@@ -1,15 +1,20 @@
 pub(crate) mod cast;
 pub mod confirm;
+mod decal;
 pub mod error;
 pub(crate) mod fs_operate;
 pub(crate) mod glob_capture;
 mod lens_schema;
 pub mod modify;
+mod new_item;
+pub(crate) mod new_target;
 pub mod parse;
 mod replace;
 mod search_and_apply_captures;
 pub(crate) mod sql;
 mod tag_filter;
+mod to_query;
+pub(crate) mod type_query;
 pub mod write;
 
 use crate::db::Store;
@@ -22,9 +27,10 @@ use crate::types::{
 use anyhow::{bail, Result};
 
 pub use crate::config::{
-    ConfirmMode, ConflictPolicy, HardlinkPolicy, SkipScope,
+    ConfirmMode, ConflictPolicy, HardlinkPolicy, IncludeDirPolicy, SkipScope,
 };
 pub use crate::tag::{Edit, EditStrategy};
+pub use decal::{decal, decal_with_io};
 pub use fs_operate::FsMove;
 pub use replace::{
     refresh_query, replace, replace_with_io, replace_with_prompt,
@@ -42,6 +48,7 @@ pub struct WriteOptions {
     pub on_conflict: Option<ConflictPolicy>,
     pub on_hardlink: Option<HardlinkPolicy>,
     pub skip_scope: SkipScope,
+    pub on_include_dir: Option<IncludeDirPolicy>,
 }
 
 impl Default for WriteOptions {
@@ -57,6 +64,7 @@ impl WriteOptions {
             on_conflict: Some(ConflictPolicy::Abort),
             on_hardlink: Some(HardlinkPolicy::Abort),
             skip_scope: SkipScope::Item,
+            on_include_dir: Some(IncludeDirPolicy::Abort),
         }
     }
 
@@ -66,6 +74,7 @@ impl WriteOptions {
             on_conflict: None,
             on_hardlink: None,
             skip_scope: SkipScope::Item,
+            on_include_dir: None,
         }
     }
 
@@ -81,6 +90,11 @@ impl WriteOptions {
 
     pub fn on_hardlink(mut self, policy: HardlinkPolicy) -> Self {
         self.on_hardlink = Some(policy);
+        self
+    }
+
+    pub fn on_include_dir(mut self, policy: IncludeDirPolicy) -> Self {
+        self.on_include_dir = Some(policy);
         self
     }
 
@@ -104,6 +118,8 @@ pub struct EditResponse {
     pub removed_location_tags: usize,
     pub new_items: usize,
     pub has_skipped: bool,
+    pub edited_items: Vec<ItemId>,
+    pub renumbered: Vec<(ItemId, ItemId)>,
 }
 
 fn static_tag_types(parsed: Option<&parse::EditQuery>) -> Vec<TagType> {
@@ -149,8 +165,7 @@ pub fn edit(
     options: WriteOptions,
     sink: &mut dyn WarningSink,
 ) -> Result<EditResponse> {
-    let stdin = std::io::stdin();
-    let mut input = stdin.lock();
+    let mut input = confirm::StdinLines::default();
     let mut output = std::io::stderr();
     edit_with_io(
         store,
@@ -230,6 +245,10 @@ pub fn edit_with_prompt(
     prompt: &mut dyn confirm::ConfirmPrompt,
 ) -> Result<EditResponse> {
     registry.load_type_configs(store)?;
+    let new_target = match query_type {
+        QueryType::Tag => new_target::NewTarget::parse(search_query)?,
+        QueryType::Untag => None,
+    };
     if query_type == QueryType::Untag
         && !crate::search::result_shape(store, registry, search_query)?
             .returns_items
@@ -247,13 +266,23 @@ pub fn edit_with_prompt(
             registry,
         )?;
     }
-    let item_edits = search_and_apply_captures::search_and_apply_captures(
-        store,
-        registry,
-        search_query,
-        parsed.as_ref(),
-        sink,
-    )?;
+    let (item_edits, created) = match new_target {
+        Some(target) => {
+            let (item_edit, created) =
+                new_item::prepare(store, registry, target, parsed)?;
+            (vec![item_edit], created)
+        }
+        None => {
+            let found = search_and_apply_captures::search_and_apply_captures(
+                store,
+                registry,
+                search_query,
+                parsed.as_ref(),
+                sink,
+            )?;
+            (found, fs_operate::FsPlan::default())
+        }
+    };
     let item_edits = if query_type == QueryType::Untag {
         retain_untaggable(store, item_edits)?
     } else {
@@ -268,7 +297,7 @@ pub fn edit_with_prompt(
     )?;
     let has_skipped_unsupported = !fs_plan.warn_unsupported(sink).is_empty();
     let Some((fs_plan, actions)) = confirm::confirm_with_prompt(
-        fs_plan,
+        fs_plan.merge(created),
         actions,
         &item_edits,
         &options,
@@ -293,6 +322,77 @@ pub fn edit_with_prompt(
     )
 }
 
+fn unindexed_paths(
+    outcome: &fs_operate::FsOutcome,
+    actions: &[write::WriteAction],
+) -> Vec<std::path::PathBuf> {
+    let tagged: std::collections::HashSet<ItemId> =
+        actions.iter().map(write::WriteAction::item).collect();
+    outcome
+        .created
+        .iter()
+        .flat_map(|c| {
+            c.entries()
+                .filter(|(item, _)| *item == c.item || tagged.contains(item))
+        })
+        .filter(|(item, _)| !outcome.new_ids.contains_key(item))
+        .map(|(_, path)| path)
+        .collect()
+}
+
+fn renumber_notes(
+    store: &Store,
+    registry: &TagRegistry,
+    outcome: &fs_operate::FsOutcome,
+) -> Result<Vec<(ItemId, ItemId)>> {
+    let mut pairs = Vec::new();
+    let mut actions = Vec::new();
+    for c in outcome.created.iter().filter(|c| c.item.is_stored()) {
+        let Some(id) = outcome.new_ids.get(&c.item).copied() else {
+            continue;
+        };
+        pairs.push((c.item, id));
+        if !c.carried.is_empty() {
+            actions.push(write::WriteAction::Add {
+                item: id,
+                tags: c
+                    .carried
+                    .iter()
+                    .cloned()
+                    .map(write::TagOp::Append)
+                    .collect(),
+            });
+        }
+        actions.push(write::WriteAction::Delete {
+            item: c.item,
+            tags: vec![write::DeleteTarget::Type(TagType::Base(SType::ItemId))],
+        });
+    }
+    if !actions.is_empty() {
+        write::write(store, registry, actions, None)?;
+    }
+    Ok(pairs)
+}
+
+fn bind_created(
+    outcome: &fs_operate::FsOutcome,
+    actions: Vec<write::WriteAction>,
+) -> Vec<write::WriteAction> {
+    let created: std::collections::HashSet<ItemId> = outcome
+        .created
+        .iter()
+        .flat_map(fs_operate::FsCreate::entries)
+        .map(|(item, _)| item)
+        .collect();
+    actions
+        .into_iter()
+        .filter_map(|a| match outcome.new_ids.get(&a.item()) {
+            Some(id) => Some(a.with_item(*id)),
+            None => (!created.contains(&a.item())).then_some(a),
+        })
+        .collect()
+}
+
 fn apply_confirmed(
     store: &Store,
     registry: &TagRegistry,
@@ -303,15 +403,13 @@ fn apply_confirmed(
     original_item_count: usize,
     has_skipped_unsupported: bool,
 ) -> Result<EditResponse> {
-    let mut processed_items: std::collections::HashSet<ItemId> = actions
-        .iter()
-        .map(|a| match a {
-            write::WriteAction::Add { item, .. }
-            | write::WriteAction::Delete { item, .. } => *item,
-        })
-        .collect();
+    let mut processed_items: std::collections::HashSet<ItemId> =
+        actions.iter().map(write::WriteAction::item).collect();
     let cascade_items = collect_cascade_delete_items(&actions);
     let outcome = fs_operate::apply(store, registry, fs_plan)?;
+    let unindexed = unindexed_paths(&outcome, &actions);
+    let renumbered = renumber_notes(store, registry, &outcome)?;
+    let actions = bind_created(&outcome, actions);
     let resp = write::write_and_refresh(
         store,
         registry,
@@ -323,6 +421,7 @@ fn apply_confirmed(
     let late_outcome = fs_operate::apply(store, registry, late_fs_plan)?;
     for o in [&outcome, &late_outcome] {
         processed_items.extend(o.moved.iter().map(|m| m.item));
+        processed_items.extend(o.created.iter().map(|c| c.item));
         processed_items.extend(o.attrs_set.iter().map(|a| a.item));
         processed_items.extend(o.deleted.iter().map(|d| d.item));
         processed_items.extend(o.housed.iter().map(|h| h.item));
@@ -334,6 +433,20 @@ fn apply_confirmed(
     if fs_ops > 0 {
         crate::search::clear_cache(&store.db_dir);
     }
+    if !unindexed.is_empty() {
+        bail!(
+            "created {}, but the index leaves them out (check .gitignore); their tags were not written",
+            crate::util::list_paths(&unindexed)
+        );
+    }
+    let mut edited_items: Vec<ItemId> = processed_items
+        .iter()
+        .map(|i| *outcome.new_ids.get(i).unwrap_or(i))
+        .filter(ItemId::is_stored)
+        .chain(resp.new_item_ids.iter().map(|id| ItemId::Stored(*id)))
+        .collect();
+    edited_items.sort();
+    edited_items.dedup();
     Ok(EditResponse {
         updated: resp.updated,
         deleted: resp.deleted,
@@ -341,9 +454,12 @@ fn apply_confirmed(
         deleted_files,
         housed_items,
         removed_location_tags,
-        new_items: resp.new_item_ids.len(),
+        new_items: resp.new_item_ids.len() + outcome.new_ids.len()
+            - renumbered.len(),
         has_skipped: has_skipped_unsupported
             || processed_items.len() < original_item_count,
+        edited_items,
+        renumbered,
     })
 }
 
@@ -494,21 +610,12 @@ fn reject_mixed_type_inference(
     Ok(())
 }
 
-fn plan(
+fn plan_cast(
     store: &Store,
     registry: &TagRegistry,
-    item_edits: Vec<(crate::response::Item, Option<parse::EditQuery>)>,
-    query_type: QueryType,
-    tag_condition: Option<&str>,
-) -> Result<(
-    fs_operate::FsPlan,
-    Vec<write::WriteAction>,
-    Option<confirm::CastSummary>,
-)> {
-    if matches!(query_type, QueryType::Tag) {
-        reject_mixed_type_inference(&item_edits, registry)?;
-    }
-    let cast_targets = detect_type_casts(&item_edits, registry)?;
+    item_edits: &[(Item, Option<parse::EditQuery>)],
+) -> Result<Option<confirm::CastSummary>> {
+    let cast_targets = detect_type_casts(item_edits, registry)?;
     if cast_targets.len() > 1 {
         bail!("multiple type cast is not supported in a single command");
     }
@@ -530,6 +637,25 @@ fn plan(
             count,
         });
     }
+
+    Ok(cast_summary)
+}
+
+fn plan(
+    store: &Store,
+    registry: &TagRegistry,
+    item_edits: Vec<(crate::response::Item, Option<parse::EditQuery>)>,
+    query_type: QueryType,
+    tag_condition: Option<&str>,
+) -> Result<(
+    fs_operate::FsPlan,
+    Vec<write::WriteAction>,
+    Option<confirm::CastSummary>,
+)> {
+    if matches!(query_type, QueryType::Tag) {
+        reject_mixed_type_inference(&item_edits, registry)?;
+    }
+    let cast_summary = plan_cast(store, registry, &item_edits)?;
 
     let item_nodes = item_edits.into_iter().map(|(item, q)| {
         let nodes = modify::resolve_nodes(q.as_ref(), query_type, registry)?;

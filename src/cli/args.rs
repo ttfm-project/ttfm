@@ -17,7 +17,8 @@
 
 use crate::cli::shell_completion::ShellKind;
 use crate::config::{
-    Config, ConfirmMode, ConflictPolicy, HardlinkPolicy, SkipScope,
+    Config, ConfirmMode, ConflictPolicy, HardlinkPolicy, IncludeDirPolicy,
+    SkipScope,
 };
 use crate::edit::WriteOptions;
 use clap::{Parser, Subcommand};
@@ -61,6 +62,10 @@ pub struct Cli {
     /// ハードリンク検出時のポリシー (abort, skip, all)
     #[arg(long, global = true)]
     pub on_hardlink: Option<HardlinkPolicy>,
+
+    /// decal の複製元にディレクトリが含まれるときのポリシー (abort, recursive, files)
+    #[arg(long, global = true)]
+    pub on_include_dir: Option<IncludeDirPolicy>,
 
     /// スキップ時の除外範囲 (item, fs-only)
     #[arg(long, global = true)]
@@ -148,7 +153,9 @@ pub enum Commands {
     Decal {
         /// 転写元クエリ
         from: String,
-        /// 転写先クエリ
+        /// 転写する Type を選ぶ TypeQuery
+        type_query: String,
+        /// 転写先クエリ、または new::
         to: String,
     },
     /// メモを作成します。
@@ -193,6 +200,7 @@ pub fn build_write_options(cli: &Cli, config: &Config) -> WriteOptions {
         on_conflict: cli.on_conflict.or(config.edit.on_conflict),
         on_hardlink: cli.on_hardlink.or(config.edit.on_hardlink),
         skip_scope: cli.skip_scope.unwrap_or(config.edit.skip_scope),
+        on_include_dir: cli.on_include_dir.or(config.edit.on_include_dir),
     }
 }
 
@@ -200,6 +208,25 @@ pub fn build_write_options(cli: &Cli, config: &Config) -> WriteOptions {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn decal_takes_three_arguments_and_a_directory_policy() {
+        let cli = Cli::try_parse_from([
+            "ttfm",
+            "decal",
+            "a:b",
+            "*:",
+            "new::",
+            "--on-include-dir",
+            "files",
+        ])
+        .unwrap();
+        assert_eq!(
+            build_write_options(&cli, &Config::default()).on_include_dir,
+            Some(IncludeDirPolicy::Files)
+        );
+        assert!(Cli::try_parse_from(["ttfm", "decal", "a:b", "new::"]).is_err());
+    }
 
     #[test]
     fn test_cli_parse_tag_requires_edit_query() {

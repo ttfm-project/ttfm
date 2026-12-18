@@ -1,4 +1,5 @@
 use super::{
+    new_target::PROVISIONAL_NAME,
     parse::EditQuery,
     write::{DeleteTarget, TagOp, WriteAction},
     EditStrategy, QueryType,
@@ -27,6 +28,35 @@ fn user_tags(item: &Item) -> impl Iterator<Item = &TypedTag> {
         .iter()
         .filter(|e| e.origin == Origin::User)
         .map(|e| &e.typed_tag)
+}
+
+pub(super) fn is_transferable(
+    registry: &TagRegistry,
+    tag_type: &TagType,
+) -> bool {
+    registry.edit_of(tag_type).is_ok_and(|e| {
+        matches!(e.strategy(), EditStrategy::Append | EditStrategy::Replace)
+    })
+}
+
+pub(super) fn is_automatic_name(item: &Item, tag: &TypedTag) -> bool {
+    let value = tag.as_str();
+    let content = item.get_tag_value("content").unwrap_or_default();
+    tag.tag_type() == TagType::Base(SType::Name)
+        && (value == PROVISIONAL_NAME
+            || content.split(" &: ").next() == Some(value.as_str()))
+}
+
+pub(super) fn carried_tags<'a>(
+    item: &'a Item,
+    registry: &'a TagRegistry,
+) -> impl Iterator<Item = &'a TypedTag> {
+    user_tags(item).filter(move |t| {
+        let tag_type = t.tag_type();
+        let is_kept = !matches!(tag_type, TagType::Base(_))
+            || is_transferable(registry, &tag_type);
+        is_kept && !is_automatic_name(item, t)
+    })
 }
 
 fn append_actions(id: &ItemId, item: &Item, tag: TypedTag) -> Vec<WriteAction> {
@@ -334,7 +364,7 @@ fn inject_name(item: &Item, existing: &[TypedTag], out: &mut Vec<TypedTag>) {
         return;
     }
     let name = if let Some(repr) = item.representative.tags.first() {
-        repr.value().as_display_name()
+        repr.as_str()
     } else {
         out.iter()
             .find(|t| t.tag_type() == TagType::Base(SType::ItemKind))
@@ -369,7 +399,7 @@ fn injection_labels(
 // WriteAction（DB の Delete/Add encoding）を原子的なタグ操作へ平坦化したもの。
 // 平坦化後の適用（apply）は完全にフラットな1段 match で済む。
 enum TagDelta {
-    Add(TypedTag),
+    Add(TagOp),
     DropType(TagType),
     DropTag(TypedTag),
 }
@@ -378,12 +408,9 @@ impl TagDelta {
     // WriteAction 1件を原子 delta 列へ平坦化する。
     fn flatten(action: WriteAction) -> Vec<TagDelta> {
         match action {
-            WriteAction::Add { tags, .. } => tags
-                .into_iter()
-                .map(|op| match op {
-                    TagOp::Append(t) | TagOp::Replace(t) => TagDelta::Add(t),
-                })
-                .collect(),
+            WriteAction::Add { tags, .. } => {
+                tags.into_iter().map(TagDelta::Add).collect()
+            }
             WriteAction::Delete { tags, .. } => tags
                 .into_iter()
                 .map(|t| match t {
@@ -395,11 +422,13 @@ impl TagDelta {
     }
 
     // 作業集合へ適用する（フラットな1段 match）。
-    fn apply(self, tags: &mut Vec<TypedTag>) {
+    fn apply(self, ops: &mut Vec<TagOp>) {
         match self {
-            TagDelta::Add(t) => tags.push(t),
-            TagDelta::DropType(tt) => tags.retain(|t| t.tag_type() != tt),
-            TagDelta::DropTag(t) => tags.retain(|x| *x != t),
+            TagDelta::Add(op) => ops.push(op),
+            TagDelta::DropType(tt) => ops.retain(|op| {
+                matches!(op, TagOp::Replace(_)) || op.tag().tag_type() != tt
+            }),
+            TagDelta::DropTag(t) => ops.retain(|op| *op.tag() != t),
         }
     }
 }
@@ -412,21 +441,23 @@ fn fold_volatile(
     actions: Vec<WriteAction>,
     registry: &TagRegistry,
 ) -> Vec<WriteAction> {
-    let mut tags: Vec<TypedTag> = item
-        .tags
-        .entries
-        .iter()
-        .map(|e| e.typed_tag.clone())
-        .collect();
+    let mut ops: Vec<TagOp> =
+        item.tags.iter_typed_tags().map(TagOp::Append).collect();
     actions
         .into_iter()
         .flat_map(TagDelta::flatten)
-        .for_each(|d| d.apply(&mut tags));
-    let injections = injection_labels(item, &tags, registry);
-    tags.extend(injections);
+        .for_each(|d| d.apply(&mut ops));
+    let tags: Vec<TypedTag> = ops.iter().map(|op| op.tag().clone()).collect();
+    if item.origin() != Origin::File {
+        ops.extend(
+            injection_labels(item, &tags, registry)
+                .into_iter()
+                .map(TagOp::Append),
+        );
+    }
     vec![WriteAction::Add {
         item: item.id.clone(),
-        tags: tags.into_iter().map(TagOp::Append).collect(),
+        tags: ops,
     }]
 }
 
@@ -514,6 +545,50 @@ mod tests {
 
     fn registry() -> TagRegistry {
         TagRegistry::with_standard()
+    }
+
+    struct ReadOnlyPluginTag;
+    impl crate::tag::TagFunction for ReadOnlyPluginTag {
+        fn name(&self) -> &str {
+            "genre"
+        }
+    }
+
+    #[test]
+    fn tags_of_an_uneditable_plugin_type_are_carried_to_the_file() {
+        let mut registry = registry();
+        registry.register(ReadOnlyPluginTag);
+        let tags = [
+            ("item_kind", "note"),
+            ("content", "body"),
+            ("genre", "jazz"),
+            ("project", "A"),
+        ];
+        let item =
+            make_item(0, tags.map(|(t, v)| TypedTag::new(t, v)).to_vec());
+        let carried: Vec<String> =
+            carried_tags(&item, &registry).map(|t| t.as_str()).collect();
+        assert_eq!(carried, ["jazz", "A"]);
+    }
+
+    #[test]
+    fn a_name_taken_from_the_content_is_automatic() {
+        let is_automatic = |name: &str, content: &str| {
+            let name = TypedTag::new(SType::Name, name);
+            is_automatic_name(
+                &make_item(
+                    0,
+                    vec![TypedTag::new(SType::Content, content), name.clone()],
+                ),
+                &name,
+            )
+        };
+        assert!(
+            is_automatic("1", "1")
+                && is_automatic("A", "A &: 2")
+                && is_automatic(PROVISIONAL_NAME, "")
+        );
+        assert!(!is_automatic("plan", "1") && !is_automatic("plan", ""));
     }
 
     fn eq(q: &str, qt: QueryType) -> EditQuery {
@@ -875,9 +950,8 @@ mod tests {
         };
         tags
     }
-    fn has_append(tags: &[TagOp], pred: impl Fn(&TypedTag) -> bool) -> bool {
-        tags.iter()
-            .any(|t| matches!(t, TagOp::Append(l) if pred(l)))
+    fn has_tag(tags: &[TagOp], pred: impl Fn(&TypedTag) -> bool) -> bool {
+        tags.iter().any(|t| pred(t.tag()))
     }
 
     #[test]
@@ -908,7 +982,7 @@ mod tests {
             modify_query(&item, None, QueryType::Tag, &registry()).unwrap();
         let tags = add_tags(&actions);
         assert!(
-            has_append(tags, |l| l.tag_type() == TagType::Base(SType::Name)
+            has_tag(tags, |l| l.tag_type() == TagType::Base(SType::Name)
                 && l.as_str() == "project:A"),
             "name must be injected from representative when no name tag exists"
         );
@@ -928,7 +1002,7 @@ mod tests {
             .filter(|t| matches!(t, TagOp::Append(l) if l.tag_type() == TagType::Base(SType::Name)))
             .collect();
         assert_eq!(names.len(), 1, "must not duplicate name tag");
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::Name)
             && l.as_str() == "custom name"));
     }
@@ -954,7 +1028,7 @@ mod tests {
         .unwrap();
         let tags = add_tags(&actions);
         assert!(
-            has_append(tags, |l| l.tag_type() == TagType::Base(SType::Name)
+            has_tag(tags, |l| l.tag_type() == TagType::Base(SType::Name)
                 && l.as_str() == "note"),
             "name must fall back to item_kind when representative is empty"
         );
@@ -971,13 +1045,13 @@ mod tests {
         )
         .unwrap();
         let tags = add_tags(&actions);
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::Rank)
             && l.label.as_i64() == 5));
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::Content)
             && l.as_str() == "project:A"));
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
             && l.as_str() == "tag"));
     }
@@ -998,16 +1072,35 @@ mod tests {
         let tags = add_tags(&actions);
         let ranks: Vec<_> = tags
             .iter()
-            .filter(|t| matches!(t, TagOp::Append(l) if l.tag_type() == TagType::Base(SType::Rank)))
+            .filter(|t| t.tag().tag_type() == TagType::Base(SType::Rank))
             .collect();
         assert_eq!(
             ranks.len(),
             1,
             "old rank dropped, only EditQuery rank remains"
         );
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::Rank)
             && l.label.as_i64() == 5));
+    }
+
+    #[test]
+    fn several_replace_values_on_an_unregistered_item_stay_distinct() {
+        let item = make_volatile_item(SType::TypedTag, "status:A");
+        let replace_node = |value: &str| ResolvedNode {
+            tag_type: TagType::Base(SType::Name),
+            label: Some(TypedTag::new(SType::Name, value).label),
+            strategy: EditStrategy::Replace,
+        };
+        let nodes = [replace_node("one"), replace_node("two")];
+        let actions =
+            modify(&item, &nodes, QueryType::Tag, &registry()).unwrap();
+        let names: Vec<String> = actions
+            .iter()
+            .flat_map(WriteAction::replaced_tags)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        assert_eq!(names, ["one", "two"]);
     }
 
     #[test]
@@ -1021,10 +1114,10 @@ mod tests {
         )
         .unwrap();
         let tags = add_tags(&actions);
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::Content)
             && l.as_str() == "project:A"));
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
             && l.as_str() == "tag"));
     }
@@ -1040,10 +1133,10 @@ mod tests {
         )
         .unwrap();
         let tags = add_tags(&actions);
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::Content)
             && l.as_str() == "project"));
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
             && l.as_str() == "type"));
     }
@@ -1059,10 +1152,10 @@ mod tests {
         )
         .unwrap();
         let tags = add_tags(&actions);
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::Content)
             && l.as_str() == "/home/aki/projects"));
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
             && l.as_str() == "note"));
     }
@@ -1094,7 +1187,7 @@ mod tests {
         )
         .unwrap();
         let tags = add_tags(&actions);
-        assert!(has_append(tags, |l| {
+        assert!(has_tag(tags, |l| {
             l.tag_type() == TagType::Base(SType::ItemKind)
                 && l.as_str() == "tag"
         }));
@@ -1106,10 +1199,10 @@ mod tests {
         let actions =
             modify_query(&item, None, QueryType::Tag, &registry()).unwrap();
         let tags = add_tags(&actions);
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::Content)
             && l.as_str() == "project:A"));
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
             && l.as_str() == "tag"));
     }
@@ -1148,10 +1241,10 @@ mod tests {
         let actions =
             modify_query(&item, None, QueryType::Tag, &registry()).unwrap();
         let tags = add_tags(&actions);
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
             && l.as_str() == "note"));
-        assert!(has_append(tags, |l| l.tag_type()
+        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::Content)
             && l.as_str() == "project:A &: status:done"));
     }
@@ -1169,7 +1262,7 @@ mod tests {
             modify_query(&item, None, QueryType::Tag, &registry()).unwrap();
         let tags = add_tags(&actions);
         assert!(
-            has_append(tags, |l| l.tag_type() == TagType::Base(SType::Type)
+            has_tag(tags, |l| l.tag_type() == TagType::Base(SType::Type)
                 && matches!(
                     l.value(),
                     Bitical::String(s) if s == "integer"
