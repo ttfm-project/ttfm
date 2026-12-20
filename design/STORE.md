@@ -9,6 +9,7 @@ TTFMのデータベースは以下の様式で定義される。
 - `item_id`: Item ID (PRIMARY KEY)
 - `rank`: 優先度 (DEFAULT 0)
 - `file_id`: OSレベルの識別子 device_id + (Inode number / File Index)
+- `btime`: 作成時刻（ナノ秒精度、取得不可環境では NULL）
 - `size`: ファイルサイズ
 - `mtime`: 最終更新日時
 - `hash`: コンテンツハッシュ (オプション)
@@ -21,7 +22,7 @@ TTFMのデータベースは以下の様式で定義される。
 - `filename`: ファイル名
 - `parentdir`: 親ディレクトリパス（検索最適化用）
 - `extension`: 拡張子
-- `scan_hash`: Path・Mtime・Size のhash
+- `scan_hash`: Path・Mtime・Size・file_id・btime のhash
 - `basename_scan_hash`: filename・Mtime・Size・Inodeのhash
 
 ### 1.3 `base_tags` テーブル (ファイル属性・自動抽出タグ)
@@ -46,7 +47,8 @@ TTFMのデータベースは以下の様式で定義される。
 - `item_id`:  Item ID (PRIMARY KEY)
 - `rank`: 削除時点のrank
 - `file_id`: 削除時点のfile_id
-- `scan_hash`, `basename_scan_hash`: 復帰判定に用いる識別子
+- `btime`: 削除時点の`btime`(ファイル作成時刻)
+- `scan_hash`, `basename_scan_hash`: 削除時点のscan_hash
 - `path`, `size`, `mtime`, `is_dir`: 削除時点のメタデータ
 - `removed_at`: 削除を検知した日時 (epoch)
 

@@ -86,18 +86,23 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
 
 1.  **Scan Phase (並列メタデータ収集)**:
     - **高速並列トラバース**: `ignore` クレートを用いて、マルチスレッドでディレクトリ階層を走査する。
-    - **メタデータ取得**: 各ファイルについて、ファイルシステムから最新のメタデータ（Inode, Size, Mtime等）を取得する。
-    - **変更検知**: パス・Mtime・Size から `scan_hash` を算出し、変更されたファイルを検知。
+    - **メタデータ取得**: 各ファイルについて、ファイルシステムから最新のメタデータ（`file_id`, `btime`, `size`, `mtime`, `is_dir`
+    等）を取得する。
+      - シンボリックリンクはリンク先のメタデータを参照し、リンク先が不在の場合はスキップする。
+    - **変更検知**: パス・Mtime・Size・`file_id`・`btime` から `scan_hash` を算出し、変更されたファイルを検知する。
     - **一時保存**: 変更されたファイルを`current_scan.parquet`に、変更されていないファイルを `current_ids.parquet` に書き出す。
     - **管理ディレクトリの除外**: 通常走査では `$TTFM_HOME/itemfile/` および `$ttfm_villa` 配下を走査対象から除外する。
     - **Itemfile 専用走査**: `$TTFM_HOME/itemfile/` および `ttfm.toml` に登録された TTFM Villa のうち現在アクセス可能なCurrentVillaの `itemfile/` を専用経路で走査し、ディレクトリ名 `$item_id` から元の `item_id` を維持して配下の通常ファイル (`$item_id/<filename>`) 1件を取り込む（アンマウント等で不在の Villa はスキップし、想定外の複数ファイルやシンボリックリンクがあるスロットは警告の上でスキップする）。
 
 2.  **Diff Phase (Auditing)**:
-    - **Rediscover**: スキャン結果のうち、ファイルの識別子が`removed_files`内の識別子と等しいものを `file_references` へ戻し、`removed_files` から取り除く。
-    - **DiffAuditor** を用いて、`current_scan.parquet` (最新) と既存の Parquet ファイルを比較し、以下のカテゴリに分類する。
+    - **Rediscover**: `removed_files` のうち `(inode, btime)`（`btime` 取得不可時は `basename_scan_hash`）が一致する実体を`file_references` へ戻す。
+    - **DiffAuditor** を用いて、`current_scan.parquet` と既存データを比較する。
+      - 既存 Item との紐付けは `(file_id, btime)`一致を優先する。
+      - 一致しない場合も同パス上の置き換え保存であれば元の Item を引き継ぐ。
+      - 以下の通り分類を行う
         - **To Process**: 新規、または内容/Mtime/Size/ファイル名が変化したファイル。
-        - **DirChanged**: `basename_scan_hash` が一致しパスのみが変化したファイル（ディレクトリ移動のみ）。
-        - **Deleted**: インデックス済みのファイルのうち、今回の走査範囲内で失われているファイル。
+        - **DirChanged**: `(file_id, btime)` が不変で、パスのみが変化したファイル（ディレクトリ移動のみ）。
+        - **Deleted**: 走査範囲内で失われ、引き継ぎも行われなかったファイル。
 
 3.  **Triage Phase (Selection & Assembly)**:
     - **ItemTriager** を実行し、抽出されたメタデータを各テーブルへ振り分ける。
@@ -107,6 +112,7 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
 
 4.  **Merge Phase (Integration)**:
     - 既存データ、新規抽出データ、および更新された場所情報をDuckDB上で統合し、最終的な `removed_files`, `file_references`, `locations`, `base_tags`, `tags_by_location` 等のParquetファイルを更新・保存する。
+    - 完了時、誤判定となる可能性があるものの件数を報告する(同パス置き換えで引き継いだ件数等)
 
 ### 5.2 検索システム (`ttfm search`)
 

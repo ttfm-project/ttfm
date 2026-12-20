@@ -392,6 +392,7 @@ DB 反映 (§7.5) のみで、衝突・ハードリンク・cross-device を伴�
    - ターゲットの親ディレクトリの存在 (不在時は「ディレクトリを作成しますか？」と確認し、
      yes で `mkdir -p` してから実行。単純な yes/no のため -y では自動作成する。§7.4)
    - 複数 location (ハードリンク) の有無
+   - 外部での置き換え有無: 移動元実体の `(inode, btime)` と DB 記録を比較し、不一致があれば確認プロンプトに注意書きを添える。
 2. **実行フェーズ**: 検証済みのターゲットに対して移動を実行する (同一 fs は `fs::rename`、
    cross-device は copy → 検証 → 旧削除)。事前検証を通過している前提のため、実行中の失敗は例外的事象として扱う。
    **失敗時はその時点で中断しエラーを表示する。既に完了した移動はロールバックしない**
@@ -425,17 +426,13 @@ DB 反映 (§7.5) のみで、衝突・ハードリンク・cross-device を伴�
 DB への反映方法は、編集が**実ファイルを変更するか / DB のみを書き換えるか**で分かれる。
 
 - **実ファイルを変更する戦略 (`Relocate` / `SetFileAttr`)**。
-  - `Relocate` (同一 fs): `fs::rename` で `file_id` (inode) は不変。**完了後に即時再インデックス**し、
-    locations を再生成する。
-  - `Relocate` (cross-device): copy+delete で `file_id` が変わり変更検出が効かないため、Relocate が
-    DB を 更新する。item_id を変更せず、`file_references` を新実体への参照へ更新する。
-    `base_tags` は内容同一で不変、`user_tags` / `system_tags` は item_id キーで保持される。
-    (後続 `ttfm index`は `file_id` が一致していると見える)。
-  - `SetFileAttr` (mtime): 変更した mtime は `file_references` のスキャン値であり DB 側が古くなる。
-    完了後に再 index が Mtime 変化を検出して `file_references` を更新する。
-  - 同一 fs の `Relocate` と `SetFileAttr` は parquet を手書きせず既存のインデックス機構で整合を取る
-    (大量編集時のコストはパフォーマンス計測に応じて直接更新方式への切り替えを検討)。cross-device の
-    rebind のみ当該 item の行を直接更新する。
+  - `Relocate` (同一 fs): 通常は `fs::rename` で `(file_id, btime)` が不変のため**完了後に即時再インデックス**で `locations`を再生成する。
+    - 外部で置き換え保存されていた実体（Itemfile 復帰を含む）は、移動完了後に `file_references` の `(file_id, btime)`を直接更新（rebind）してから再インデックスする。
+    - 複数 location を持つ場合や、`is_dir` 不一致・他エントリとの重複がある場合は rebind しない。
+  - `Relocate` (cross-device): copy+delete で `(file_id, btime)` が変わるため、移動完了後に `item_id` を変えず `file_references` の `(file_id, btime)`を新実体へ直接更新（rebind）してから再インデックスする。
+  - `SetFileAttr` (mtime): 変更した mtime は `file_references` のスキャン値であり DB 側が古くなる。完了後に再 index が Mtime 変化を検出して `file_references` を更新する。
+  - 同一 fs の通常 `Relocate` と `SetFileAttr` は既存のインデックス機構で整合を取り、cross-device 移動や外部置き換え済み実体の `Relocate` に限り、実際に移動できた分の  `file_references` 行を直接更新する。
+
 - **DB のみを書き換える戦略 (`Append` / `Replace`) → 再インデックス不要**。
   各`Append/Replace`を `WriteAction` (`Add` / `Delete`) 列へ展開し、
   `write` 関数(第5章) が Lens 経由でDBに適用する。
@@ -451,11 +448,19 @@ DB への反映方法は、編集が**実ファイルを変更するか / DB の
   - 確認プロンプトで「実体は削除されず TTFM 管理下に残る」旨を警告・案内する。
   - シンボリックリンクを含む全削除はリンクを `unlink` し実体を移動する。ディレクトリへの `untag path` はエラーとする。
   - 元の `filename` をそのまま収容ファイル名 `<filename>` として保持し、ユーザー定義の `name` は自動付与しない（複数ハードリンクで異なる `filename` がある場合は確認プロンプトで `<filename>` を選択する）。
+  - 複数パスを束ねて余剰リンクを `unlink` する前に、各非シンボリックリンクが同一 `(inode, btime)` か確認し、外部置き換えで別実体化していればエラー中断する。
 - **Itemfile からの復帰 (`tag path:<フルパス>`)**:
   - `Itemfile` 収容済みアイテムへ `path:<フルパス>` を付与すると、`itemfile/$item_id/<filename>` から指定パスへ移動して空の `$item_id/` ディレクトリを削除し、通常ファイルへ復帰する（`mtime:` の変更も実体があるため可。不在 Villa のアイテムはエラー）。ユーザー定義の `name` が未設定の場合は、復帰先パスの新しい `filename` が `name` となる。
 - **実ファイル削除 (`untag itemfile:` / `untag item_id:`)**:
   - `untag itemfile:`: `$item_id/<filename>` の実ファイル本体のみを警告の上で削除して空の `$item_id/` ディレクトリも取り除き、Item とユーザータグは `removed_files` へ移して保持する（不在 Villa のアイテムはエラー）。
-  - `untag item_id:`: `file_id` を持つ Item は全ハードリンク・Itemfile を含め実ファイルごと警告の上で削除する（不在 Villa のアイテムはエラー）。中身のあるディレクトリは確認プロンプトで3択（ディレクトリごと削除／配下のインデックス済みファイルを再帰的に `Itemfile` へ移行し空ディレクトリを削除／キャンセル）とし、未インデックスファイルが混在する場合および非対話時はエラー中断とする。
+  - `untag item_id:`: `file_id` を持つ Item は全ハードリンク・Itemfile を含め実ファイルごと警告の上で削除する
+    - 不在 Villa のアイテムはエラー
+    - 対象パスで外部すり替え（`(inode,btime)` 不一致）を検知した場合は確認プロンプトに注意書きを添える。
+    - 中身のあるディレクトリは確認プロンプトで以下の3択とし、未インデックスファイルが混在する場合および非対話時はエラー中断とする。
+      - ディレクトリごと削除
+      - 配下のインデックス済みファイルを再帰的にItemfile へ移行し空ディレクトリを削除
+      - キャンセル
+  `Itemfile` へ移行し空ディレクトリを削除／キャンセル）とし、未インデックスファイルが混在する場合および非対話時はエラー中断とする。
 
 ## 8. キャプチャと参照
 
