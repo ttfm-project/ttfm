@@ -219,6 +219,7 @@ fn prompt_yes_applies_changes_with_structured_summary() {
             skipped_types: Vec::new(),
             cast_info: None,
             replacing: None,
+            replaced_files: Vec::new(),
         })
     );
 }

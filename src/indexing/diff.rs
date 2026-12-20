@@ -17,16 +17,15 @@
 
 use super::append_to_target;
 use super::indexer::{ScanEntryLoader, TempScanEntry};
-use crate::db::{Col, DuckDbFunc, Store, TargetTable, Tbl};
-use crate::indexing::ScanEntry;
+use crate::db::{Col, DuckDbFunc, Pronoun, Store, TargetTable, Tbl};
 use crate::types::ItemId;
-use crate::util::{self, ParquetExt};
+use crate::util::{self, CustomExpr, IdenExt, ParquetExt, SelectExt};
 use anyhow::Result;
 use duckdb::Connection;
 use path_slash::PathExt as _;
 use sea_query::{
-    Condition, Expr, Func, JoinType, PostgresQueryBuilder, Query,
-    SelectStatement,
+    CaseStatement, Condition, Expr, Func, Iden, JoinType, Order,
+    PostgresQueryBuilder, Query, SelectStatement, SimpleExpr, UnionType,
 };
 use std::path::{Path, PathBuf};
 
@@ -45,7 +44,6 @@ pub(crate) fn run_diff(
     rediscover(conn, store, &scan_path)?;
 
     let auditor = DiffAuditor::new(store, &scan_path);
-
     if auditor.is_initial() {
         return Ok(IndexDiff {
             to_process: auditor.query_all_scanned().fetch_with_ids(conn)?,
@@ -53,37 +51,88 @@ pub(crate) fn run_diff(
         });
     }
 
-    // 1. 移動のみ (DirChanged) のエントリを特定
-    let dir_changed = if roots.is_empty() {
-        Vec::new()
-    } else {
-        auditor.query_dir_changed().fetch_with_ids(conn)?
-    };
+    if roots.is_empty() {
+        let deleted_ids = auditor
+            .query_deleted(roots, found_itemfile_ids, accessible_itemfile_dirs)
+            .fetch_ids(conn)?;
+        return Ok(IndexDiff {
+            deleted_ids,
+            ..Default::default()
+        });
+    }
 
-    // 2. 今回スキャンされたエントリに対し、既存の Inode を持っていればその ID を特定 (DirChanged は除外)
-    let to_process = if roots.is_empty() {
-        Vec::new()
-    } else {
-        auditor.query_with_existing_ids().fetch_with_ids(conn)?
-    };
-
-    // 3. 削除対象の特定（生存リストにも、今回のスキャン結果にも載っていない既存 ID）
-    let deleted_ids = auditor
-        .query_deleted(roots, found_itemfile_ids, accessible_itemfile_dirs)
-        .fetch_ids(conn)?;
-
-    Ok(IndexDiff {
-        to_process,
-        dir_changed,
-        deleted_ids,
-    })
+    let result = auditor.run_two_stage(
+        conn,
+        roots,
+        found_itemfile_ids,
+        accessible_itemfile_dirs,
+    );
+    drop_temp_tables(conn);
+    result
 }
 
-/// スキャン結果に removed_files と同じ basename_scan_hash（basename・mtime・
-/// size・inode）が現れたら、その行を file_references へ復元し、removed_files
-/// から取り除く。file_id は今回スキャンで割り当てられた新しい値を使う。OS が
-/// inode を再利用しうるため、removed_files の古い file_id をそのまま使うと
-/// 無関係な新規ファイルが誤って昔のタグを引き継いでしまう。
+fn drop_temp_tables(conn: &Connection) {
+    // 失敗しても接続終了時に消える一時テーブルの後始末
+    for t in [
+        Pronoun::MatchFr,
+        Pronoun::Stage1,
+        Pronoun::CandDel,
+        Pronoun::Pairs,
+    ] {
+        let _ = t.drop_table(conn);
+    }
+}
+
+fn btime_compatible(
+    left_tbl: impl Iden + 'static,
+    right_tbl: impl Iden + 'static,
+) -> SimpleExpr {
+    let l = Expr::col((left_tbl, Col::Btime));
+    let r = Expr::col((right_tbl, Col::Btime));
+    l.clone().is_null().or(r.clone().is_null()).or(l.eq(r))
+}
+
+fn rediscover_match_expr() -> SimpleExpr {
+    let rf_bt = Expr::col((Tbl::RemovedFiles, Col::Btime));
+    let sc_bt = Expr::col((Tbl::Scan, Col::Btime));
+    let rf_low =
+        CustomExpr::uuid_lower64(Expr::col((Tbl::RemovedFiles, Col::FileId)));
+    let sc_low = CustomExpr::uuid_lower64(Expr::col((Tbl::Scan, Col::FileId)));
+
+    let by_btime = rf_bt
+        .clone()
+        .is_not_null()
+        .and(sc_bt.clone().is_not_null())
+        .and(rf_low.eq(sc_low))
+        .and(rf_bt.clone().eq(sc_bt.clone()))
+        .and(
+            Expr::col((Tbl::RemovedFiles, Col::IsDir))
+                .eq(Expr::col((Tbl::Scan, Col::IsDir))),
+        );
+
+    let fallback = rf_bt
+        .is_null()
+        .or(sc_bt.is_null())
+        .and(
+            Expr::col((Tbl::RemovedFiles, Col::BasenameScanHash))
+                .eq(Expr::col((Tbl::Scan, Col::BasenameScanHash))),
+        )
+        .and(Expr::col((Tbl::RemovedFiles, Col::BasenameScanHash)).ne(0i64));
+
+    by_btime.or(fallback)
+}
+
+fn partition_count(col: Col) -> SimpleExpr {
+    Expr::cust_with_exprs(
+        "COUNT(*) OVER (PARTITION BY $1)",
+        [Expr::col(col).into()],
+    )
+}
+
+/// スキャン結果が removed_files と一致した場合、file_references へ復元し
+/// removed_files から取り除く。btime がある場合は (inode下位64bit, btime,
+/// is_dir) で照合し、片側でも NULL なら従来の basename_scan_hash に落ちる。
+/// 1 対 1 制約と既存 file_references 非衝突により item_id 一意性を保つ。
 fn rediscover(
     conn: &Connection,
     store: &Store,
@@ -93,12 +142,21 @@ fn rediscover(
         .path_for_target(TargetTable::RemovedFiles)
         .to_string_lossy()
         .into_owned();
-
     if removed_files_is_empty(conn, &removed_path)? {
         return Ok(());
     }
 
-    let hits = Query::select()
+    let fr_path = store
+        .path_for_target(TargetTable::FileReferences)
+        .to_string_lossy()
+        .into_owned();
+    let fr_exists = Path::new(&fr_path).exists();
+    let btime_out = Func::cust(DuckDbFunc::Coalesce).args([
+        Expr::col((Tbl::Scan, Col::Btime)).into(),
+        Expr::col((Tbl::RemovedFiles, Col::Btime)).into(),
+    ]);
+
+    let mut raw = Query::select()
         .distinct()
         .column((Tbl::RemovedFiles, Col::ItemId))
         .column((Tbl::RemovedFiles, Col::Rank))
@@ -108,29 +166,102 @@ fn rediscover(
             (Tbl::RemovedFiles, Col::Size),
             (Tbl::RemovedFiles, Col::Mtime),
         ])
+        .expr_as(btime_out, Col::Btime)
         .from_subquery(util::parquet_query(&removed_path), Tbl::RemovedFiles)
         .join_subquery(
             JoinType::InnerJoin,
             util::parquet_query(&scan_path.to_string_lossy()),
             Tbl::Scan,
-            Expr::col((Tbl::RemovedFiles, Col::BasenameScanHash))
-                .eq(Expr::col((Tbl::Scan, Col::BasenameScanHash))),
+            rediscover_match_expr(),
         )
         .to_owned();
 
-    append_to_target(conn, store, TargetTable::FileReferences, hits.clone())?;
+    if fr_exists {
+        let existing_ids = Query::select()
+            .column(Col::ItemId)
+            .from_subquery(util::parquet_query(&fr_path), Tbl::FileReferences)
+            .to_owned();
+        let colliding_scan = Query::select()
+            .expr(Expr::val(1i64))
+            .from_subquery(util::parquet_query(&fr_path), Tbl::FileReferences)
+            .and_where(
+                Expr::col((Tbl::FileReferences, Col::FileId))
+                    .eq(Expr::col((Tbl::Scan, Col::FileId))),
+            )
+            .and_where(btime_compatible(Tbl::FileReferences, Tbl::Scan))
+            .to_owned();
+        raw.and_where(
+            Expr::col((Tbl::RemovedFiles, Col::ItemId))
+                .not_in_subquery(existing_ids),
+        )
+        .and_where(Expr::exists(colliding_scan).not());
+    }
+
+    let counted = Query::select()
+        .column(sea_query::Asterisk)
+        .expr_as(partition_count(Col::ItemId), Pronoun::L)
+        .expr_as(partition_count(Col::FileId), Pronoun::R)
+        .from_subquery(raw, Pronoun::Deduped)
+        .to_owned();
+
+    let hits = Query::select()
+        .columns([
+            Col::ItemId,
+            Col::Rank,
+            Col::FileId,
+            Col::IsDir,
+            Col::Size,
+            Col::Mtime,
+            Col::Btime,
+        ])
+        .from_subquery(counted, Pronoun::Pairs)
+        .and_where(Expr::col(Pronoun::L).eq(1i64))
+        .and_where(Expr::col(Pronoun::R).eq(1i64))
+        .to_owned();
+
+    // 一時テーブルが残っていても上書き前に掃除する（接続終了時にも自動破棄）
+    let _ = Pronoun::Rediscover.drop_table(conn);
+    hits.create_table_as(conn, Pronoun::Rediscover)?;
+    let apply_res = apply_rediscover(conn, store, &removed_path);
+    // 途中エラー時にも一時テーブルを確実に解放する
+    let _ = Pronoun::Rediscover.drop_table(conn);
+    apply_res
+}
+
+fn apply_rediscover(
+    conn: &Connection,
+    store: &Store,
+    removed_path: &str,
+) -> Result<()> {
+    let hit_count = count_table(conn, Pronoun::Rediscover)?;
+    if hit_count == 0 {
+        return Ok(());
+    }
+
+    let to_insert = Query::select()
+        .column(sea_query::Asterisk)
+        .from(Pronoun::Rediscover)
+        .to_owned();
+    append_to_target(conn, store, TargetTable::FileReferences, to_insert)?;
 
     let restored = Query::select()
         .column(Col::ItemId)
-        .from_subquery(hits, crate::db::Pronoun::Sub)
+        .from(Pronoun::Rediscover)
         .to_owned();
-
     Query::select()
         .column(sea_query::Asterisk)
-        .from_subquery(util::parquet_query(&removed_path), Tbl::RemovedFiles)
+        .from_subquery(util::parquet_query(removed_path), Tbl::RemovedFiles)
         .and_where(Expr::col(Col::ItemId).not_in_subquery(restored))
         .to_owned()
         .save_parquet(conn, &store.path_for_target(TargetTable::RemovedFiles))
+}
+
+fn count_table(conn: &Connection, table: impl Iden + 'static) -> Result<i64> {
+    let sql = Query::select()
+        .expr(Expr::cust("COUNT(*)"))
+        .from(table)
+        .to_string(PostgresQueryBuilder);
+    Ok(conn.query_row(&sql, [], |r| r.get(0))?)
 }
 
 fn removed_files_is_empty(
@@ -150,11 +281,29 @@ pub(crate) fn in_scope(col: Col, roots: &[PathBuf]) -> Condition {
     roots.iter().fold(Condition::any(), |cond, r| {
         let base = format!("{}/", r.to_slash_lossy());
         cond.add(Expr::col(col).eq(r.to_slash_lossy().to_string()))
-            .add(sea_query::SimpleExpr::from(
+            .add(SimpleExpr::from(
                 Func::cust(DuckDbFunc::StartsWith)
                     .args([Expr::col(col).into(), Expr::val(base).into()]),
             ))
     })
+}
+
+fn scan_columns_from(tbl: impl Iden + Copy + 'static) -> Vec<(impl Iden, Col)> {
+    TempScanEntry::columns_with_type()
+        .into_iter()
+        .map(|(c, _)| {
+            let name = c.to_string();
+            let col = Col::from_str(&name).expect("scan column must be Col");
+            (tbl, col)
+        })
+        .collect()
+}
+
+fn btime_unchanged_expr() -> SimpleExpr {
+    Expr::col((Pronoun::Stage1, Col::Btime)).binary(
+        sea_query::BinOper::Custom("IS NOT DISTINCT FROM"),
+        Expr::col((Pronoun::Stage1, Pronoun::Val)),
+    )
 }
 
 // ========================================================
@@ -198,58 +347,310 @@ impl DiffAuditor {
             .to_owned()
     }
 
-    /// スキャン結果と既存 DB を Inode で JOIN し、既存 ID を特定するクエリ (DirChanged を除く)
-    pub(crate) fn query_with_existing_ids(&self) -> SelectStatement {
-        let col_file_id = util::col_to_iden(ScanEntry::schema()[1].name);
+    fn absent_itemfile_ids(
+        &self,
+        accessible_itemfile_dirs: &[PathBuf],
+    ) -> Option<SelectStatement> {
+        if !Path::new(&self.base_tags).exists() {
+            return None;
+        }
+        let mut q = Query::select();
+        q.column(Col::ItemId)
+            .from_subquery(util::parquet_query(&self.base_tags), Tbl::BaseTags)
+            .and_where(Expr::col(Col::Type).eq("itemfile"));
+        if !accessible_itemfile_dirs.is_empty() {
+            q.cond_where(
+                in_scope(Col::LabelStr, accessible_itemfile_dirs).not(),
+            );
+        }
+        Some(q)
+    }
 
-        // Inode ごとに最小 ID を 1つ選ぶユニーク名簿
-        let distinct_ents = Query::select()
-            .expr(crate::util::CustomExpr::distinct_on_all(Col::FileId))
+    fn build_matchable_fr(
+        &self,
+        conn: &Connection,
+        found_itemfile_ids: &[i64],
+        accessible_itemfile_dirs: &[PathBuf],
+    ) -> Result<()> {
+        let mut filtered = Query::select();
+        filtered
+            .expr(CustomExpr::distinct_on_pair(Col::FileId, Col::Btime))
             .from_subquery(util::parquet_query(&self.ents), Tbl::FileReferences)
-            .order_by(Col::FileId, sea_query::Order::Asc)
-            .order_by(Col::ItemId, sea_query::Order::Asc)
+            .order_by(Col::FileId, Order::Asc)
+            .order_by_with_nulls(
+                Col::Btime,
+                Order::Asc,
+                sea_query::NullOrdering::Last,
+            )
+            .order_by(Col::ItemId, Order::Asc);
+        if !found_itemfile_ids.is_empty() {
+            filtered.and_where(
+                Expr::col(Col::ItemId).is_not_in(found_itemfile_ids.to_vec()),
+            );
+        }
+        if let Some(absent) = self.absent_itemfile_ids(accessible_itemfile_dirs)
+        {
+            filtered.and_where(Expr::col(Col::ItemId).not_in_subquery(absent));
+        }
+        filtered.create_table_as(conn, Pronoun::MatchFr)?;
+        Ok(())
+    }
+
+    fn build_stage1(&self, conn: &Connection) -> Result<()> {
+        let exact_rank: SimpleExpr = CaseStatement::new()
+            .case(
+                Expr::col((Tbl::Scan, Col::Btime))
+                    .eq(Expr::col((Pronoun::MatchFr, Col::Btime))),
+                Expr::val(0i64),
+            )
+            .finally(Expr::val(1i64))
+            .into();
+        let mut q = Query::select();
+        q.expr(Expr::cust_with_exprs(
+            "DISTINCT ON ($1) $2",
+            [
+                Expr::col((Tbl::Scan, Col::Path)).into(),
+                Expr::col((Pronoun::MatchFr, Col::ItemId)).into(),
+            ],
+        ))
+        .columns(scan_columns_from(Tbl::Scan))
+        .expr_as(Expr::col((Pronoun::MatchFr, Col::Btime)), Pronoun::Val)
+        .from_subquery(util::parquet_query(&self.scan), Tbl::Scan)
+        .join(
+            JoinType::LeftJoin,
+            Pronoun::MatchFr,
+            Condition::all()
+                .add(
+                    Expr::col((Tbl::Scan, Col::FileId))
+                        .eq(Expr::col((Pronoun::MatchFr, Col::FileId))),
+                )
+                .add(btime_compatible(Tbl::Scan, Pronoun::MatchFr)),
+        )
+        .order_by((Tbl::Scan, Col::Path), Order::Asc)
+        .order_by_expr(exact_rank, Order::Asc)
+        .order_by((Pronoun::MatchFr, Col::ItemId), Order::Asc);
+        q.create_table_as(conn, Pronoun::Stage1)?;
+        Ok(())
+    }
+
+    fn build_cand_del(
+        &self,
+        conn: &Connection,
+        roots: &[PathBuf],
+        found_itemfile_ids: &[i64],
+        accessible_itemfile_dirs: &[PathBuf],
+    ) -> Result<()> {
+        let mut q = Query::select();
+        q.column(Col::ItemId).from_subquery(
+            util::parquet_query(&self.ents),
+            Tbl::FileReferences,
+        );
+
+        let live_q = Query::select()
+            .column(Col::ItemId)
+            .from_subquery(util::parquet_query(&self.live), Tbl::Live)
+            .to_owned();
+        q.union(UnionType::Except, live_q);
+
+        let s1_q = Query::select()
+            .column(Col::ItemId)
+            .from(Pronoun::Stage1)
+            .and_where(Expr::col(Col::ItemId).is_not_null())
+            .to_owned();
+        q.union(UnionType::Except, s1_q);
+
+        let mut outside_q = Query::select();
+        outside_q
+            .column(Col::ItemId)
+            .from_subquery(util::parquet_query(&self.locs), Tbl::Locations);
+        if !roots.is_empty() {
+            outside_q.cond_where(in_scope(Col::Path, roots).not());
+        }
+        q.union(UnionType::Except, outside_q);
+
+        if !found_itemfile_ids.is_empty() {
+            let found_q = Query::select()
+                .column(Col::ItemId)
+                .from_subquery(
+                    util::parquet_query(&self.ents),
+                    Tbl::FileReferences,
+                )
+                .and_where(
+                    Expr::col(Col::ItemId).is_in(found_itemfile_ids.to_vec()),
+                )
+                .to_owned();
+            q.union(UnionType::Except, found_q);
+        }
+
+        if let Some(absent) = self.absent_itemfile_ids(accessible_itemfile_dirs)
+        {
+            q.union(UnionType::Except, absent);
+        }
+        q.create_table_as(conn, Pronoun::CandDel)?;
+        Ok(())
+    }
+
+    fn build_stage2_pairs(&self, conn: &Connection) -> Result<()> {
+        let cand_ids = Query::select()
+            .column(Col::ItemId)
+            .from(Pronoun::CandDel)
+            .to_owned();
+        let colliding_alive = Query::select()
+            .expr(Expr::val(1i64))
+            .from_subquery(util::parquet_query(&self.ents), Pronoun::LiveFr)
+            .and_where(
+                Expr::col((Pronoun::LiveFr, Col::ItemId))
+                    .not_in_subquery(cand_ids.clone()),
+            )
+            .and_where(
+                Expr::col((Pronoun::LiveFr, Col::FileId))
+                    .eq(Expr::col((Pronoun::Stage1, Col::FileId))),
+            )
+            .and_where(btime_compatible(Pronoun::LiveFr, Pronoun::Stage1))
             .to_owned();
 
-        // DirChanged のパス一覧サブクエリ
-        let dir_changed_paths = Query::select()
-            .column((Tbl::Scan, Col::Path))
-            .from_subquery(util::parquet_query(&self.scan), Tbl::Scan)
+        let distinct_pairs = Query::select()
+            .distinct()
+            .column((Pronoun::Stage1, Col::FileId))
+            .column((Tbl::Locations, Col::ItemId))
+            .from(Pronoun::Stage1)
             .join_subquery(
                 JoinType::InnerJoin,
                 util::parquet_query(&self.locs),
                 Tbl::Locations,
-                Expr::col((Tbl::Scan, Col::BasenameScanHash))
-                    .eq(Expr::col((Tbl::Locations, Col::BasenameScanHash)))
-                    .and(
-                        Expr::col((Tbl::Scan, Col::Path))
-                            .ne(Expr::col((Tbl::Locations, Col::Path))),
-                    ),
+                Expr::col((Pronoun::Stage1, Col::Path))
+                    .eq(Expr::col((Tbl::Locations, Col::Path))),
             )
+            .join_subquery(
+                JoinType::InnerJoin,
+                util::parquet_query(&self.ents),
+                Tbl::FileReferences,
+                Expr::col((Tbl::Locations, Col::ItemId))
+                    .eq(Expr::col((Tbl::FileReferences, Col::ItemId))),
+            )
+            .and_where(Expr::col((Pronoun::Stage1, Col::ItemId)).is_null())
+            .and_where(
+                Expr::col((Tbl::Locations, Col::ItemId)).in_subquery(cand_ids),
+            )
+            .and_where(
+                Expr::col((Pronoun::Stage1, Col::IsDir))
+                    .eq(Expr::col((Tbl::FileReferences, Col::IsDir))),
+            )
+            .and_where(Expr::exists(colliding_alive).not())
+            .to_owned();
+
+        let counted = Query::select()
+            .column(sea_query::Asterisk)
+            .expr_as(partition_count(Col::FileId), Pronoun::L)
+            .expr_as(partition_count(Col::ItemId), Pronoun::R)
+            .from_subquery(distinct_pairs, Pronoun::Deduped)
             .to_owned();
 
         Query::select()
-            .column((Tbl::FileReferences, Col::ItemId))
-            .columns(
-                TempScanEntry::columns_with_type()
-                    .into_iter()
-                    .map(|(c, _)| (Tbl::Scan, c)),
-            )
-            .from_subquery(util::parquet_query(&self.scan), Tbl::Scan)
-            .join_subquery(
-                JoinType::LeftJoin,
-                distinct_ents,
-                Tbl::FileReferences,
-                Expr::col((Tbl::Scan, col_file_id.clone()))
-                    .eq(Expr::col((Tbl::FileReferences, col_file_id))),
+            .columns([Col::FileId, Col::ItemId])
+            .from_subquery(counted, Pronoun::Sub)
+            .and_where(Expr::col(Pronoun::L).eq(1i64))
+            .and_where(Expr::col(Pronoun::R).eq(1i64))
+            .to_owned()
+            .create_table_as(conn, Pronoun::Pairs)?;
+        Ok(())
+    }
+
+    fn run_two_stage(
+        &self,
+        conn: &Connection,
+        roots: &[PathBuf],
+        found_itemfile_ids: &[i64],
+        accessible_itemfile_dirs: &[PathBuf],
+    ) -> Result<IndexDiff> {
+        drop_temp_tables(conn);
+        self.build_matchable_fr(
+            conn,
+            found_itemfile_ids,
+            accessible_itemfile_dirs,
+        )?;
+        self.build_stage1(conn)?;
+        self.build_cand_del(
+            conn,
+            roots,
+            found_itemfile_ids,
+            accessible_itemfile_dirs,
+        )?;
+        self.build_stage2_pairs(conn)?;
+
+        let inherited_by_path = count_table(conn, Pronoun::Pairs)? as usize;
+
+        let dir_changed_exists = Query::select()
+            .expr(Expr::val(1i64))
+            .from_subquery(util::parquet_query(&self.locs), Tbl::Locations)
+            .and_where(
+                Expr::col((Tbl::Locations, Col::ItemId))
+                    .eq(Expr::col((Pronoun::Stage1, Col::ItemId))),
             )
             .and_where(
-                Expr::col((Tbl::Scan, Col::Path))
-                    .not_in_subquery(dir_changed_paths),
+                Expr::col((Tbl::Locations, Col::BasenameScanHash))
+                    .eq(Expr::col((Pronoun::Stage1, Col::BasenameScanHash))),
             )
+            .and_where(
+                Expr::col((Tbl::Locations, Col::Path))
+                    .ne(Expr::col((Pronoun::Stage1, Col::Path))),
+            )
+            .to_owned();
+        let is_dir_changed =
+            btime_unchanged_expr().and(Expr::exists(dir_changed_exists));
+
+        let dir_changed = Query::select()
+            .column((Pronoun::Stage1, Col::ItemId))
+            .columns(scan_columns_from(Pronoun::Stage1))
+            .from(Pronoun::Stage1)
+            .and_where(Expr::col((Pronoun::Stage1, Col::ItemId)).is_not_null())
+            .and_where(is_dir_changed.clone())
             .to_owned()
+            .fetch_with_ids(conn)?;
+
+        let mut to_process_q = Query::select()
+            .column((Pronoun::Stage1, Col::ItemId))
+            .columns(scan_columns_from(Pronoun::Stage1))
+            .from(Pronoun::Stage1)
+            .and_where(Expr::col((Pronoun::Stage1, Col::ItemId)).is_not_null())
+            .and_where(is_dir_changed.not())
+            .to_owned();
+        let stage2_unmatched = Query::select()
+            .column((Pronoun::Pairs, Col::ItemId))
+            .columns(scan_columns_from(Pronoun::Stage1))
+            .from(Pronoun::Stage1)
+            .join(
+                JoinType::LeftJoin,
+                Pronoun::Pairs,
+                Expr::col((Pronoun::Stage1, Col::FileId))
+                    .eq(Expr::col((Pronoun::Pairs, Col::FileId))),
+            )
+            .and_where(Expr::col((Pronoun::Stage1, Col::ItemId)).is_null())
+            .to_owned();
+        to_process_q.union(UnionType::All, stage2_unmatched);
+        let to_process = to_process_q.fetch_with_ids(conn)?;
+
+        let inherited_ids = Query::select()
+            .column(Col::ItemId)
+            .from(Pronoun::Pairs)
+            .to_owned();
+        let deleted_ids = Query::select()
+            .column(Col::ItemId)
+            .from(Pronoun::CandDel)
+            .and_where(Expr::col(Col::ItemId).not_in_subquery(inherited_ids))
+            .to_owned()
+            .fetch_ids(conn)?;
+
+        Ok(IndexDiff {
+            to_process,
+            dir_changed,
+            deleted_ids,
+            inherited_by_path,
+        })
     }
 
     /// 移動のみ (DirChanged: basename_scan_hash が一致し path のみ変更) のエントリを取得するクエリ
+    #[cfg(test)]
     pub(crate) fn query_dir_changed(&self) -> SelectStatement {
         Query::select()
             .column((Tbl::Locations, Col::ItemId))
@@ -287,25 +688,25 @@ impl DiffAuditor {
             Tbl::FileReferences,
         );
 
-        let mut live_q = Query::select();
-        live_q
+        let live_q = Query::select()
             .column(Col::ItemId)
-            .from_subquery(util::parquet_query(&self.live), Tbl::Live);
-        q.union(sea_query::UnionType::Except, live_q);
+            .from_subquery(util::parquet_query(&self.live), Tbl::Live)
+            .to_owned();
+        q.union(UnionType::Except, live_q);
 
-        let col_file_id = util::col_to_iden(ScanEntry::schema()[1].name);
-        let mut scan_q = Query::select();
-        scan_q
+        let scan_q = Query::select()
             .column((Tbl::FileReferences, Col::ItemId))
             .from_subquery(util::parquet_query(&self.ents), Tbl::FileReferences)
             .join_subquery(
                 JoinType::InnerJoin,
                 util::parquet_query(&self.scan),
                 Tbl::Scan,
-                Expr::col((Tbl::FileReferences, col_file_id.clone()))
-                    .eq(Expr::col((Tbl::Scan, col_file_id))),
-            );
-        q.union(sea_query::UnionType::Except, scan_q);
+                Expr::col((Tbl::FileReferences, Col::FileId))
+                    .eq(Expr::col((Tbl::Scan, Col::FileId)))
+                    .and(btime_compatible(Tbl::FileReferences, Tbl::Scan)),
+            )
+            .to_owned();
+        q.union(UnionType::Except, scan_q);
 
         let mut outside_q = Query::select();
         outside_q
@@ -314,7 +715,7 @@ impl DiffAuditor {
         if !roots.is_empty() {
             outside_q.cond_where(in_scope(Col::Path, roots).not());
         }
-        q.union(sea_query::UnionType::Except, outside_q);
+        q.union(UnionType::Except, outside_q);
 
         if !found_itemfile_ids.is_empty() {
             let found_q = Query::select()
@@ -327,24 +728,12 @@ impl DiffAuditor {
                     Expr::col(Col::ItemId).is_in(found_itemfile_ids.to_vec()),
                 )
                 .to_owned();
-            q.union(sea_query::UnionType::Except, found_q);
+            q.union(UnionType::Except, found_q);
         }
 
-        if Path::new(&self.base_tags).exists() {
-            let mut absent_if_q = Query::select();
-            absent_if_q
-                .column(Col::ItemId)
-                .from_subquery(
-                    util::parquet_query(&self.base_tags),
-                    Tbl::BaseTags,
-                )
-                .and_where(Expr::col(Col::Type).eq("itemfile"));
-            if !accessible_itemfile_dirs.is_empty() {
-                absent_if_q.cond_where(
-                    in_scope(Col::LabelStr, accessible_itemfile_dirs).not(),
-                );
-            }
-            q.union(sea_query::UnionType::Except, absent_if_q);
+        if let Some(absent) = self.absent_itemfile_ids(accessible_itemfile_dirs)
+        {
+            q.union(UnionType::Except, absent);
         }
 
         q
@@ -399,6 +788,7 @@ pub(crate) struct IndexDiff {
     pub to_process: Vec<(Option<ItemId>, TempScanEntry)>,
     pub dir_changed: Vec<(Option<ItemId>, TempScanEntry)>,
     pub deleted_ids: Vec<ItemId>,
+    pub inherited_by_path: usize,
 }
 
 #[cfg(test)]
@@ -469,9 +859,9 @@ mod tests {
         let fr_sql = format!(
             "COPY (SELECT 10::BIGINT AS item_id, 0::BIGINT AS rank, \
              gen_random_uuid() AS file_id, 1::BIGINT AS size, \
-             1::BIGINT AS mtime, false AS is_dir \
-             UNION ALL SELECT 11, 0, gen_random_uuid(), 1, 1, false \
-             UNION ALL SELECT 12, 0, gen_random_uuid(), 1, 1, false) \
+             1::BIGINT AS mtime, false AS is_dir, NULL::BIGINT AS btime \
+             UNION ALL SELECT 11, 0, gen_random_uuid(), 1, 1, false, NULL \
+             UNION ALL SELECT 12, 0, gen_random_uuid(), 1, 1, false, NULL) \
              TO '{}' (FORMAT PARQUET)",
             fr_path.to_string_lossy()
         );
@@ -481,15 +871,16 @@ mod tests {
              '/home/itemfile/10.itemfile'::VARCHAR AS label_str, \
              NULL::BIGINT AS label_int, NULL::DOUBLE AS label_double, \
              NULL::BOOLEAN AS label_bool \
-             UNION ALL SELECT 11, 'itemfile', '/mnt/absent/.ttfm_villa/itemfile/11.itemfile', NULL, NULL, NULL \
-             UNION ALL SELECT 12, 'itemfile', '/home/itemfile/12.itemfile', NULL, NULL, NULL) \
+             UNION ALL SELECT 11, 'itemfile', \
+             '/mnt/absent/.ttfm_villa/itemfile/11.itemfile', NULL, NULL, NULL \
+             UNION ALL SELECT 12, 'itemfile', \
+             '/home/itemfile/12.itemfile', NULL, NULL, NULL) \
              TO '{}' (FORMAT PARQUET)",
             bt_path.to_string_lossy()
         );
         store.conn.execute(&bt_sql, [])?;
 
         let auditor = DiffAuditor::new(&store, &store.temp_scan_path());
-        // 10 is found on disk, 11 is in absent villa, 12 is missing from accessible dir
         let deleted = auditor
             .query_deleted(
                 &[PathBuf::from("/files")],
@@ -498,6 +889,345 @@ mod tests {
             )
             .fetch_ids(&store.conn)?;
         assert_eq!(deleted, vec![ItemId::Stored(12)]);
+        Ok(())
+    }
+
+    fn write_parquet(
+        conn: &Connection,
+        path: &Path,
+        select: &str,
+    ) -> Result<()> {
+        conn.execute(
+            &format!(
+                "COPY ({select}) TO '{}' (FORMAT PARQUET)",
+                path.to_string_lossy()
+            ),
+            [],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn rediscover_uses_inode_and_btime_and_avoids_duplicate_item_ids(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let reg = crate::tag::TagRegistry::with_standard();
+        let store = Store::open(dir.path().join("db"))?;
+        crate::indexing::Indexer::new(&store, &reg).initialize_tables()?;
+
+        let old_id = uuid::Uuid::from_u64_pair(1, 500);
+        let new_dev_same_inode = uuid::Uuid::from_u64_pair(9, 500);
+        let fr_p = store.path_for_target(TargetTable::FileReferences);
+        let rf_p = store.path_for_target(TargetTable::RemovedFiles);
+        let scan_p = store.temp_scan_path();
+
+        write_parquet(
+            &store.conn,
+            &rf_p,
+            &format!(
+                "SELECT 10::BIGINT AS item_id, 2::BIGINT AS rank, \
+                 '{old_id}'::UUID AS file_id, 0::BIGINT AS scan_hash, \
+                 111::BIGINT AS basename_scan_hash, \
+                 '/old/a.txt'::VARCHAR AS path, \
+                 5::BIGINT AS size, 10::BIGINT AS mtime, false AS is_dir, \
+                 99::BIGINT AS removed_file_at, 777::BIGINT AS btime \
+                 UNION ALL SELECT 10, 2, '{old_id}'::UUID, 0, 111, \
+                 '/old/b.txt', 5, 10, false, 99, 777"
+            ),
+        )?;
+        write_parquet(
+            &store.conn,
+            &scan_p,
+            &format!(
+                "SELECT '/new/renamed.txt'::VARCHAR AS path, \
+                 '{new_dev_same_inode}'::UUID AS file_id, \
+                 5::BIGINT AS size, 20::BIGINT AS mtime, \
+                 1::BIGINT AS scan_hash, 222::BIGINT AS basename_scan_hash, \
+                 false AS is_dir, 777::BIGINT AS btime"
+            ),
+        )?;
+
+        rediscover(&store.conn, &store, &scan_p)?;
+
+        let fr_rows: Vec<(i64, String, Option<i64>)> = store
+            .conn
+            .prepare(&format!(
+                "SELECT item_id, CAST(file_id AS VARCHAR), btime \
+                 FROM read_parquet('{}')",
+                fr_p.to_string_lossy()
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(
+            fr_rows,
+            vec![(10, new_dev_same_inode.to_string(), Some(777))]
+        );
+        assert!(removed_files_is_empty(
+            &store.conn,
+            &rf_p.to_string_lossy()
+        )?);
+        Ok(())
+    }
+
+    #[test]
+    fn run_diff_stage2_dedups_symlink_pairs_and_keeps_btime_backfill(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let reg = crate::tag::TagRegistry::with_standard();
+        let store = Store::open(dir.path().join("db"))?;
+        crate::indexing::Indexer::new(&store, &reg).initialize_tables()?;
+
+        let old_u = uuid::Uuid::from_u64_pair(1, 100);
+        let new_u = uuid::Uuid::from_u64_pair(1, 200);
+        write_parquet(
+            &store.conn,
+            &store.path_for_target(TargetTable::FileReferences),
+            &format!(
+                "SELECT 10::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 '{old_u}'::UUID AS file_id, false AS is_dir, \
+                 5::BIGINT AS size, 10::BIGINT AS mtime, 1000::BIGINT AS btime"
+            ),
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.path_for_target(TargetTable::Locations),
+            "SELECT 10::BIGINT AS item_id, '/files/a.txt'::VARCHAR AS path, \
+             '/files'::VARCHAR AS parentdir, 'a.txt'::VARCHAR AS filename, \
+             'txt'::VARCHAR AS extension, 1::BIGINT AS scan_hash, \
+             1::BIGINT AS basename_scan_hash \
+             UNION ALL SELECT 10, '/files/link.txt', '/files', 'link.txt', \
+             'txt', 2, 2",
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.temp_live_path(),
+            "SELECT 1::BIGINT AS item_id, 1::BIGINT AS scan_hash WHERE FALSE",
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.temp_scan_path(),
+            &format!(
+                "SELECT '/files/a.txt'::VARCHAR AS path, \
+                 '{new_u}'::UUID AS file_id, 8::BIGINT AS size, \
+                 20::BIGINT AS mtime, 3::BIGINT AS scan_hash, \
+                 3::BIGINT AS basename_scan_hash, false AS is_dir, \
+                 2000::BIGINT AS btime \
+                 UNION ALL SELECT '/files/link.txt', '{new_u}'::UUID, 8, 20, \
+                 4, 4, false, 2000"
+            ),
+        )?;
+
+        let diff = run_diff(
+            &store.conn,
+            &store,
+            &[PathBuf::from("/files")],
+            &[],
+            &[],
+        )?;
+        assert_eq!(diff.inherited_by_path, 1);
+        assert!(diff.deleted_ids.is_empty());
+        assert_eq!(diff.to_process.len(), 2);
+        assert!(diff
+            .to_process
+            .iter()
+            .all(|(id, _)| *id == Some(ItemId::Stored(10))));
+        Ok(())
+    }
+
+    #[test]
+    fn run_diff_excludes_itemfiles_from_stage1_matching() -> Result<()> {
+        let dir = tempdir()?;
+        let reg = crate::tag::TagRegistry::with_standard();
+        let store = Store::open(dir.path().join("db"))?;
+        crate::indexing::Indexer::new(&store, &reg).initialize_tables()?;
+
+        let shared_u = uuid::Uuid::from_u64_pair(1, 300);
+        write_parquet(
+            &store.conn,
+            &store.path_for_target(TargetTable::FileReferences),
+            &format!(
+                "SELECT 50::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 '{shared_u}'::UUID AS file_id, false AS is_dir, \
+                 5::BIGINT AS size, 10::BIGINT AS mtime, NULL::BIGINT AS btime"
+            ),
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.path_for_target(TargetTable::BaseTags),
+            "SELECT 50::BIGINT AS item_id, 'itemfile'::VARCHAR AS type, \
+             '/home/itemfile/50/a.txt'::VARCHAR AS label_str, \
+             NULL::BIGINT AS label_int, NULL::DOUBLE AS label_double, \
+             NULL::BOOLEAN AS label_bool",
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.path_for_target(TargetTable::Locations),
+            "SELECT 1::BIGINT AS item_id, '/x'::VARCHAR AS path, \
+             '/'::VARCHAR AS parentdir, 'x'::VARCHAR AS filename, \
+             ''::VARCHAR AS extension, 0::BIGINT AS scan_hash, \
+             0::BIGINT AS basename_scan_hash WHERE FALSE",
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.temp_live_path(),
+            "SELECT 1::BIGINT AS item_id, 1::BIGINT AS scan_hash WHERE FALSE",
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.temp_scan_path(),
+            &format!(
+                "SELECT '/files/unrelated.txt'::VARCHAR AS path, \
+                 '{shared_u}'::UUID AS file_id, 9::BIGINT AS size, \
+                 20::BIGINT AS mtime, 5::BIGINT AS scan_hash, \
+                 5::BIGINT AS basename_scan_hash, false AS is_dir, \
+                 NULL::BIGINT AS btime"
+            ),
+        )?;
+
+        let diff = run_diff(
+            &store.conn,
+            &store,
+            &[PathBuf::from("/files")],
+            &[50],
+            &[PathBuf::from("/home/itemfile")],
+        )?;
+        assert_eq!(diff.to_process.len(), 1);
+        assert_eq!(diff.to_process[0].0, None);
+        assert!(diff.deleted_ids.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rediscover_null_btime_fallback_ignores_zero_hash_and_collisions(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let reg = crate::tag::TagRegistry::with_standard();
+        let store = Store::open(dir.path().join("db"))?;
+        crate::indexing::Indexer::new(&store, &reg).initialize_tables()?;
+
+        let u_live = uuid::Uuid::from_u64_pair(1, 10);
+        let u_zero = uuid::Uuid::from_u64_pair(1, 20);
+        let u_ok = uuid::Uuid::from_u64_pair(1, 30);
+        let fr_p = store.path_for_target(TargetTable::FileReferences);
+        let rf_p = store.path_for_target(TargetTable::RemovedFiles);
+        let scan_p = store.temp_scan_path();
+
+        write_parquet(
+            &store.conn,
+            &fr_p,
+            &format!(
+                "SELECT 1::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 '{u_live}'::UUID AS file_id, false AS is_dir, \
+                 5::BIGINT AS size, 10::BIGINT AS mtime, NULL::BIGINT AS btime"
+            ),
+        )?;
+        write_parquet(
+            &store.conn,
+            &rf_p,
+            &format!(
+                "SELECT 10::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 '{u_zero}'::UUID AS file_id, 0::BIGINT AS scan_hash, \
+                 0::BIGINT AS basename_scan_hash, '/if/10'::VARCHAR AS path, \
+                 5::BIGINT AS size, 10::BIGINT AS mtime, false AS is_dir, \
+                 1::BIGINT AS removed_file_at, NULL::BIGINT AS btime \
+                 UNION ALL SELECT 11, 0, '{u_ok}'::UUID, 0, 555, \
+                 '/old/c.txt', 5, 10, false, 1, NULL \
+                 UNION ALL SELECT 12, 0, '{u_live}'::UUID, 0, 777, \
+                 '/old/d.txt', 5, 10, false, 1, 900"
+            ),
+        )?;
+        write_parquet(
+            &store.conn,
+            &scan_p,
+            &format!(
+                "SELECT '/new/zero.txt'::VARCHAR AS path, \
+                 '{u_zero}'::UUID AS file_id, 5::BIGINT AS size, \
+                 10::BIGINT AS mtime, 1::BIGINT AS scan_hash, \
+                 0::BIGINT AS basename_scan_hash, false AS is_dir, \
+                 NULL::BIGINT AS btime \
+                 UNION ALL SELECT '/new/c.txt', '{u_ok}'::UUID, 5, 10, \
+                 2, 555, false, 888 \
+                 UNION ALL SELECT '/new/d.txt', '{u_live}'::UUID, 5, 10, \
+                 3, 777, false, 900"
+            ),
+        )?;
+
+        rediscover(&store.conn, &store, &scan_p)?;
+
+        let fr_ids: Vec<(i64, Option<i64>)> = store
+            .conn
+            .prepare(&format!(
+                "SELECT item_id, btime FROM read_parquet('{}') \
+                 ORDER BY item_id",
+                fr_p.to_string_lossy()
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(fr_ids, vec![(1, None), (11, Some(888))]);
+        Ok(())
+    }
+
+    #[test]
+    fn dir_changed_requires_unchanged_btime_and_backfills_null() -> Result<()> {
+        let dir = tempdir()?;
+        let reg = crate::tag::TagRegistry::with_standard();
+        let store = Store::open(dir.path().join("db"))?;
+        crate::indexing::Indexer::new(&store, &reg).initialize_tables()?;
+
+        let u_null = uuid::Uuid::from_u64_pair(1, 401);
+        let u_same_null = uuid::Uuid::from_u64_pair(1, 402);
+        write_parquet(
+            &store.conn,
+            &store.path_for_target(TargetTable::FileReferences),
+            &format!(
+                "SELECT 1::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 '{u_null}'::UUID AS file_id, false AS is_dir, \
+                 5::BIGINT AS size, 10::BIGINT AS mtime, \
+                 NULL::BIGINT AS btime \
+                 UNION ALL SELECT 2, 0, '{u_same_null}'::UUID, false, \
+                 5, 10, NULL"
+            ),
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.path_for_target(TargetTable::Locations),
+            "SELECT 1::BIGINT AS item_id, '/files/a/x.txt'::VARCHAR AS path, \
+             '/files/a'::VARCHAR AS parentdir, 'x.txt'::VARCHAR AS filename, \
+             'txt'::VARCHAR AS extension, 1::BIGINT AS scan_hash, \
+             111::BIGINT AS basename_scan_hash \
+             UNION ALL SELECT 2, '/files/a/y.txt', '/files/a', 'y.txt', \
+             'txt', 2, 222",
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.temp_live_path(),
+            "SELECT 1::BIGINT AS item_id, 1::BIGINT AS scan_hash WHERE FALSE",
+        )?;
+        write_parquet(
+            &store.conn,
+            &store.temp_scan_path(),
+            &format!(
+                "SELECT '/files/b/x.txt'::VARCHAR AS path, \
+                 '{u_null}'::UUID AS file_id, 5::BIGINT AS size, \
+                 10::BIGINT AS mtime, 3::BIGINT AS scan_hash, \
+                 111::BIGINT AS basename_scan_hash, false AS is_dir, \
+                 999::BIGINT AS btime \
+                 UNION ALL SELECT '/files/b/y.txt', '{u_same_null}'::UUID, \
+                 5, 10, 4, 222, false, NULL"
+            ),
+        )?;
+
+        let diff = run_diff(
+            &store.conn,
+            &store,
+            &[PathBuf::from("/files")],
+            &[],
+            &[],
+        )?;
+        assert_eq!(diff.to_process.len(), 1);
+        assert_eq!(diff.to_process[0].0, Some(ItemId::Stored(1)));
+        assert_eq!(diff.dir_changed.len(), 1);
+        assert_eq!(diff.dir_changed[0].0, Some(ItemId::Stored(2)));
         Ok(())
     }
 }

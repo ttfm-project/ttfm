@@ -478,6 +478,13 @@ pub enum Pronoun {
     OrdSrc,
     OrdGuard,
     Labels,
+    // --- Indexing Diff 中間テーブル・エイリアス ---
+    Stage1,
+    CandDel,
+    Pairs,
+    MatchFr,
+    LiveFr,
+    Rediscover,
 }
 
 /// Volatile Column
@@ -520,6 +527,7 @@ impl BiticalType {
             Col::LabelInt
             | Col::ItemId
             | Col::Rank
+            | Col::Btime
             | Col::ScanHash
             | Col::BasenameScanHash => BiticalType::Integer,
             Col::LabelDouble => BiticalType::Double,
@@ -815,6 +823,7 @@ impl Schema {
                     c.bitical_type.prepare_column(&mut def);
                     create.col(&mut def);
                 }
+                create.col(SeaColumnDef::new(Col::Btime).big_integer());
             }
             TargetTable::Locations => {
                 create.col(SeaColumnDef::new(Col::ItemId).big_integer());
@@ -873,7 +882,8 @@ impl Schema {
                     .col(SeaColumnDef::new(Col::Size).big_integer())
                     .col(SeaColumnDef::new(Col::Mtime).big_integer())
                     .col(SeaColumnDef::new(Col::IsDir).boolean())
-                    .col(SeaColumnDef::new(Col::RemovedFileAt).big_integer());
+                    .col(SeaColumnDef::new(Col::RemovedFileAt).big_integer())
+                    .col(SeaColumnDef::new(Col::Btime).big_integer());
             }
         }
         create
@@ -884,6 +894,26 @@ impl Schema {
 mod tests {
     use super::*;
     use sea_query::{Expr, PostgresQueryBuilder, Query};
+
+    #[test]
+    fn test_schema_includes_btime_column_on_file_and_removed_tables() {
+        use sea_query::PostgresQueryBuilder;
+        let fr_sql = Schema::build_table(
+            TargetTable::FileReferences,
+            Tbl::FileReferences,
+            &[],
+        )
+        .to_string(PostgresQueryBuilder);
+        assert!(fr_sql.contains("\"btime\" bigint"));
+        let rf_sql = Schema::build_table(
+            TargetTable::RemovedFiles,
+            Tbl::RemovedFiles,
+            &[],
+        )
+        .to_string(PostgresQueryBuilder);
+        assert!(rf_sql.contains("\"btime\" bigint"));
+        assert_eq!(BiticalType::from_col(Col::Btime), BiticalType::Integer);
+    }
 
     #[test]
     fn test_store_open_disables_extension_autoload() {

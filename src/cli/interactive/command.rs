@@ -1060,13 +1060,27 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                 && std::io::stdout().is_terminal();
             let view = MultiStageProgressView::for_stdout(is_interactive);
             let indexer = Indexer::new(store, registry);
-            let n = indexer.run(
+            let summary = indexer.run_with_summary(
                 &path_refs,
                 Some(&|p| view.handle_progress(p)),
                 false,
             )?;
             view.finish();
-            writeln!(output, "Indexed {n} files.")?;
+            writeln!(output, "Indexed {} files.", summary.indexed)?;
+            if summary.inherited_by_path > 0 {
+                writeln!(
+                    output,
+                    "Notice: {} item(s) inherited by matching path.",
+                    summary.inherited_by_path
+                )?;
+            }
+            if summary.removed_tagged > 0 {
+                writeln!(
+                    output,
+                    "Notice: {} tagged item(s) moved to removed_files.",
+                    summary.removed_tagged
+                )?;
+            }
             if let Some(first) = paths.first() {
                 *last_indexed_path = first.to_string_lossy().to_string();
             }

@@ -61,8 +61,8 @@ pub(crate) fn run_triage(
     //    db に一括採番を依頼する。同じ file_ref（ハードリンク）には同じ id を渡す。
     let mut new_refs: Vec<FileRef> = raw_values
         .iter()
-        .filter(|(id, ..)| id.is_none())
-        .map(|(.., file_ref)| *file_ref)
+        .filter(|r| r.existing_id.is_none())
+        .map(|r| r.file_ref)
         .collect();
     new_refs.sort();
     new_refs.dedup();
@@ -145,13 +145,9 @@ impl<'a> ItemTriager<'a> {
         total: usize,
         on_progress: Option<&(dyn Fn(IndexProgress) + Sync + Send)>,
         extract_fn: F,
-    ) -> Result<Vec<(Option<ItemId>, Biticals, Hashes, FileRef)>>
+    ) -> Result<Vec<ExtractedRow>>
     where
-        F: Fn(
-                Option<ItemId>,
-                TempScanEntry,
-            )
-                -> Result<Option<(Option<ItemId>, Biticals, Hashes, FileRef)>>
+        F: Fn(Option<ItemId>, TempScanEntry) -> Result<Option<ExtractedRow>>
             + Sync
             + Send,
     {
@@ -182,7 +178,7 @@ impl<'a> ItemTriager<'a> {
         counter: &std::sync::atomic::AtomicUsize,
         total: usize,
         on_progress: Option<&(dyn Fn(IndexProgress) + Sync + Send)>,
-    ) -> Result<Vec<(Option<ItemId>, Biticals, Hashes, FileRef)>> {
+    ) -> Result<Vec<ExtractedRow>> {
         self.extract_entries_with_progress(
             entries,
             counter,
@@ -197,13 +193,20 @@ impl<'a> ItemTriager<'a> {
         &self,
         existing_id: Option<ItemId>,
         entry: TempScanEntry,
-    ) -> Result<Option<(Option<ItemId>, Biticals, Hashes, FileRef)>> {
+    ) -> Result<Option<ExtractedRow>> {
         let path = &entry.entry.path.value;
         let hashes = Hashes(entry.hash, entry.basename_hash);
         let file_ref = entry.entry.inode.value;
+        let btime = entry.btime;
 
         match self.extract_single_file(path)? {
-            Some(values) => Ok(Some((existing_id, values, hashes, file_ref))),
+            Some(values) => Ok(Some(ExtractedRow {
+                existing_id,
+                values,
+                hashes,
+                file_ref,
+                btime,
+            })),
             None => Ok(None),
         }
     }
@@ -230,7 +233,7 @@ impl<'a> ItemTriager<'a> {
         counter: &std::sync::atomic::AtomicUsize,
         total: usize,
         on_progress: Option<&(dyn Fn(IndexProgress) + Sync + Send)>,
-    ) -> Result<Vec<(Option<ItemId>, Biticals, Hashes, FileRef)>> {
+    ) -> Result<Vec<ExtractedRow>> {
         self.extract_entries_with_progress(
             entries,
             counter,
@@ -244,13 +247,20 @@ impl<'a> ItemTriager<'a> {
         &self,
         existing_id: Option<ItemId>,
         entry: TempScanEntry,
-    ) -> Result<Option<(Option<ItemId>, Biticals, Hashes, FileRef)>> {
+    ) -> Result<Option<ExtractedRow>> {
         let path = &entry.entry.path.value;
         let hashes = Hashes(entry.hash, entry.basename_hash);
         let file_ref = entry.entry.inode.value;
+        let btime = entry.btime;
 
         match self.extract_single_file_location_only(path)? {
-            Some(values) => Ok(Some((existing_id, values, hashes, file_ref))),
+            Some(values) => Ok(Some(ExtractedRow {
+                existing_id,
+                values,
+                hashes,
+                file_ref,
+                btime,
+            })),
             None => Ok(None),
         }
     }
@@ -277,19 +287,19 @@ impl<'a> ItemTriager<'a> {
 
     pub(crate) fn assemble_records(
         &self,
-        all_values: Vec<(Option<ItemId>, Biticals, Hashes, FileRef)>,
+        all_values: Vec<ExtractedRow>,
         by_file_ref: &FxHashMap<FileRef, i64>,
     ) -> Result<Vec<TaggingResult>> {
         let columns = self.registry.get_all_columns();
 
         all_values
             .into_iter()
-            .map(|(existing_id, values, hashes, file_ref)| {
-                let id = match existing_id {
+            .map(|r| {
+                let id = match r.existing_id {
                     Some(id) => id,
-                    None => ItemId::from(by_file_ref[&file_ref]),
+                    None => ItemId::from(by_file_ref[&r.file_ref]),
                 };
-                self.triage_item(id, values, hashes, &columns)
+                self.triage_item(id, r.values, r.hashes, r.btime, &columns)
             })
             .collect::<Vec<_>>()
             .to_ok()
@@ -300,6 +310,7 @@ impl<'a> ItemTriager<'a> {
         id: ItemId,
         values: Biticals,
         hashes: Hashes,
+        btime: Option<i64>,
         cols: &[ColumnDef],
     ) -> TaggingResult {
         let id_i64 = id.as_i64();
@@ -311,6 +322,7 @@ impl<'a> ItemTriager<'a> {
 
         res.scan_hash = hashes.0;
         res.basename_scan_hash = hashes.1;
+        res.btime = btime;
         res
     }
 
@@ -327,10 +339,12 @@ impl<'a> ItemTriager<'a> {
                 Err(err) if is_not_found(&err) => continue,
                 Err(err) => return Err(err),
             };
+            let btime = crate::util::file_btime(&path);
             let mut tr = self.triage_item(
                 id,
                 values,
                 Hashes(ScanHash(0), ScanHash(0)),
+                btime,
                 &columns,
             );
             tr.is_itemfile = true;
@@ -357,6 +371,14 @@ impl<'a> ItemTriager<'a> {
 // ========================================================
 
 pub(crate) struct Hashes(pub(crate) ScanHash, pub(crate) ScanHash);
+
+pub(crate) struct ExtractedRow {
+    pub(crate) existing_id: Option<ItemId>,
+    pub(crate) values: Biticals,
+    pub(crate) hashes: Hashes,
+    pub(crate) file_ref: FileRef,
+    pub(crate) btime: Option<i64>,
+}
 
 pub(crate) struct TriageAccumulator {
     id: i64,
@@ -435,6 +457,7 @@ impl TriageAccumulator {
             location_tags: self.location_tags,
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            btime: None,
             is_itemfile: false,
         }
     }
@@ -528,6 +551,7 @@ mod tests {
             ItemId::from(7),
             vals,
             Hashes(ScanHash(123), ScanHash(456)),
+            Some(999),
             &cols,
         );
 
@@ -563,13 +587,14 @@ mod tests {
             .iter()
             .map(|p| {
                 let m = std::fs::metadata(p).unwrap();
-                let entry =
-                    ScanEntry::from_path_metadata(p, &SafeMetadata::new(&m))
-                        .unwrap();
+                let safe = SafeMetadata::new(&m);
+                let entry = ScanEntry::from_path_metadata(p, &safe).unwrap();
                 let hash = calc_scanhash(
                     &entry.path.value,
                     entry.mtime.value.0,
                     entry.size.value.0,
+                    entry.inode.value,
+                    safe.btime(),
                 );
                 let basename_hash = calc_basename_scan_hash(
                     &entry.path.value,
@@ -583,6 +608,8 @@ mod tests {
                         entry,
                         hash,
                         basename_hash,
+                        is_dir: safe.is_dir(),
+                        btime: safe.btime(),
                     },
                 )
             })
@@ -608,18 +635,20 @@ mod tests {
         let triager = ItemTriager::new(&registry);
         let new_file_ref = FileRef::from_u64_pair(0, 2);
         let input = vec![
-            (
-                Some(ItemId::from(100)),
-                vec![],
-                Hashes(ScanHash(1), ScanHash(11)),
-                FileRef::from_u64_pair(0, 1),
-            ),
-            (
-                None,
-                vec![],
-                Hashes(ScanHash(2), ScanHash(22)),
-                new_file_ref,
-            ),
+            ExtractedRow {
+                existing_id: Some(ItemId::from(100)),
+                values: vec![],
+                hashes: Hashes(ScanHash(1), ScanHash(11)),
+                file_ref: FileRef::from_u64_pair(0, 1),
+                btime: Some(10),
+            },
+            ExtractedRow {
+                existing_id: None,
+                values: vec![],
+                hashes: Hashes(ScanHash(2), ScanHash(22)),
+                file_ref: new_file_ref,
+                btime: Some(20),
+            },
         ];
         let by_file_ref: FxHashMap<FileRef, i64> =
             [(new_file_ref, 501)].into_iter().collect();
@@ -647,6 +676,7 @@ mod tests {
             ItemId::from(9),
             vals,
             Hashes(ScanHash(1), ScanHash(2)),
+            None,
             &cols,
         );
 
@@ -666,13 +696,14 @@ mod tests {
         let triager = ItemTriager::new(&registry);
 
         let m = std::fs::metadata(&file_path).unwrap();
-        let entry =
-            ScanEntry::from_path_metadata(&file_path, &SafeMetadata::new(&m))
-                .unwrap();
+        let safe = SafeMetadata::new(&m);
+        let entry = ScanEntry::from_path_metadata(&file_path, &safe).unwrap();
         let hash = calc_scanhash(
             &entry.path.value,
             entry.mtime.value.0,
             entry.size.value.0,
+            entry.inode.value,
+            safe.btime(),
         );
         let basename_hash = calc_basename_scan_hash(
             &entry.path.value,
@@ -686,6 +717,8 @@ mod tests {
                 entry,
                 hash,
                 basename_hash,
+                is_dir: safe.is_dir(),
+                btime: safe.btime(),
             },
         )];
 
@@ -726,7 +759,8 @@ mod tests {
         let values = registry.process_file(&file_path).unwrap();
         let hashes = Hashes(ScanHash(10), ScanHash(20));
 
-        let res = triager.triage_item(ItemId::from(1), values, hashes, &cols);
+        let res =
+            triager.triage_item(ItemId::from(1), values, hashes, None, &cols);
 
         assert!(res.location_tags.iter().any(|t| t.tag_type == "extension"));
         assert!(res.location_tags.iter().any(|t| t.tag_type == "parentdir"));

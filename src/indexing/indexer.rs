@@ -49,6 +49,7 @@ pub struct TaggingResult {
     pub location_tags: Vec<TagRow>,
     pub scan_hash: ScanHash,
     pub basename_scan_hash: ScanHash,
+    pub btime: Option<i64>,
     pub is_itemfile: bool,
 }
 
@@ -57,6 +58,14 @@ struct ItemfileScan {
     found_ids: Vec<i64>,
     to_process: Vec<(ItemId, PathBuf)>,
     max_id: Option<i64>,
+}
+
+struct ItemfileDbRow {
+    path: String,
+    size: i64,
+    mtime: i64,
+    file_id: Option<String>,
+    btime: Option<i64>,
 }
 
 pub struct DynamicRow {
@@ -69,6 +78,13 @@ pub struct TagRow {
     pub item_id: i64,
     pub tag_type: String,
     pub value: Bitical,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexSummary {
+    pub indexed: usize,
+    pub removed_tagged: usize,
+    pub inherited_by_path: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,9 +142,29 @@ impl<'a> Indexer<'a> {
     where
         P: AsRef<Path>,
     {
-        self.run_with_gone(roots, &[], on_progress, dry_run)
+        Ok(self.run_with_summary(roots, on_progress, dry_run)?.indexed)
     }
 
+    /// インデックス作成を実行し、退避・引き継ぎ件数を含む結果を返します。
+    pub fn run_with_summary<P>(
+        &self,
+        roots: &[P],
+        on_progress: Option<&(dyn Fn(IndexProgress) + Sync + Send)>,
+        dry_run: bool,
+    ) -> Result<IndexSummary>
+    where
+        P: AsRef<Path>,
+    {
+        self.run_with_gone_and_itemfiles_summary(
+            roots,
+            &[],
+            true,
+            on_progress,
+            dry_run,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn run_with_gone<P>(
         &self,
         roots: &[P],
@@ -163,9 +199,31 @@ impl<'a> Indexer<'a> {
     where
         P: AsRef<Path>,
     {
+        Ok(self
+            .run_with_gone_and_itemfiles_summary(
+                roots,
+                gone,
+                sync_itemfiles,
+                on_progress,
+                dry_run,
+            )?
+            .indexed)
+    }
+
+    pub(crate) fn run_with_gone_and_itemfiles_summary<P>(
+        &self,
+        roots: &[P],
+        gone: &[PathBuf],
+        sync_itemfiles: bool,
+        on_progress: Option<&(dyn Fn(IndexProgress) + Sync + Send)>,
+        dry_run: bool,
+    ) -> Result<IndexSummary>
+    where
+        P: AsRef<Path>,
+    {
         let roots = normalize_roots(roots, gone)?;
         if roots.is_empty() && !sync_itemfiles {
-            return Ok(0);
+            return Ok(IndexSummary::default());
         }
 
         let villas = self.store.try_villa_paths()?;
@@ -199,7 +257,10 @@ impl<'a> Indexer<'a> {
         };
 
         if dry_run {
-            return Ok(count + itemfile_scan.found_ids.len());
+            return Ok(IndexSummary {
+                indexed: count + itemfile_scan.found_ids.len(),
+                ..Default::default()
+            });
         }
 
         crate::search::clear_cache(&self.store.db_dir);
@@ -277,7 +338,8 @@ impl<'a> Indexer<'a> {
             modified_types.extend(self.registry.location_tag_types());
         }
 
-        let location_changed_ids = merge::run_merge(
+        let inherited_by_path = diff.inherited_by_path;
+        let merge_outcome = merge::run_merge(
             &self.store.conn,
             self.registry,
             &self.store,
@@ -289,6 +351,7 @@ impl<'a> Indexer<'a> {
             &roots,
             |_data| Ok(()),
         )?;
+        let location_changed_ids = merge_outcome.modified_item_ids;
 
         if !self.store.is_indexed() {
             crate::db::tags::generate_tags_hive_partitioned(
@@ -319,7 +382,11 @@ impl<'a> Indexer<'a> {
             std::fs::File::create(&complete_path)?;
         }
 
-        Ok(count + itemfile_scan.found_ids.len())
+        Ok(IndexSummary {
+            indexed: count + itemfile_scan.found_ids.len(),
+            removed_tagged: merge_outcome.removed_tagged,
+            inherited_by_path,
+        })
     }
 
     fn scan_itemfiles(&self, villas: &[PathBuf]) -> Result<ItemfileScan> {
@@ -392,8 +459,16 @@ impl<'a> Indexer<'a> {
             let path_str = path.to_slash_lossy().to_string();
             let size = meta.len();
             let mtime = meta.modified();
-            let unchanged = db_state.get(&id).is_some_and(|(p, s, m)| {
-                *p == path_str && *s == size && *m == mtime
+            // file_id 取得失敗時は None として再抽出側へ回す
+            let file_id =
+                crate::get_file_ref(&path).ok().map(|f| f.to_string());
+            let btime = meta.btime();
+            let unchanged = db_state.get(&id).is_some_and(|st| {
+                st.path == path_str
+                    && st.size == size
+                    && st.mtime == mtime
+                    && st.file_id == file_id
+                    && st.btime == btime
             });
             if !unchanged {
                 to_process.push((ItemId::Stored(id), path));
@@ -446,9 +521,7 @@ impl<'a> Indexer<'a> {
         })
     }
 
-    fn load_itemfile_db_state(
-        &self,
-    ) -> Result<FxHashMap<i64, (String, i64, i64)>> {
+    fn load_itemfile_db_state(&self) -> Result<FxHashMap<i64, ItemfileDbRow>> {
         let fr_path = self.store.path_for_target(TargetTable::FileReferences);
         let bt_path = self.store.path_for_target(TargetTable::BaseTags);
         if !fr_path.exists() || !bt_path.exists() {
@@ -460,6 +533,11 @@ impl<'a> Indexer<'a> {
             .column((Tbl::BaseTags, Col::LabelStr))
             .column((Tbl::FileReferences, Col::Size))
             .column((Tbl::FileReferences, Col::Mtime))
+            .expr(
+                Expr::col((Tbl::FileReferences, Col::FileId))
+                    .cast_as(crate::db::BiticalType::String),
+            )
+            .column((Tbl::FileReferences, Col::Btime))
             .from_subquery(
                 util::parquet_query(&fr_path.to_string_lossy()),
                 Tbl::FileReferences,
@@ -482,11 +560,23 @@ impl<'a> Indexer<'a> {
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
             ))
         })?;
-        for row in rows.flatten() {
-            if let (id, Some(p), size, mtime) = row {
-                map.insert(id, (p, size, mtime));
+        for row in rows {
+            let (id, opt_p, size, mtime, file_id, btime) = row?;
+            if let Some(path) = opt_p {
+                map.insert(
+                    id,
+                    ItemfileDbRow {
+                        path,
+                        size,
+                        mtime,
+                        file_id,
+                        btime,
+                    },
+                );
             }
         }
         Ok(map)
@@ -583,6 +673,12 @@ impl<'a> Indexer<'a> {
         for target in TargetTable::iter() {
             let path = self.store.path_for_target(target);
             self.ensure_empty_parquet_if_missing(&path, target, &all_cols)?;
+            if matches!(
+                target,
+                TargetTable::FileReferences | TargetTable::RemovedFiles
+            ) {
+                self.ensure_btime_column(&path)?;
+            }
         }
 
         let reader = crate::query::lens_reader::Reader::build(
@@ -664,6 +760,29 @@ impl<'a> Indexer<'a> {
         Tbl::DataTypes.drop_table(&self.store.conn)?;
 
         Ok(())
+    }
+
+    fn ensure_btime_column(&self, path: &Path) -> Result<()> {
+        use crate::util::ParquetExt;
+        let inner = util::parquet_query(&path.to_string_lossy())
+            .to_string(PostgresQueryBuilder);
+        let desc_sql = format!("DESCRIBE {inner}");
+        let mut stmt = self.store.conn.prepare(&desc_sql)?;
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        if cols.iter().any(|c| c == "btime") {
+            return Ok(());
+        }
+        Query::select()
+            .column(sea_query::Asterisk)
+            .expr_as(util::null_as(crate::db::BiticalType::Integer), Col::Btime)
+            .from_subquery(
+                util::parquet_query(&path.to_string_lossy()),
+                Tbl::Master,
+            )
+            .to_owned()
+            .save_parquet(&self.store.conn, path)
     }
 
     fn ensure_empty_parquet_if_missing(
@@ -878,6 +997,8 @@ pub struct TempScanEntry {
     pub entry: ScanEntry,
     pub hash: ScanHash,
     pub basename_hash: ScanHash,
+    pub is_dir: bool,
+    pub btime: Option<i64>,
 }
 
 impl TempScanEntry {
@@ -886,6 +1007,8 @@ impl TempScanEntry {
         let mut p = self.entry.as_params();
         p.push(&self.hash);
         p.push(&self.basename_hash);
+        p.push(&self.is_dir);
+        p.push(&self.btime);
         p
     }
 
@@ -904,6 +1027,8 @@ impl TempScanEntry {
             Col::BasenameScanHash.into_iden(),
             BiticalType::Integer.into_iden(),
         ));
+        cols.push((Col::IsDir.into_iden(), BiticalType::Boolean.into_iden()));
+        cols.push((Col::Btime.into_iden(), BiticalType::Integer.into_iden()));
         cols
     }
 
@@ -917,10 +1042,14 @@ impl TempScanEntry {
         let hash: ScanHash = row.get(offset + loader.hash_idx)?;
         let basename_hash: ScanHash =
             row.get(offset + loader.basename_hash_idx)?;
+        let is_dir: bool = row.get(offset + loader.is_dir_idx)?;
+        let btime: Option<i64> = row.get(offset + loader.btime_idx)?;
         Ok(Self {
             entry,
             hash,
             basename_hash,
+            is_dir,
+            btime,
         })
     }
 }
@@ -929,6 +1058,8 @@ impl TempScanEntry {
 pub struct ScanEntryLoader {
     hash_idx: usize,
     basename_hash_idx: usize,
+    is_dir_idx: usize,
+    btime_idx: usize,
 }
 
 impl Default for ScanEntryLoader {
@@ -944,6 +1075,8 @@ impl ScanEntryLoader {
         Self {
             hash_idx,
             basename_hash_idx: hash_idx + 1,
+            is_dir_idx: hash_idx + 2,
+            btime_idx: hash_idx + 3,
         }
     }
 
@@ -952,20 +1085,30 @@ impl ScanEntryLoader {
         let entry = ScanEntry::from_row(row)?;
         let hash: ScanHash = row.get(self.hash_idx)?;
         let basename_hash: ScanHash = row.get(self.basename_hash_idx)?;
+        let is_dir: bool = row.get(self.is_dir_idx)?;
+        let btime: Option<i64> = row.get(self.btime_idx)?;
         Ok(TempScanEntry {
             entry,
             hash,
             basename_hash,
+            is_dir,
+            btime,
         })
     }
 }
 
-/// メタデータ（パス、更新日時、サイズ）から ScanHash を計算します。
-pub(crate) fn calc_scanhash(path: &str, mtime: i64, size: i64) -> ScanHash {
+/// メタデータ（パス、更新日時、サイズ、file_id、作成日時）から ScanHash を計算します。
+pub(crate) fn calc_scanhash(
+    path: &str,
+    mtime: i64,
+    size: i64,
+    file_id: crate::types::FileRef,
+    btime: Option<i64>,
+) -> ScanHash {
     use rustc_hash::FxHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = FxHasher::default();
-    (path, mtime, size).hash(&mut hasher);
+    (path, mtime, size, file_id.as_u64_pair(), btime).hash(&mut hasher);
     ScanHash(hasher.finish() as i64)
 }
 
@@ -1100,16 +1243,70 @@ mod tests {
 
     #[test]
     fn test_calc_scanhash() {
-        let h1 = calc_scanhash("test.txt", 100, 500);
-        let h2 = calc_scanhash("test.txt", 100, 500);
-        let h3 = calc_scanhash("test.txt", 101, 500); // mtime違い
-        let h4 = calc_scanhash("other.txt", 100, 500); // path違い
-        let h5 = calc_scanhash("test.txt", 100, 501); // size違い
+        use crate::types::FileRef;
+        let f1 = FileRef::from_u64_pair(1, 10);
+        let f2 = FileRef::from_u64_pair(1, 20);
+        let h1 = calc_scanhash("test.txt", 100, 500, f1, Some(1000));
+        let h2 = calc_scanhash("test.txt", 100, 500, f1, Some(1000));
+        let h3 = calc_scanhash("test.txt", 101, 500, f1, Some(1000));
+        let h4 = calc_scanhash("other.txt", 100, 500, f1, Some(1000));
+        let h5 = calc_scanhash("test.txt", 100, 501, f1, Some(1000));
+        let h6 = calc_scanhash("test.txt", 100, 500, f2, Some(1000));
+        let h7 = calc_scanhash("test.txt", 100, 500, f1, Some(1001));
+        let h8 = calc_scanhash("test.txt", 100, 500, f1, None);
 
         assert_eq!(h1, h2, "同じ入力なら同じハッシュになること");
         assert_ne!(h1, h3, "mtimeが変わればハッシュが変わること");
         assert_ne!(h1, h4, "pathが変わればハッシュが変わること");
         assert_ne!(h1, h5, "sizeが変わればハッシュが変わること");
+        assert_ne!(h1, h6, "file_idが変わればハッシュが変わること");
+        assert_ne!(h1, h7, "btimeが変わればハッシュが変わること");
+        assert_ne!(h1, h8, "btimeの有無が変わればハッシュが変わること");
+    }
+
+    #[test]
+    fn test_ensure_btime_column_migrates_legacy_parquet() -> Result<()> {
+        let dir = tempdir()?;
+        let store = Store::open(dir.path().join("db"))?;
+        let registry = TagRegistry::with_standard();
+        let indexer = Indexer::new(&store, &registry);
+        let fr = store.path_for_target(TargetTable::FileReferences);
+        store.conn.execute(
+            &format!(
+                "COPY (SELECT 1::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 gen_random_uuid() AS file_id, false AS is_dir, \
+                 10::BIGINT AS size, 20::BIGINT AS mtime) \
+                 TO '{}' (FORMAT PARQUET)",
+                fr.to_string_lossy()
+            ),
+            [],
+        )?;
+        let rf = store.path_for_target(TargetTable::RemovedFiles);
+        store.conn.execute(
+            &format!(
+                "COPY (SELECT 2::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 gen_random_uuid() AS file_id, 0::BIGINT AS scan_hash, \
+                 0::BIGINT AS basename_scan_hash, '/a'::VARCHAR AS path, \
+                 10::BIGINT AS size, 20::BIGINT AS mtime, false AS is_dir, \
+                 30::BIGINT AS removed_file_at) TO '{}' (FORMAT PARQUET)",
+                rf.to_string_lossy()
+            ),
+            [],
+        )?;
+
+        indexer.initialize_tables()?;
+        for p in [&fr, &rf] {
+            let btime: Option<i64> = store.conn.query_row(
+                &format!(
+                    "SELECT btime FROM read_parquet('{}') LIMIT 1",
+                    p.to_string_lossy()
+                ),
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(btime, None);
+        }
+        Ok(())
     }
 
     #[test]

@@ -86,6 +86,9 @@ pub struct FsMove {
     pub crossed: bool,
     pub(super) index_dir: PathBuf,
     pub is_itemfile_restore: bool,
+    pub needs_rebind: bool,
+    pub replaced_notice: bool,
+    pub rebind_target: Option<(crate::types::FileRef, Option<i64>, bool)>,
 }
 
 pub struct FsAttr {
@@ -196,6 +199,7 @@ pub struct FsPlan {
     pub mkdirs: Vec<PathBuf>,
     pub issues: Vec<FsIssue>,
     pub outside_index: HashSet<PathBuf>,
+    pub replaced_files: Vec<(ItemId, PathBuf)>,
 }
 
 impl FsPlan {
@@ -211,6 +215,7 @@ impl FsPlan {
         self.mkdirs.extend(other.mkdirs);
         self.issues.extend(other.issues);
         self.outside_index.extend(other.outside_index);
+        self.replaced_files.extend(other.replaced_files);
         self
     }
 
@@ -248,10 +253,13 @@ impl FsPlan {
 #[derive(Debug)]
 pub struct Moved {
     pub item: ItemId,
+    pub from: PathBuf,
     pub to: PathBuf,
     pub crossed: bool,
     index_dir: PathBuf,
     pub is_itemfile_restore: bool,
+    pub needs_rebind: bool,
+    pub rebind_target: Option<(crate::types::FileRef, Option<i64>, bool)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -565,12 +573,257 @@ fn sort_bottom_up(deletes: &mut [FsDelete]) {
     });
 }
 
+#[derive(Clone, Debug)]
+struct FileRefRecord {
+    file_id: crate::types::FileRef,
+    btime: Option<i64>,
+    is_dir: bool,
+}
+
+fn same_live_file_identity(
+    a: (crate::types::FileRef, Option<i64>),
+    b: (crate::types::FileRef, Option<i64>),
+) -> bool {
+    a.0 == b.0 && a.1 == b.1
+}
+
+fn identity_mismatch(
+    db: &FileRefRecord,
+    actual_fid: crate::types::FileRef,
+    actual_btime: Option<i64>,
+) -> bool {
+    if db.file_id.as_u64_pair().1 != actual_fid.as_u64_pair().1 {
+        return true;
+    }
+    db.btime.is_some() && actual_btime.is_some() && db.btime != actual_btime
+}
+
+fn actual_identity(
+    path: &Path,
+) -> Option<(crate::types::FileRef, Option<i64>, bool)> {
+    // 欠損・権限不可など取得不可の場合は呼び出し側が None として扱う
+    let meta = std::fs::metadata(path).ok()?;
+    let fid = crate::get_file_ref(path).ok()?;
+    let btime = crate::util::SafeMetadata::new(&meta).btime();
+    Some((fid, btime, meta.is_dir()))
+}
+
+fn record_if_replaced(
+    plan: &mut FsPlan,
+    item: ItemId,
+    path: &Path,
+    db_rec: Option<&FileRefRecord>,
+) {
+    let Some(db) = db_rec else {
+        return;
+    };
+    let Some((fid, btime, _)) = actual_identity(path) else {
+        return;
+    };
+    if identity_mismatch(db, fid, btime) {
+        plan.replaced_files.push((item, path.to_path_buf()));
+    }
+}
+
+fn ensure_same_unlink_identity(
+    targets: &[PathBuf],
+    remaining_reals: &[&PathBuf],
+) -> Result<()> {
+    for t in targets {
+        if !is_non_symlink(t) {
+            continue;
+        }
+        let Some((t_fid, t_bt, _)) = actual_identity(t) else {
+            bail!(
+                "cannot inspect file identity for {t:?}; \
+                 run `ttfm index` first"
+            );
+        };
+        for rem in remaining_reals {
+            let Some((r_fid, r_bt, _)) = actual_identity(rem) else {
+                bail!(
+                    "cannot inspect file identity for {rem:?}; \
+                     run `ttfm index` first"
+                );
+            };
+            if !same_live_file_identity((t_fid, t_bt), (r_fid, r_bt)) {
+                bail!(
+                    "cannot unlink {t:?}: remaining path {rem:?} no longer \
+                     refers to the same file; run `ttfm index` first"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn query_file_refs_by_items(
+    store: &Store,
+    item_ids: &[i64],
+) -> Result<HashMap<i64, FileRefRecord>> {
+    if item_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let fr_path = store.path_for_target(crate::db::TargetTable::FileReferences);
+    if !fr_path.exists() {
+        return Ok(HashMap::new());
+    }
+    let sql = sea_query::Query::select()
+        .column(crate::db::Col::ItemId)
+        .expr(
+            sea_query::Expr::col(crate::db::Col::FileId)
+                .cast_as(crate::db::BiticalType::String),
+        )
+        .column(crate::db::Col::Btime)
+        .column(crate::db::Col::IsDir)
+        .from_subquery(
+            crate::util::parquet_query(&fr_path.to_string_lossy()),
+            crate::db::Tbl::FileReferences,
+        )
+        .and_where(
+            sea_query::Expr::col(crate::db::Col::ItemId)
+                .is_in(item_ids.to_vec()),
+        )
+        .to_string(sea_query::PostgresQueryBuilder);
+    let mut stmt = store.conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+            r.get::<_, bool>(3)?,
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (id, fid_str, btime, is_dir) = row?;
+        if let Ok(file_id) = uuid::Uuid::parse_str(&fid_str) {
+            out.insert(
+                id,
+                FileRefRecord {
+                    file_id,
+                    btime,
+                    is_dir,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn is_rebind_target_free(
+    store: &Store,
+    self_item_id: i64,
+    actual_fid: crate::types::FileRef,
+    actual_btime: Option<i64>,
+) -> Result<bool> {
+    use crate::db::{BiticalType, Col, TargetTable, Tbl};
+    use sea_query::{Expr, PostgresQueryBuilder, Query};
+
+    let fr_path = store.path_for_target(TargetTable::FileReferences);
+    if fr_path.exists() {
+        let mut q = Query::select();
+        q.expr(Expr::cust("COUNT(*)"))
+            .from_subquery(
+                crate::util::parquet_query(&fr_path.to_string_lossy()),
+                Tbl::FileReferences,
+            )
+            .and_where(Expr::col(Col::ItemId).ne(self_item_id))
+            .and_where(Expr::col(Col::FileId).eq(
+                Expr::val(actual_fid.to_string()).cast_as(BiticalType::Uuid),
+            ));
+        if let Some(bt) = actual_btime {
+            q.and_where(
+                Expr::col(Col::Btime)
+                    .is_null()
+                    .or(Expr::col(Col::Btime).eq(bt)),
+            );
+        }
+        let sql = q.to_string(PostgresQueryBuilder);
+        let count: i64 = store.conn.query_row(&sql, [], |r| r.get(0))?;
+        if count > 0 {
+            return Ok(false);
+        }
+    }
+
+    let rf_path = store.path_for_target(TargetTable::RemovedFiles);
+    if rf_path.exists() {
+        let mut q = Query::select();
+        q.expr(Expr::cust("COUNT(*)")).from_subquery(
+            crate::util::parquet_query(&rf_path.to_string_lossy()),
+            Tbl::RemovedFiles,
+        );
+        if let Some(bt) = actual_btime {
+            let low =
+                crate::util::CustomExpr::uuid_lower64(Expr::col(Col::FileId));
+            let target_low = crate::util::CustomExpr::uuid_lower64(Expr::val(
+                actual_fid.to_string(),
+            ));
+            let strict = Expr::col(Col::Btime)
+                .is_not_null()
+                .and(low.eq(target_low))
+                .and(Expr::col(Col::Btime).eq(bt));
+            let fallback = Expr::col(Col::Btime).is_null().and(
+                Expr::col(Col::FileId).eq(Expr::val(actual_fid.to_string())
+                    .cast_as(BiticalType::Uuid)),
+            );
+            q.and_where(strict.or(fallback));
+        } else {
+            q.and_where(Expr::col(Col::FileId).eq(
+                Expr::val(actual_fid.to_string()).cast_as(BiticalType::Uuid),
+            ));
+        }
+        let sql = q.to_string(PostgresQueryBuilder);
+        let count: i64 = store.conn.query_row(&sql, [], |r| r.get(0))?;
+        if count > 0 {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+fn rebind_keys_conflict(
+    a: (crate::types::FileRef, Option<i64>),
+    b: (crate::types::FileRef, Option<i64>),
+) -> bool {
+    a.0 == b.0 && (a.1.is_none() || b.1.is_none() || a.1 == b.1)
+}
+
+fn clear_colliding_rebinds(
+    moves: &mut [FsMove],
+    keys: &[Option<(crate::types::FileRef, Option<i64>)>],
+) {
+    let mut collides = vec![false; keys.len()];
+    for i in 0..keys.len() {
+        let Some(ki) = keys[i] else {
+            continue;
+        };
+        for j in (i + 1)..keys.len() {
+            let Some(kj) = keys[j] else {
+                continue;
+            };
+            if rebind_keys_conflict(ki, kj) {
+                collides[i] = true;
+                collides[j] = true;
+            }
+        }
+    }
+    for (m, hit) in moves.iter_mut().zip(collides) {
+        if hit {
+            m.needs_rebind = false;
+            m.rebind_target = None;
+        }
+    }
+}
+
 fn classify_paths_for_housing(
     plan: &mut FsPlan,
     item: ItemId,
     targets: &[PathBuf],
 ) -> Result<Option<(Option<PathBuf>, Vec<PathBuf>, Vec<String>)>> {
     let mut real_path: Option<PathBuf> = None;
+    let mut real_identity: Option<(crate::types::FileRef, Option<i64>)> = None;
     let mut extra_links: Vec<PathBuf> = Vec::new();
     let mut candidate_names: Vec<String> = Vec::new();
     for p in targets {
@@ -581,6 +834,12 @@ fn classify_paths_for_housing(
             extra_links.push(p.clone());
             continue;
         }
+        let Some((fid, btime, _)) = actual_identity(p) else {
+            bail!(
+                "cannot inspect file identity for {:?}; run `ttfm index` first",
+                p
+            );
+        };
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
             if !candidate_names.iter().any(|s| s == name) {
                 candidate_names.push(name.to_string());
@@ -588,7 +847,15 @@ fn classify_paths_for_housing(
         }
         if real_path.is_none() {
             real_path = Some(p.clone());
+            real_identity = Some((fid, btime));
         } else {
+            if !same_live_file_identity(real_identity.unwrap(), (fid, btime)) {
+                bail!(
+                    "cannot house item {item}: {p:?} no longer shares the \
+                     same file identity as {:?}; run `ttfm index` first",
+                    real_path.as_ref().unwrap()
+                );
+            }
             extra_links.push(p.clone());
         }
     }
@@ -1007,16 +1274,25 @@ pub fn plan_fs(
     inputs: Vec<(Item, Vec<ResolvedNode>)>,
     query_type: QueryType,
 ) -> Result<FsPlan> {
+    let item_ids: Vec<i64> = inputs
+        .iter()
+        .filter(|(item, _)| item.id.is_stored())
+        .map(|(item, _)| item.id.as_i64())
+        .collect();
+    let file_refs = query_file_refs_by_items(store, &item_ids)?;
     if query_type == QueryType::Untag {
-        return plan_untags(store, inputs);
+        return plan_untags(store, inputs, &file_refs);
     }
     let registered_villas = store.try_villa_paths()?;
     let mut plan = FsPlan::default();
+    let mut rebind_keys: Vec<Option<(crate::types::FileRef, Option<i64>)>> =
+        Vec::new();
     for (item, nodes) in inputs {
         if nodes.is_empty() {
             continue;
         }
         check_location_tag(&types_of(&nodes), registry)?;
+        let db_rec = file_refs.get(&item.id.as_i64());
         if let Some(ip) = itemfile_path(&item) {
             plan_itemfile_tag(
                 &mut plan,
@@ -1026,7 +1302,10 @@ pub fn plan_fs(
                 &nodes,
                 ip,
                 &registered_villas,
+                db_rec,
+                &mut rebind_keys,
             )?;
+            debug_assert_eq!(plan.moves.len(), rebind_keys.len());
             continue;
         }
         plan_regular_tag(
@@ -1036,13 +1315,18 @@ pub fn plan_fs(
             &item,
             &nodes,
             &registered_villas,
+            db_rec,
+            &mut rebind_keys,
         )?;
+        debug_assert_eq!(plan.moves.len(), rebind_keys.len());
     }
+    clear_colliding_rebinds(&mut plan.moves, &rebind_keys);
     classify_targets(&mut plan);
     check_free_space(&mut plan)?;
     Ok(plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_itemfile_tag(
     plan: &mut FsPlan,
     store: &Store,
@@ -1051,6 +1335,8 @@ fn plan_itemfile_tag(
     nodes: &[ResolvedNode],
     ip: PathBuf,
     registered_villas: &[PathBuf],
+    db_rec: Option<&FileRefRecord>,
+    rebind_keys: &mut Vec<Option<(crate::types::FileRef, Option<i64>)>>,
 ) -> Result<()> {
     let db_hash = store.db_created_hash()?;
     if detect_absent_villa(&ip, registered_villas, &db_hash).is_some() {
@@ -1096,7 +1382,13 @@ fn plan_itemfile_tag(
         }
     }
     if let Some(to) = restore_to {
+        let before = plan.moves.len();
         verify_move(plan, store, registered_villas, item.id, ip, to, true)?;
+        if plan.moves.len() > before {
+            let key =
+                assess_move_rebind(store, &mut plan.moves[before], db_rec)?;
+            rebind_keys.push(key);
+        }
     }
     Ok(())
 }
@@ -1297,6 +1589,7 @@ fn plan_note_file(
     place_at_path(plan, store, registered_villas, req, to)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_regular_tag(
     plan: &mut FsPlan,
     store: &Store,
@@ -1304,6 +1597,8 @@ fn plan_regular_tag(
     item: &Item,
     nodes: &[ResolvedNode],
     registered_villas: &[PathBuf],
+    db_rec: Option<&FileRefRecord>,
+    rebind_keys: &mut Vec<Option<(crate::types::FileRef, Option<i64>)>>,
 ) -> Result<()> {
     let paths = location_paths(item);
     if paths.len() > 1 && writes_path(nodes) {
@@ -1317,7 +1612,7 @@ fn plan_regular_tag(
                     apply_node(&mut parts, comps, &label.as_str());
                 }
             }
-            let checked = checked_move(
+            let mut checked = checked_move(
                 &mut plan.issues,
                 store,
                 registered_villas,
@@ -1326,6 +1621,13 @@ fn plan_regular_tag(
                 parts.join(),
                 false,
             )?;
+            if let (Some(ref mut m), Some(db)) = (checked.as_mut(), db_rec) {
+                if let Some((fid, btime, _)) = actual_identity(&m.from) {
+                    if identity_mismatch(db, fid, btime) {
+                        m.replaced_notice = true;
+                    }
+                }
+            }
             candidate_moves.extend(checked);
         }
         plan.issues.push(FsIssue::MultipleLocations(
@@ -1369,6 +1671,7 @@ fn plan_regular_tag(
             _ => {}
         }
     }
+    let before = plan.moves.len();
     verify_move(
         plan,
         store,
@@ -1377,12 +1680,44 @@ fn plan_regular_tag(
         from,
         parts.join(),
         false,
-    )
+    )?;
+    if plan.moves.len() > before {
+        let key = assess_move_rebind(store, &mut plan.moves[before], db_rec)?;
+        rebind_keys.push(key);
+    }
+    Ok(())
+}
+
+fn assess_move_rebind(
+    store: &Store,
+    m: &mut FsMove,
+    db_rec: Option<&FileRefRecord>,
+) -> Result<Option<(crate::types::FileRef, Option<i64>)>> {
+    let Some(db) = db_rec else {
+        return Ok(None);
+    };
+    let Some((fid, btime, is_dir)) = actual_identity(&m.from) else {
+        return Ok(None);
+    };
+    if !identity_mismatch(db, fid, btime) {
+        return Ok(None);
+    }
+    m.replaced_notice = true;
+    if db.is_dir != is_dir {
+        return Ok(None);
+    }
+    if !is_rebind_target_free(store, m.item.as_i64(), fid, btime)? {
+        return Ok(None);
+    }
+    m.needs_rebind = true;
+    m.rebind_target = Some((fid, btime, is_dir));
+    Ok(Some((fid, btime)))
 }
 
 fn plan_untags(
     store: &Store,
     inputs: Vec<(Item, Vec<ResolvedNode>)>,
+    file_refs: &HashMap<i64, FileRefRecord>,
 ) -> Result<FsPlan> {
     let registered_villas = store.try_villa_paths()?;
     let mut planned_villas: Vec<PlannedVilla> = Vec::new();
@@ -1398,7 +1733,13 @@ fn plan_untags(
                 crate::edit::modify::matches_item_id(&item.id, l)
             })
         }) {
-            plan_untag_item_id(&mut plan, store, &item, &registered_villas)?;
+            plan_untag_item_id(
+                &mut plan,
+                store,
+                &item,
+                &registered_villas,
+                file_refs.get(&item.id.as_i64()),
+            )?;
             continue;
         }
 
@@ -1447,11 +1788,13 @@ fn plan_untags(
         if targets.is_empty() {
             continue;
         }
-        let real_remains = paths
+        let remaining_reals: Vec<&PathBuf> = paths
             .iter()
             .filter(|p| !targets.contains(p))
-            .any(|p| is_non_symlink(p));
-        if real_remains {
+            .filter(|p| is_non_symlink(p))
+            .collect();
+        if !remaining_reals.is_empty() {
+            ensure_same_unlink_identity(&targets, &remaining_reals)?;
             for t in targets {
                 plan_delete(&mut plan, item.id, t, false)?;
             }
@@ -1506,6 +1849,7 @@ fn plan_untag_item_id(
     store: &Store,
     item: &Item,
     registered_villas: &[PathBuf],
+    db_rec: Option<&FileRefRecord>,
 ) -> Result<()> {
     if let Some(ip) = itemfile_path(item) {
         let db_hash = store.db_created_hash()?;
@@ -1513,12 +1857,14 @@ fn plan_untag_item_id(
             plan.issues.push(FsIssue::VillaAbsent(item.id, ip));
             return Ok(());
         }
+        record_if_replaced(plan, item.id, &ip, db_rec);
         return plan_delete(plan, item.id, ip, true);
     }
     for p in location_paths(item) {
         if check_deletable(plan, item.id, &p)?.is_none() {
             continue;
         }
+        record_if_replaced(plan, item.id, &p, db_rec);
         if is_real_dir(&p) {
             inspect_non_empty_dir(plan, store, item.id, p, registered_villas)?;
         } else {
@@ -1607,6 +1953,9 @@ fn checked_move(
         crossed,
         index_dir,
         is_itemfile_restore,
+        needs_rebind: false,
+        replaced_notice: false,
+        rebind_target: None,
     }))
 }
 
@@ -1781,22 +2130,19 @@ fn set_attr(path: &Path, attr: &FileAttr) -> Result<()> {
     }
 }
 
-pub(crate) fn update_column(
+fn update_file_ref_identity(
     store: &crate::db::Store,
-    target: crate::db::TargetTable,
-    col: crate::db::Col,
-    bitical_type: crate::types::BiticalType,
-    updates: &[(i64, crate::types::Bitical)],
+    updates: &[(i64, crate::types::Bitical, Option<i64>)],
 ) -> Result<()> {
-    use crate::db::Tbl;
+    use crate::db::{TargetTable, Tbl};
     use crate::util::{ExecuteSql, IdenExt, ParquetExt, SelectExt};
     use sea_query::{Asterisk, Order, Query};
 
-    let path = store.path_for_target(target);
+    let path = store.path_for_target(TargetTable::FileReferences);
     let tmp = Tbl::Target;
     crate::util::parquet_query(&path.to_string_lossy())
         .create_table_as(&store.conn, tmp)?;
-    crate::edit::sql::column_case_update(tmp, col, bitical_type, updates)
+    crate::edit::sql::file_ref_rebind_update(tmp, updates)
         .execute(&store.conn)?;
     Query::select()
         .column(Asterisk)
@@ -1809,27 +2155,40 @@ pub(crate) fn update_column(
 }
 
 fn rebind(store: &crate::db::Store, outcome: &FsOutcome) -> Result<()> {
-    let updates: Vec<(i64, crate::types::Bitical)> = outcome
-        .moved
-        .iter()
-        .filter(|m| m.crossed)
-        .map(|m| {
-            Ok((
-                m.item.as_i64(),
-                crate::types::Bitical::Uuid(crate::get_file_ref(&m.to)?),
-            ))
-        })
-        .collect::<Result<_>>()?;
+    let mut seen = HashSet::new();
+    let mut updates: Vec<(i64, crate::types::Bitical, Option<i64>)> =
+        Vec::new();
+    for m in outcome.moved.iter().filter(|m| m.crossed || m.needs_rebind) {
+        if !seen.insert(m.item.as_i64()) {
+            continue;
+        }
+        let fid = crate::get_file_ref(&m.to)?;
+        let btime = crate::util::file_btime(&m.to);
+        if !m.crossed {
+            if let Some((exp_fid, exp_bt, exp_dir)) = m.rebind_target {
+                let actual_dir = std::fs::metadata(&m.to)
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(!exp_dir);
+                if fid != exp_fid || btime != exp_bt || actual_dir != exp_dir {
+                    eprintln!(
+                        "Warning: skipping rebind for {:?} (file changed \
+                         during operation); run `ttfm index`.",
+                        m.to
+                    );
+                    continue;
+                }
+            }
+        }
+        updates.push((
+            m.item.as_i64(),
+            crate::types::Bitical::Uuid(fid),
+            btime,
+        ));
+    }
     if updates.is_empty() {
         return Ok(());
     }
-    update_column(
-        store,
-        crate::db::TargetTable::FileReferences,
-        crate::db::Col::FileId,
-        crate::types::BiticalType::Uuid,
-        &updates,
-    )
+    update_file_ref_identity(store, &updates)
 }
 
 fn index_dir_of(to: &Path) -> PathBuf {
@@ -1917,8 +2276,9 @@ fn attr_root(path: PathBuf, indexed: &HashSet<PathBuf>) -> PathBuf {
     indexed_parent(&path, indexed).unwrap_or(path)
 }
 
-fn vacated<'a>(plan: &'a FsPlan, outcome: &'a FsOutcome) -> Vec<&'a Path> {
-    plan.moves
+fn vacated<'a>(_plan: &'a FsPlan, outcome: &'a FsOutcome) -> Vec<&'a Path> {
+    outcome
+        .moved
         .iter()
         .filter(|m| !m.is_itemfile_restore)
         .map(|m| m.from.as_path())
@@ -2175,10 +2535,13 @@ fn perform(
         }
         outcome.moved.push(Moved {
             item: m.item,
+            from: m.from.clone(),
             to: m.to.clone(),
             crossed: m.crossed,
             index_dir: m.index_dir.clone(),
             is_itemfile_restore: m.is_itemfile_restore,
+            needs_rebind: m.needs_rebind,
+            rebind_target: m.rebind_target,
         });
     }
     for c in &plan.creates {
@@ -2992,6 +3355,9 @@ mod tests {
                 crossed: true,
                 index_dir: dir.path().join("sub"),
                 is_itemfile_restore: false,
+                needs_rebind: false,
+                replaced_notice: false,
+                rebind_target: None,
             }],
             mkdirs: vec![dir.path().join("sub")],
             ..FsPlan::default()
@@ -3171,16 +3537,22 @@ mod tests {
             crossed: false,
             index_dir: PathBuf::from(index_dir),
             is_itemfile_restore: false,
+            needs_rebind: false,
+            replaced_notice: false,
+            rebind_target: None,
         }
     }
 
     fn moved(m: &FsMove) -> Moved {
         Moved {
             item: m.item.clone(),
+            from: m.from.clone(),
             to: m.to.clone(),
             crossed: m.crossed,
             index_dir: m.index_dir.clone(),
             is_itemfile_restore: m.is_itemfile_restore,
+            needs_rebind: m.needs_rebind,
+            rebind_target: m.rebind_target,
         }
     }
 
@@ -3542,5 +3914,96 @@ mod tests {
         assert_eq!(plan.non_empty_dirs[0].dir_path, d);
         assert_eq!(plan.deletes.len(), 1);
         assert_eq!(plan.deletes[0].path, PathBuf::from("/root/other.txt"));
+    }
+
+    #[test]
+    fn test_identity_mismatch_compares_inode_and_btime() {
+        let f1 = uuid::Uuid::from_u64_pair(1, 100);
+        let f1_diff_dev = uuid::Uuid::from_u64_pair(9, 100);
+        let f2 = uuid::Uuid::from_u64_pair(1, 200);
+        let db = FileRefRecord {
+            file_id: f1,
+            btime: Some(500),
+            is_dir: false,
+        };
+        assert!(!identity_mismatch(&db, f1_diff_dev, Some(500)));
+        assert!(identity_mismatch(&db, f2, Some(500)));
+        assert!(identity_mismatch(&db, f1, Some(501)));
+        assert!(!identity_mismatch(&db, f1_diff_dev, None));
+    }
+
+    #[test]
+    fn test_clear_colliding_rebinds_disables_duplicate_keys() {
+        let f1 = uuid::Uuid::from_u64_pair(1, 10);
+        let f2 = uuid::Uuid::from_u64_pair(1, 20);
+        let mut m1 = planned_move("/a", "/a2", "/");
+        let mut m2 = planned_move("/b", "/b2", "/");
+        let mut m3 = planned_move("/c", "/c2", "/");
+        m1.needs_rebind = true;
+        m2.needs_rebind = true;
+        m3.needs_rebind = true;
+        let mut moves = vec![m1, m2, m3];
+        // (f1, None) と (f1, Some(1)) も衝突として両方解除する
+        let keys =
+            vec![Some((f1, None)), Some((f1, Some(1))), Some((f2, Some(2)))];
+        clear_colliding_rebinds(&mut moves, &keys);
+        assert!(!moves[0].needs_rebind);
+        assert!(!moves[1].needs_rebind);
+        assert!(moves[2].needs_rebind);
+    }
+
+    #[test]
+    fn test_same_live_file_identity_is_strict() {
+        let f1 = uuid::Uuid::from_u64_pair(1, 100);
+        let f1_diff_dev = uuid::Uuid::from_u64_pair(2, 100);
+        assert!(same_live_file_identity((f1, Some(10)), (f1, Some(10))));
+        assert!(!same_live_file_identity(
+            (f1, Some(10)),
+            (f1_diff_dev, Some(10))
+        ));
+        assert!(!same_live_file_identity((f1, None), (f1, Some(10))));
+    }
+
+    #[test]
+    fn test_is_rebind_target_free_rejects_fr_and_rf_collisions() -> Result<()> {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir()?;
+        let store = open_test_store(&dir.path().join("db"), &reg);
+        let f_fr = uuid::Uuid::from_u64_pair(1, 701);
+        let f_rf = uuid::Uuid::from_u64_pair(1, 702);
+        let f_free = uuid::Uuid::from_u64_pair(1, 703);
+
+        store.conn.execute(
+            &format!(
+                "COPY (SELECT 20::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 '{f_fr}'::UUID AS file_id, false AS is_dir, \
+                 1::BIGINT AS size, 1::BIGINT AS mtime, 100::BIGINT AS btime) \
+                 TO '{}' (FORMAT PARQUET)",
+                store
+                    .path_for_target(crate::db::TargetTable::FileReferences)
+                    .display()
+            ),
+            [],
+        )?;
+        store.conn.execute(
+            &format!(
+                "COPY (SELECT 30::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 '{f_rf}'::UUID AS file_id, 0::BIGINT AS scan_hash, \
+                 0::BIGINT AS basename_scan_hash, '/old'::VARCHAR AS path, \
+                 1::BIGINT AS size, 1::BIGINT AS mtime, false AS is_dir, \
+                 1::BIGINT AS removed_file_at, 200::BIGINT AS btime) \
+                 TO '{}' (FORMAT PARQUET)",
+                store
+                    .path_for_target(crate::db::TargetTable::RemovedFiles)
+                    .display()
+            ),
+            [],
+        )?;
+
+        assert!(!is_rebind_target_free(&store, 10, f_fr, Some(100))?);
+        assert!(is_rebind_target_free(&store, 20, f_fr, Some(100))?);
+        assert!(!is_rebind_target_free(&store, 10, f_rf, Some(200))?);
+        assert!(is_rebind_target_free(&store, 10, f_free, Some(300))?);
+        Ok(())
     }
 }

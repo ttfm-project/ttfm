@@ -8,29 +8,40 @@ use sea_query::{
     UpdateStatement, Value,
 };
 
-pub(crate) fn column_case_update(
+pub(crate) fn file_ref_rebind_update(
     tmp: Tbl,
-    col: Col,
-    bitical_type: BiticalType,
-    updates: &[(i64, Bitical)],
+    updates: &[(i64, Bitical, Option<i64>)],
 ) -> UpdateStatement {
-    let case: SimpleExpr = updates
+    let fid_case: SimpleExpr = updates
         .iter()
-        .fold(CaseStatement::new(), |acc, (id, v)| {
+        .fold(CaseStatement::new(), |acc, (id, fid, _)| {
             acc.case(
                 Expr::col(Col::ItemId).eq(*id),
-                v.to_simple_expr().cast_as(bitical_type),
+                fid.to_simple_expr().cast_as(BiticalType::Uuid),
             )
         })
-        .finally(Expr::col(col))
+        .finally(Expr::col(Col::FileId))
+        .into();
+
+    let btime_case: SimpleExpr = updates
+        .iter()
+        .fold(CaseStatement::new(), |acc, (id, _, bt)| {
+            let val = match bt {
+                Some(ns) => Expr::val(*ns).cast_as(BiticalType::Integer),
+                None => crate::util::null_as(BiticalType::Integer),
+            };
+            acc.case(Expr::col(Col::ItemId).eq(*id), val)
+        })
+        .finally(Expr::col(Col::Btime))
         .into();
 
     Query::update()
         .table(tmp)
-        .value(col, case)
+        .value(Col::FileId, fid_case)
+        .value(Col::Btime, btime_case)
         .and_where(
             Expr::col(Col::ItemId)
-                .is_in(updates.iter().map(|(id, _)| Value::from(*id))),
+                .is_in(updates.iter().map(|(id, _, _)| Value::from(*id))),
         )
         .to_owned()
 }
@@ -405,23 +416,21 @@ mod tests {
     }
 
     #[test]
-    fn test_column_case_update_sql() {
-        let updates = vec![
-            (1i64, Bitical::String("/new/path1".into())),
-            (2i64, Bitical::String("/new/path2".into())),
-        ];
-        let stmt = column_case_update(
+    fn test_file_ref_rebind_update_sql_handles_some_and_none_btime() {
+        let u1 = uuid::Uuid::from_u64_pair(1, 2);
+        let u2 = uuid::Uuid::from_u64_pair(3, 4);
+        let stmt = file_ref_rebind_update(
             Tbl::Target,
-            Col::Path,
-            BiticalType::String,
-            &updates,
+            &[
+                (10, Bitical::Uuid(u1), Some(999)),
+                (20, Bitical::Uuid(u2), None),
+            ],
         );
         let sql = stmt.to_string(sea_query::PostgresQueryBuilder);
         assert!(sql.contains("UPDATE \"target\""));
-        assert!(sql.contains("\"path\" = (CASE"));
-        assert!(sql.contains("\"item_id\" = 1"));
-        assert!(sql.contains("'/new/path1'"));
-        assert!(sql.contains("\"item_id\" = 2"));
-        assert!(sql.contains("'/new/path2'"));
+        assert!(sql.contains("\"file_id\" = (CASE"));
+        assert!(sql.contains("\"btime\" = (CASE"));
+        assert!(sql.contains("999"));
+        assert!(sql.contains("NULL"));
     }
 }

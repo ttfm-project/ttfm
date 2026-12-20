@@ -20,7 +20,7 @@ use crate::db::{BiticalType, Col, CustomFunc, Store, TargetTable, Tbl};
 use crate::indexing::indexer::TaggingResult;
 use crate::tag::TagRegistry;
 use crate::types::{Bitical, ItemId, SType};
-use crate::util::{self, ExecuteSql, IdenExt};
+use crate::util::{self, ExecuteSql, IdenExt, SelectExt};
 use anyhow::Result;
 use duckdb::{Connection, ToSql};
 use sea_query::{
@@ -34,6 +34,11 @@ use std::path::{Path, PathBuf};
 // Merge Phase Orchestrator
 // ========================================================
 
+pub(crate) struct MergeOutcome {
+    pub(crate) modified_item_ids: Vec<i64>,
+    pub(crate) removed_tagged: usize,
+}
+
 pub(crate) fn run_merge(
     conn: &Connection,
     registry: &TagRegistry,
@@ -45,11 +50,11 @@ pub(crate) fn run_merge(
     temp_live_path: &Path,
     roots: &[PathBuf],
     update_sys_fn: impl Fn(Option<SelectStatement>) -> Result<()>,
-) -> Result<Vec<i64>> {
+) -> Result<MergeOutcome> {
     // 各テーブルの取り込みと同期を実行
 
     // 実体・場所テーブルが上書きされる前に退避する必要がある。
-    record_removed_files(conn, store, &deleted_ids)?;
+    let removed_tagged = record_removed_files(conn, store, &deleted_ids)?;
 
     // A. 実体テーブル: 新規登録と、削除 ID の行の除去。
     let ent = FileEntityMerger {
@@ -114,7 +119,10 @@ pub(crate) fn run_merge(
     for r in results.iter().chain(dir_changed.iter()) {
         modified_item_ids.push(r.location_row.id);
     }
-    Ok(modified_item_ids)
+    Ok(MergeOutcome {
+        modified_item_ids,
+        removed_tagged,
+    })
 }
 
 // ========================================================
@@ -154,6 +162,7 @@ impl<'a> FileEntityMerger<'a> {
             }
             let mut er = vec![&res.entity_row.id as &dyn ToSql];
             er.extend(res.entity_row.values.iter().map(|v| v as &dyn ToSql));
+            er.push(&res.btime as &dyn ToSql);
             app.append_row(er.as_slice())?;
         }
         Ok(self)
@@ -638,7 +647,7 @@ pub(crate) fn record_removed_files(
     conn: &Connection,
     store: &Store,
     deleted_ids: &[ItemId],
-) -> Result<()> {
+) -> Result<usize> {
     record_removed_files_impl(conn, store, deleted_ids, true)
 }
 
@@ -646,7 +655,7 @@ pub(crate) fn record_removed_files_unconditional(
     conn: &Connection,
     store: &Store,
     deleted_ids: &[ItemId],
-) -> Result<()> {
+) -> Result<usize> {
     record_removed_files_impl(conn, store, deleted_ids, false)
 }
 
@@ -668,9 +677,9 @@ fn record_removed_files_impl(
     store: &Store,
     deleted_ids: &[ItemId],
     only_protected: bool,
-) -> Result<()> {
+) -> Result<usize> {
     if deleted_ids.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let ids_i64: Vec<i64> = deleted_ids.iter().map(|id| id.as_i64()).collect();
     let path =
@@ -695,6 +704,7 @@ fn record_removed_files_impl(
             (Tbl::FileReferences, Col::IsDir),
         ])
         .expr_as(removed_at.clone(), Col::RemovedFileAt)
+        .column((Tbl::FileReferences, Col::Btime))
         .from_subquery(path(TargetTable::Locations), Tbl::Locations)
         .join_subquery(
             JoinType::InnerJoin,
@@ -740,6 +750,7 @@ fn record_removed_files_impl(
             (Tbl::FileReferences, Col::IsDir),
         ])
         .expr_as(removed_at, Col::RemovedFileAt)
+        .column((Tbl::FileReferences, Col::Btime))
         .from_subquery(path(TargetTable::FileReferences), Tbl::FileReferences)
         .join_subquery(
             JoinType::InnerJoin,
@@ -762,7 +773,30 @@ fn record_removed_files_impl(
     }
 
     loc_rows.union(UnionType::All, if_rows);
-    append_to_target(conn, store, TargetTable::RemovedFiles, loc_rows)
+    // 既存の一時テーブルがあれば上書き前に破棄する（接続終了時にも自動破棄）
+    let _ = crate::db::Pronoun::Rediscover.drop_table(conn);
+    loc_rows.create_table_as(conn, crate::db::Pronoun::Rediscover)?;
+    let res = (|| -> Result<usize> {
+        let count_sql = Query::select()
+            .expr(Expr::cust_with_exprs(
+                "COUNT(DISTINCT $1)",
+                [Expr::col(Col::ItemId).into()],
+            ))
+            .from(crate::db::Pronoun::Rediscover)
+            .to_string(sea_query::PostgresQueryBuilder);
+        let removed_count: i64 =
+            conn.query_row(&count_sql, [], |r| r.get(0))?;
+        let select_all = Query::select()
+            .column(sea_query::Asterisk)
+            .from(crate::db::Pronoun::Rediscover)
+            .to_owned();
+        append_to_target(conn, store, TargetTable::RemovedFiles, select_all)?;
+        Ok(removed_count as usize)
+    })();
+    // 一時テーブルの掃除失敗は主処理の結果を覆わないよう握りつぶす
+    // 既存の一時テーブルがあれば上書き前に破棄する（接続終了時にも自動破棄）
+    let _ = crate::db::Pronoun::Rediscover.drop_table(conn);
+    res
 }
 
 // // ========================================================
@@ -1039,6 +1073,7 @@ mod tests {
             }],
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            btime: None,
             is_itemfile: false,
         };
         let results = vec![make_res("/path/a.txt"), make_res("/path/b.txt")];
@@ -1126,6 +1161,7 @@ mod tests {
             }],
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            btime: None,
             is_itemfile: false,
         };
 
@@ -1255,6 +1291,7 @@ mod tests {
             location_tags: vec![],
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            btime: None,
             is_itemfile: true,
         };
         LocationMerger {
@@ -1287,7 +1324,8 @@ mod tests {
             &format!(
                 "COPY (SELECT 77::BIGINT AS item_id, 5::BIGINT AS rank, \
                  gen_random_uuid() AS file_id, 12::BIGINT AS size, \
-                 34::BIGINT AS mtime, false AS is_dir) TO '{}' (FORMAT PARQUET)",
+                 34::BIGINT AS mtime, false AS is_dir, \
+                 NULL::BIGINT AS btime) TO '{}' (FORMAT PARQUET)",
                 fr_p.to_string_lossy()
             ),
             [],
@@ -1392,9 +1430,11 @@ mod tests {
         copy(
             TargetTable::FileReferences,
             format!(
-                "SELECT * FROM (VALUES {}) AS t(item_id, rank, file_id, size, mtime, is_dir)",
+                "SELECT * FROM (VALUES {}) AS \
+                 t(item_id, rank, file_id, size, mtime, is_dir, btime)",
                 rows(&|id| format!(
-                    "({id}::BIGINT, 0::BIGINT, gen_random_uuid(), 1::BIGINT, 1::BIGINT, false)"
+                    "({id}::BIGINT, 0::BIGINT, gen_random_uuid(), \
+                     1::BIGINT, 1::BIGINT, false, NULL::BIGINT)"
                 ))
             ),
         )?;

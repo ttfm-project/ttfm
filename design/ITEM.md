@@ -13,7 +13,9 @@ TTFMにおけるItemの分類や性質は以下の通り
 TTFMではItemの参照を保持する。
 アイテムは以下の2つのどちらかの参照を持つ。
 
-- **File Reference**: ファイルシステム上の実ファイルを示す参照。InodeおよびDevice IDによって同一性が追跡される。
+- **File Reference**: ファイルシステム上の実ファイルを示す参照。
+  - 原則として `file_id`（InodeおよびDevice ID）と、取得可能な環境では作成時刻(`btime`)によって同一性が追跡される。
+    - ただし同一パス上のinodeが置き換わった場合(旧inodeが消失+`is_dir`一致+新旧が1対1)は、同一とみなす。
 - **Item Reference**: ファイル以外の対象を示す参照。
     - **ItemKinds** (登録可能な種): `tag` / `type` / `note`
         `tag`: `Type:Label` 形式のTypedTagそのもの

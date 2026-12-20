@@ -310,13 +310,25 @@ fn process_entry(
         Err(_) => return ignore::WalkState::Continue,
     };
 
-    // メタデータの取得
-    let m = match e.metadata() {
-        Ok(real_m) => SafeMetadata::new(&real_m),
-        Err(err) if crate::util::is_not_found_err(&err) => {
-            return ignore::WalkState::Continue
+    // メタデータの取得。シンボリックリンクのみリンク先 (stat) を使い、
+    // FileIdFn::scan (get_file_ref) と整合させる。
+    let is_symlink = e.file_type().is_some_and(|ft| ft.is_symlink());
+    let m = if is_symlink {
+        match std::fs::metadata(e.path()) {
+            Ok(real_m) => SafeMetadata::new(&real_m),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ignore::WalkState::Continue
+            }
+            Err(_) => SafeMetadata::recovered(),
         }
-        Err(_) => SafeMetadata::recovered(),
+    } else {
+        match e.metadata() {
+            Ok(real_m) => SafeMetadata::new(&real_m),
+            Err(err) if crate::util::is_not_found_err(&err) => {
+                return ignore::WalkState::Continue
+            }
+            Err(_) => SafeMetadata::recovered(),
+        }
     };
 
     // ScanEntry の作成
@@ -324,10 +336,14 @@ fn process_entry(
         return ignore::WalkState::Continue;
     };
 
+    let btime = m.btime();
+    let is_dir = m.is_dir();
     let hash = calc_scanhash(
         &entry.path.value,
         entry.mtime.value.0,
         entry.size.value.0,
+        entry.inode.value,
+        btime,
     );
     let basename_hash = calc_basename_scan_hash(
         &entry.path.value,
@@ -350,6 +366,8 @@ fn process_entry(
             entry,
             hash,
             basename_hash,
+            is_dir,
+            btime,
         }))
         .is_err()
     {
@@ -495,5 +513,57 @@ mod tests {
         assert!(!found.iter().any(|p| p.contains("3/c.txt")));
         assert!(!found.iter().any(|p| p.contains(&self_villa)));
         assert!(!found.iter().any(|p| p.contains("my_custom_villa")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_file_scanner_uses_target_metadata_for_symlinks() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let target = base.join("target.txt");
+        let body = "target content with measurable length";
+        std::fs::write(&target, body).unwrap();
+        let link = base.join("link.txt");
+        let broken = base.join("broken.txt");
+        let loop_a = base.join("loop_a");
+        let loop_b = base.join("loop_b");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::os::unix::fs::symlink(base.join("missing"), &broken).unwrap();
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let roots = vec![base];
+        let cache = FxHashMap::default();
+        let (mut scanner, rx) = FileScanner::new(
+            &conn,
+            &roots,
+            dir.path().join("db"),
+            dir.path().join("itemfile"),
+            &[],
+            String::new(),
+            &cache,
+            false,
+            None,
+        );
+        scanner.prepare_tray().unwrap();
+        let mut found = FxHashMap::default();
+        std::thread::scope(|s| {
+            scanner.scan(s);
+            for msg in rx {
+                if let ScanMessage::Found(e) = msg {
+                    found.insert(e.entry.path.value.clone(), e);
+                }
+            }
+        });
+
+        let link_entry =
+            found.get(&link.to_string_lossy().to_string()).unwrap();
+        assert_eq!(link_entry.entry.size.value.0, body.len() as i64);
+        assert!(!found.contains_key(&broken.to_string_lossy().to_string()));
+        let loop_entry =
+            found.get(&loop_a.to_string_lossy().to_string()).unwrap();
+        assert_eq!(loop_entry.entry.size.value.0, crate::types::METADATA_ERROR);
+        assert_eq!(loop_entry.btime, None);
     }
 }

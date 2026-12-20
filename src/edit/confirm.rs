@@ -510,6 +510,7 @@ pub struct ConfirmSummary {
     pub skipped_types: Vec<TagType>,
     pub cast_info: Option<CastSummary>,
     pub replacing: Option<ReplaceSummary>,
+    pub replaced_files: Vec<PathBuf>,
 }
 
 impl std::fmt::Display for ConfirmSummary {
@@ -566,6 +567,24 @@ impl std::fmt::Display for ConfirmSummary {
                 .collect::<Vec<_>>()
                 .join(", ");
             write!(f, " (Skipped non-transferable types: {})", types)?;
+        }
+        if let Some(first) = self.replaced_files.first() {
+            if self.replaced_files.len() == 1 {
+                write!(
+                    f,
+                    "\n[WARNING: file replaced since last index: {}]",
+                    first.display()
+                )?;
+            } else {
+                write!(
+                    f,
+                    "\n[WARNING: {} files replaced since last index: \
+                     {} and {} more]",
+                    self.replaced_files.len(),
+                    first.display(),
+                    self.replaced_files.len() - 1
+                )?;
+            }
         }
         Ok(())
     }
@@ -1524,6 +1543,21 @@ pub(super) fn confirm_resolved(
             + fs_plan.attrs.len()
             + deleted_files
             + housed_files;
+        let mut replaced_files: Vec<PathBuf> = fs_plan
+            .moves
+            .iter()
+            .filter(|m| m.replaced_notice)
+            .map(|m| m.from.clone())
+            .chain(
+                fs_plan
+                    .replaced_files
+                    .iter()
+                    .filter(|(id, _)| !skipped.contains(id))
+                    .map(|(_, p)| p.clone()),
+            )
+            .collect();
+        replaced_files.sort();
+        replaced_files.dedup();
         let summary = ConfirmSummary {
             matched_items: item_edits.len(),
             fs_ops,
@@ -1535,6 +1569,7 @@ pub(super) fn confirm_resolved(
             skipped_types: notes.skipped_types,
             cast_info: notes.cast_info,
             replacing: notes.replacing,
+            replaced_files,
         };
         if !prompt.ask_confirmation(&summary)? {
             return Ok(None);
@@ -1724,6 +1759,9 @@ mod tests {
             crossed: false,
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
+            needs_rebind: false,
+            replaced_notice: false,
+            rebind_target: None,
         };
         let plan = FsPlan {
             moves: vec![mv],
@@ -1840,6 +1878,9 @@ mod tests {
             crossed: false,
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
+            needs_rebind: false,
+            replaced_notice: false,
+            rebind_target: None,
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -1872,6 +1913,9 @@ mod tests {
             crossed: false,
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
+            needs_rebind: false,
+            replaced_notice: false,
+            rebind_target: None,
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -1902,6 +1946,9 @@ mod tests {
             crossed: false,
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
+            needs_rebind: false,
+            replaced_notice: false,
+            rebind_target: None,
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -1928,6 +1975,9 @@ mod tests {
                 crossed: false,
                 index_dir: PathBuf::from("/b"),
                 is_itemfile_restore: false,
+                needs_rebind: false,
+                replaced_notice: false,
+                rebind_target: None,
             },
             FsMove {
                 item: ItemId::Stored(1),
@@ -1936,6 +1986,9 @@ mod tests {
                 crossed: false,
                 index_dir: PathBuf::from("/b"),
                 is_itemfile_restore: false,
+                needs_rebind: false,
+                replaced_notice: false,
+                rebind_target: None,
             },
         ];
         let issues = vec![FsIssue::MultipleLocations(
@@ -2047,6 +2100,7 @@ mod tests {
             skipped_types: Vec::new(),
             cast_info: None,
             replacing: None,
+            replaced_files: Vec::new(),
         };
         assert_eq!(
             summary.to_string(),
@@ -2069,6 +2123,7 @@ mod tests {
                 count: 10,
             }),
             replacing: None,
+            replaced_files: Vec::new(),
         };
         assert!(cast_summary.to_string().contains(
             "Converting 10 item(s) of type 'score' from string to integer"
@@ -2088,6 +2143,7 @@ mod tests {
             skipped_types: Vec::new(),
             cast_info: None,
             replacing: None,
+            replaced_files: Vec::new(),
         };
         assert_eq!(
             summary.to_string(),
@@ -2105,6 +2161,7 @@ mod tests {
             skipped_types: Vec::new(),
             cast_info: None,
             replacing: None,
+            replaced_files: Vec::new(),
         };
         assert!(housed_summary
             .to_string()
@@ -2213,6 +2270,9 @@ mod tests {
             crossed: false,
             index_dir: new_dir.clone(),
             is_itemfile_restore: false,
+            needs_rebind: false,
+            replaced_notice: false,
+            rebind_target: None,
         };
         let fs_plan = FsPlan {
             moves: vec![mv("a.txt", 1), mv("b.txt", 2)],
@@ -2302,7 +2362,134 @@ mod tests {
             skipped_types: Vec::new(),
             cast_info: None,
             replacing: None,
+            replaced_files: Vec::new(),
         }
+    }
+
+    #[test]
+    fn summary_displays_single_and_multiple_replaced_files() {
+        let one = ConfirmSummary {
+            replaced_files: vec![PathBuf::from("/dir/a.txt")],
+            ..summary_fixture()
+        };
+        assert!(one
+            .to_string()
+            .contains("[WARNING: file replaced since last index: /dir/a.txt]"));
+
+        let many = ConfirmSummary {
+            replaced_files: vec![
+                PathBuf::from("/dir/a.txt"),
+                PathBuf::from("/dir/b.txt"),
+                PathBuf::from("/dir/c.txt"),
+            ],
+            ..summary_fixture()
+        };
+        assert!(many.to_string().contains(
+            "[WARNING: 3 files replaced since last index: \
+             /dir/a.txt and 2 more]"
+        ));
+    }
+
+    #[test]
+    fn skipped_move_is_excluded_from_replaced_files_notice() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let existing = dir.path().join("b.txt");
+        std::fs::write(&a, "src").unwrap();
+        std::fs::write(&existing, "dst").unwrap();
+        let mv = FsMove {
+            item: ItemId::Stored(1),
+            from: a,
+            to: existing,
+            crossed: false,
+            index_dir: dir.path().to_path_buf(),
+            is_itemfile_restore: false,
+            needs_rebind: false,
+            replaced_notice: true,
+            rebind_target: None,
+        };
+        let opts = WriteOptions::noconfirm()
+            .on_confirm(ConfirmMode::Always)
+            .on_conflict(ConflictPolicy::Skip);
+        struct CapturePrompt {
+            seen: Option<ConfirmSummary>,
+        }
+        impl ConfirmPrompt for CapturePrompt {
+            fn ask_confirmation(
+                &mut self,
+                summary: &ConfirmSummary,
+            ) -> Result<bool> {
+                self.seen = Some(summary.clone());
+                Ok(false)
+            }
+            fn ask_replace_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &TagType,
+                candidates: &[Label],
+            ) -> Result<ReplaceChoice> {
+                Ok(ReplaceChoice {
+                    label: candidates[0].clone(),
+                    for_all: false,
+                })
+            }
+            fn ask_conflict_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &Path,
+                _: TargetConflict,
+            ) -> Result<ConflictChoice> {
+                Ok(ConflictChoice::Skip)
+            }
+            fn ask_hardlink_resolution(
+                &mut self,
+                _: &ItemId,
+                _: &[FsMove],
+            ) -> Result<HardlinkChoice> {
+                Ok(HardlinkChoice::Abort)
+            }
+            fn ask_mkdir_confirmation(&mut self, _: &Path) -> Result<bool> {
+                Ok(true)
+            }
+            fn ask_index_confirmation(&mut self, _: &Path) -> Result<bool> {
+                Ok(true)
+            }
+            fn ask_villa_confirmation(
+                &mut self,
+                _: &PlannedVilla,
+            ) -> Result<bool> {
+                Ok(true)
+            }
+            fn ask_non_empty_dir_delete(
+                &mut self,
+                _: &ItemId,
+                _: &Path,
+                _: usize,
+            ) -> Result<NonEmptyDirChoice> {
+                Ok(NonEmptyDirChoice::Cancel)
+            }
+            fn ask_include_dir(
+                &mut self,
+                _: &[PathBuf],
+            ) -> Result<IncludeDirChoice> {
+                Ok(IncludeDirChoice::Cancel)
+            }
+        }
+        let mut prompt = CapturePrompt { seen: None };
+        let res = confirm_with_prompt(
+            FsPlan {
+                moves: vec![mv],
+                ..FsPlan::default()
+            },
+            vec![],
+            &[],
+            &opts,
+            None,
+            &mut prompt,
+        )
+        .unwrap();
+        assert!(res.is_none());
+        assert!(prompt.seen.unwrap().replaced_files.is_empty());
     }
 
     fn name(label: &str) -> TypedTag {
@@ -2678,6 +2865,9 @@ mod tests {
                     crossed: false,
                     index_dir: dir.path().to_path_buf(),
                     is_itemfile_restore: false,
+                    needs_rebind: false,
+                    replaced_notice: false,
+                    rebind_target: None,
                 }],
                 attrs: vec![super::super::fs_operate::FsAttr {
                     item: attr_skipped,

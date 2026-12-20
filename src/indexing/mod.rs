@@ -21,9 +21,8 @@ pub mod merge;
 pub mod scan;
 pub mod triage;
 
-pub use indexer::IndexProgress;
-pub use indexer::Indexer;
 pub use indexer::{DynamicRow, TagRow, TaggingResult};
+pub use indexer::{IndexProgress, IndexSummary, Indexer};
 
 crate::define_scan_entry! {
     path:  crate::tag::PathFn,

@@ -843,6 +843,7 @@ fn initialize_tables_creates_removed_files_with_typed_columns() {
             ("mtime".into(), "BIGINT".into()),
             ("is_dir".into(), "BOOLEAN".into()),
             ("removed_file_at".into(), "BIGINT".into()),
+            ("btime".into(), "BIGINT".into()),
         ]
     );
 }

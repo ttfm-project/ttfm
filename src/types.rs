@@ -1751,6 +1751,7 @@ pub enum SType {
     IsDir,
     Size,
     Mtime,
+    Btime,
     TypeFromExt,
     SizeStr,
     ModifiedStr,
@@ -1813,6 +1814,7 @@ impl SType {
             Self::IsDir => "is_dir",
             Self::Size => "size",
             Self::Mtime => "mtime",
+            Self::Btime => "btime",
             Self::TypeFromExt => "type_from_ext",
             Self::SizeStr => "size_str",
             Self::ModifiedStr => "modified_str",
@@ -1878,6 +1880,7 @@ impl std::str::FromStr for SType {
             "is_dir" => Ok(Self::IsDir),
             "size" => Ok(Self::Size),
             "mtime" => Ok(Self::Mtime),
+            "btime" => Ok(Self::Btime),
             "type_from_ext" => Ok(Self::TypeFromExt),
             "size_str" => Ok(Self::SizeStr),
             "modified_str" => Ok(Self::ModifiedStr),
@@ -1923,6 +1926,12 @@ impl std::str::FromStr for SType {
 #[cfg(test)]
 mod tests_types {
     use super::*;
+
+    #[test]
+    fn test_stype_btime_roundtrip() {
+        assert_eq!(SType::Btime.as_str(), "btime");
+        assert_eq!("btime".parse::<SType>().unwrap(), SType::Btime);
+    }
 
     #[test]
     fn test_stype_itemfile_roundtrip() {

@@ -503,6 +503,7 @@ pub(super) fn inject_path_scope(query: &str, dir: &Path) -> String {
 // サブモジュール
 // ──────────────────────────────────────────────
 
+pub mod atomic_save_identity;
 pub mod cache_paged_test;
 pub mod completion;
 pub mod identifier_test;

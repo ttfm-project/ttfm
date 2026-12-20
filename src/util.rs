@@ -382,7 +382,23 @@ pub fn parse_datetime(s: &str) -> Option<DateTimeRange> {
 pub struct SafeMetadata {
     len: i64,
     modified: i64,
+    btime: Option<i64>,
     is_dir: bool,
+}
+
+fn metadata_btime_nanos(m: &std::fs::Metadata) -> Option<i64> {
+    use std::time::UNIX_EPOCH;
+    // btime 非対応 FS・UNIX エポック以前・i64 範囲外は None として扱う
+    let d = m.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(d.as_nanos()).ok()
+}
+
+/// パスの作成時刻（UNIX エポック基準ナノ秒）を取得します。
+/// 取得不可または表現範囲外の場合は `None` を返します。
+pub fn file_btime(path: &std::path::Path) -> Option<i64> {
+    // 欠損・権限不可など取得できない場合は btime 不明 (None) として扱う
+    let meta = std::fs::metadata(path).ok()?;
+    metadata_btime_nanos(&meta)
 }
 
 impl SafeMetadata {
@@ -401,6 +417,7 @@ impl SafeMetadata {
         Self {
             len: m.len() as i64,
             modified: secs,
+            btime: metadata_btime_nanos(m),
             is_dir: m.is_dir(),
         }
     }
@@ -410,6 +427,7 @@ impl SafeMetadata {
         Self {
             len: crate::types::METADATA_ERROR,
             modified: crate::types::METADATA_ERROR,
+            btime: None,
             is_dir: false,
         }
     }
@@ -422,6 +440,11 @@ impl SafeMetadata {
     /// 更新日時（UNIXタイムスタンプ）を取得します。
     pub fn modified(&self) -> i64 {
         self.modified
+    }
+
+    /// 作成日時（UNIXエポック基準ナノ秒）を取得します。
+    pub fn btime(&self) -> Option<i64> {
+        self.btime
     }
 
     /// ディレクトリかどうかを判定します。
@@ -448,6 +471,37 @@ impl CustomExpr {
             "DISTINCT ON ($1) *",
             [sea_query::Expr::col(col).into()],
         )
+    }
+
+    /// DuckDB の `DISTINCT ON (col1, col2) *` 構文を構築します。
+    pub fn distinct_on_pair<I1, I2>(c1: I1, c2: I2) -> sea_query::SimpleExpr
+    where
+        I1: IntoIden + 'static,
+        I2: IntoIden + 'static,
+    {
+        sea_query::Expr::cust_with_exprs(
+            "DISTINCT ON ($1, $2) *",
+            [
+                sea_query::Expr::col(c1).into(),
+                sea_query::Expr::col(c2).into(),
+            ],
+        )
+    }
+
+    /// UUID 文字列の下位 64bit（inode 部）を切り出す式を返します。
+    /// `FileRef = Uuid::from_u64_pair(upper, lower)` は 36 文字標準形式で
+    /// 20 文字目以降が下位 64bit に対応する。
+    pub fn uuid_lower64<E>(expr: E) -> sea_query::SimpleExpr
+    where
+        E: Into<sea_query::SimpleExpr>,
+    {
+        use crate::db::{BiticalType, DuckDbFunc};
+        sea_query::Func::cust(DuckDbFunc::Substr)
+            .args([
+                expr.into().cast_as(BiticalType::String),
+                sea_query::Expr::val(20i64).into(),
+            ])
+            .into()
     }
 }
 
@@ -756,6 +810,37 @@ mod tests {
             parse_datetime("2013/1").unwrap().as_interval().unwrap();
         assert!(ym_start < ym_end);
         // 2013/1/1 00:00:00 〜 2013/1/31 23:59:59 のはず
+    }
+    #[test]
+    fn test_safe_metadata_btime_and_file_btime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let safe = SafeMetadata::new(&meta);
+        if meta.created().is_ok() {
+            assert!(safe.btime().is_some());
+            assert_eq!(safe.btime(), file_btime(&path));
+        } else {
+            assert_eq!(safe.btime(), None);
+        }
+        assert_eq!(SafeMetadata::recovered().btime(), None);
+        assert_eq!(file_btime(&dir.path().join("missing.txt")), None);
+    }
+
+    #[test]
+    fn test_safe_metadata_file_btime_distinguishes_recreation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recreate.txt");
+        std::fs::write(&path, "first").unwrap();
+        let Some(first) = file_btime(&path) else {
+            return;
+        };
+        std::fs::remove_file(&path).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::fs::write(&path, "second").unwrap();
+        let second = file_btime(&path).unwrap();
+        assert_ne!(first, second);
     }
 }
 

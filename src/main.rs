@@ -256,8 +256,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
                 let enabled = !cli.quiet && std::io::stderr().is_terminal();
                 let view = MultiStageProgressView::for_stderr(enabled);
-                let count = ttfm::indexing::Indexer::new(&store, &registry)
-                    .run(paths, Some(&|p| view.handle_progress(p)), *dry_run)?;
+                let summary = ttfm::indexing::Indexer::new(&store, &registry)
+                    .run_with_summary(
+                    paths,
+                    Some(&|p| view.handle_progress(p)),
+                    *dry_run,
+                )?;
 
                 if *dry_run {
                     view.finish_dry_run();
@@ -265,7 +269,22 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     view.finish();
                 }
 
-                safe_println!("Done! Successfully indexed {} files.", count);
+                safe_println!(
+                    "Done! Successfully indexed {} files.",
+                    summary.indexed
+                );
+                if summary.inherited_by_path > 0 {
+                    safe_println!(
+                        "Notice: {} item(s) inherited by matching path.",
+                        summary.inherited_by_path
+                    );
+                }
+                if summary.removed_tagged > 0 {
+                    safe_println!(
+                        "Notice: {} tagged item(s) moved to removed_files.",
+                        summary.removed_tagged
+                    );
+                }
             }
             Commands::Search {
                 query,
