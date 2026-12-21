@@ -187,6 +187,8 @@ pub enum LogicalRole {
     Basic,
     /// 専用 DB カラム（rank, origin 等）。宣言のみ。カラム定義は base_column_descriptors が管理。
     Fixed,
+    /// 外部 Itemfile ストレージに格納（例: itemdata:）。
+    Itemfile,
 }
 
 pub enum OrderSource {
@@ -532,6 +534,12 @@ pub trait Edit: Send + Sync {
             }
         }
     }
+    fn can_transfer(&self) -> bool {
+        matches!(
+            self.strategy(),
+            EditStrategy::Append | EditStrategy::Replace
+        )
+    }
     fn validate(&self, raw: &str, quoted: bool) -> Result<Label> {
         label_from_raw(raw, quoted)
     }
@@ -805,6 +813,11 @@ impl TagRegistry {
         self.functions.insert(name, arc);
     }
 
+    /// append-only 規律に従い、廃止された組み込み型の Sys id を欠番にする。
+    pub(crate) fn skip_builtin_offset(&mut self) {
+        self.next_builtin_offset += 1;
+    }
+
     /// `register()` で登録された組み込み関数の列挙順オフセット。
     /// `register_plugin()` 経由の登録には存在しない（Sys 区画対象外）。
     pub fn builtin_offset(&self, name: &str) -> Option<u32> {
@@ -885,7 +898,8 @@ impl TagRegistry {
         // --- クエリ専用関数 ---
         reg.register(DirectoryFn);
         reg.register(HashFn);
-        reg.register(ContentFn);
+        // 旧 ContentFn (offset 11) は append-only の固定 offset 維持のため欠番にする。
+        reg.skip_builtin_offset();
         reg.register(NameFn);
         reg.register(ItemIdFn);
         reg.register(ItemKindFn);
@@ -902,6 +916,11 @@ impl TagRegistry {
         reg.register(RemovedFileFn);
         reg.register(ItemfileFn);
         reg.register(FilelinkFn);
+        // offsets 28..=31 を末尾追加する。
+        reg.register(DefinitionFn);
+        reg.register(ItemfileTypeFn);
+        reg.register(ItemdataFn);
+        reg.register(QueryFn);
         reg
     }
 
@@ -1684,11 +1703,11 @@ impl Query for HashFn {
     }
 }
 
-// --- ContentFn ---
-pub(crate) struct ContentFn;
-impl TagFunction for ContentFn {
+// --- DefinitionFn ---
+pub(crate) struct DefinitionFn;
+impl TagFunction for DefinitionFn {
     fn name(&self) -> &str {
-        SType::Content.into()
+        SType::Definition.into()
     }
     fn query(&self) -> &dyn Query {
         self
@@ -1697,18 +1716,137 @@ impl TagFunction for ContentFn {
         Some(self)
     }
     fn default_rank(&self) -> Rank {
-        crate::rank::SystemRank::CONTENT
+        crate::rank::SystemRank::DEFINITION
     }
 }
-impl Edit for ContentFn {
+impl Edit for DefinitionFn {
     fn strategy(&self) -> EditStrategy {
         EditStrategy::ModifyInjection
     }
     fn inject(&self, item: &Item) -> Option<Label> {
-        Some(Label::other(Bitical::String(item.raw_repr())))
+        if item.origin() == Origin::File {
+            return None;
+        }
+        if matches!(infer_item_kind(item), ItemKind::Type | ItemKind::Tag) {
+            Some(Label::other(Bitical::String(item.raw_repr())))
+        } else {
+            None
+        }
     }
 }
-impl Query for ContentFn {
+impl Query for DefinitionFn {
+    fn logical_type(&self) -> LogicalType {
+        LogicalType::String
+    }
+}
+
+// --- ItemfileTypeFn ---
+pub(crate) struct ItemfileTypeFn;
+impl TagFunction for ItemfileTypeFn {
+    fn name(&self) -> &str {
+        SType::ItemfileType.into()
+    }
+    fn query(&self) -> &dyn Query {
+        self
+    }
+    fn edit(&self) -> Option<&dyn Edit> {
+        Some(self)
+    }
+    fn format_suggestions(&self) -> Vec<String> {
+        vec!["text".into(), "gztext".into(), "binary".into()]
+    }
+}
+impl Edit for ItemfileTypeFn {
+    fn strategy(&self) -> EditStrategy {
+        EditStrategy::Replace
+    }
+    fn can_untag(&self) -> bool {
+        false
+    }
+    fn can_transfer(&self) -> bool {
+        false
+    }
+    fn validate(&self, raw: &str, _quoted: bool) -> Result<Label> {
+        match raw {
+            "text" | "gztext" => Ok(Label::other(Bitical::String(raw.into()))),
+            "binary" => {
+                bail!(
+                    "cannot manually set 'itemfile_type:binary'; \
+                     only 'text' or 'gztext' is allowed"
+                )
+            }
+            _ => bail!(
+                "invalid itemfile_type {raw:?}; expected 'text' or 'gztext'"
+            ),
+        }
+    }
+}
+impl Query for ItemfileTypeFn {
+    fn logical_type(&self) -> LogicalType {
+        LogicalType::String
+    }
+}
+
+// --- ItemdataFn ---
+pub(crate) struct ItemdataFn;
+impl TagFunction for ItemdataFn {
+    fn name(&self) -> &str {
+        SType::Itemdata.into()
+    }
+    fn query(&self) -> &dyn Query {
+        self
+    }
+    fn edit(&self) -> Option<&dyn Edit> {
+        Some(self)
+    }
+    fn exclude_in_tags_table(&self) -> bool {
+        true
+    }
+}
+impl Edit for ItemdataFn {
+    fn strategy(&self) -> EditStrategy {
+        EditStrategy::Replace
+    }
+    fn can_transfer(&self) -> bool {
+        false
+    }
+    fn validate(&self, raw: &str, _quoted: bool) -> Result<Label> {
+        crate::itemdata::validate_itemdata_content(raw)?;
+        Ok(Label::other(Bitical::String(raw.to_string())))
+    }
+}
+impl Query for ItemdataFn {
+    fn logical_role(&self) -> LogicalRole {
+        LogicalRole::Itemfile
+    }
+    fn logical_type(&self) -> LogicalType {
+        LogicalType::String
+    }
+}
+
+// --- QueryFn ---
+pub(crate) struct QueryFn;
+impl TagFunction for QueryFn {
+    fn name(&self) -> &str {
+        SType::Query.into()
+    }
+    fn query(&self) -> &dyn Query {
+        self
+    }
+    fn edit(&self) -> Option<&dyn Edit> {
+        Some(self)
+    }
+}
+impl Edit for QueryFn {
+    fn strategy(&self) -> EditStrategy {
+        EditStrategy::ModifyInjection
+    }
+    fn inject(&self, item: &Item) -> Option<Label> {
+        item.get_tag_value(SType::Query.as_str())
+            .map(|q| Label::other(Bitical::String(q)))
+    }
+}
+impl Query for QueryFn {
     fn logical_type(&self) -> LogicalType {
         LogicalType::String
     }
@@ -2340,33 +2478,36 @@ impl TagFunction for ItemKindFn {
             .collect()
     }
 }
+pub(crate) fn infer_item_kind(item: &Item) -> ItemKind {
+    if matches!(item.item_kind, ItemKind::Type | ItemKind::Tag) {
+        return item.item_kind;
+    }
+    let from_type_tag = item.tags.entries.iter().find_map(|e| {
+        if e.typed_tag.tag_type() != TagType::Base(SType::Type) {
+            return None;
+        }
+        match e.typed_tag.as_str().as_str() {
+            "tag" => Some(ItemKind::Tag),
+            "type" => Some(ItemKind::Type),
+            _ => None,
+        }
+    });
+    from_type_tag.unwrap_or(match item.representative.tags.as_slice() {
+        [l] if l.tag_type() == TagType::Base(SType::TypedTag) => ItemKind::Tag,
+        [l] if l.tag_type() == TagType::Base(SType::Type) => ItemKind::Type,
+        _ => ItemKind::Item,
+    })
+}
+
 impl Edit for ItemKindFn {
     fn strategy(&self) -> EditStrategy {
         EditStrategy::ModifyInjection
     }
     fn inject(&self, item: &Item) -> Option<Label> {
-        let from_type_tag = item.tags.entries.iter().find_map(|e| {
-            if e.typed_tag.tag_type() != TagType::Base(SType::Type) {
-                return None;
-            }
-            match e.typed_tag.as_str().as_str() {
-                "tag" => Some(ItemKind::Tag),
-                "type" => Some(ItemKind::Type),
-                _ => None,
-            }
-        });
-        let kind = from_type_tag.unwrap_or(
-            match item.representative.tags.as_slice() {
-                [l] if l.tag_type() == TagType::Base(SType::TypedTag) => {
-                    ItemKind::Tag
-                }
-                [l] if l.tag_type() == TagType::Base(SType::Type) => {
-                    ItemKind::Type
-                }
-                _ => ItemKind::Note,
-            },
-        );
-        Some(Label::from(kind))
+        if item.origin() == Origin::File {
+            return None;
+        }
+        Some(Label::from(infer_item_kind(item)))
     }
 }
 impl Query for ItemKindFn {

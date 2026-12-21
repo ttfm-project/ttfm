@@ -329,6 +329,7 @@ impl<'a> ItemTriager<'a> {
     pub(crate) fn triage_itemfiles(
         &self,
         entries: Vec<(ItemId, std::path::PathBuf)>,
+        user_gztext_ids: &rustc_hash::FxHashSet<i64>,
     ) -> Result<Vec<TaggingResult>> {
         use path_slash::PathExt as _;
         let columns = self.registry.get_all_columns();
@@ -360,10 +361,53 @@ impl<'a> ItemTriager<'a> {
                 tag_type: crate::types::SType::Itemfile.as_str().to_string(),
                 value: Bitical::String(path.to_slash_lossy().to_string()),
             });
+            if !user_gztext_ids.contains(&id.as_i64()) {
+                let ft = match crate::itemdata::detect_itemfile_type(&path) {
+                    Ok(ft) => ft,
+                    Err(err) if is_not_found(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+                tr.tags.push(TagRow {
+                    item_id: id.as_i64(),
+                    tag_type: crate::types::SType::ItemfileType
+                        .as_str()
+                        .to_string(),
+                    value: Bitical::String(ft.as_str().to_string()),
+                });
+            }
             out.push(tr);
         }
         Ok(out)
     }
+}
+
+/// Loads `item_id`s that have a user-origin `itemfile_type:gztext` tag.
+pub(crate) fn load_user_gztext_item_ids(
+    store: &Store,
+) -> Result<rustc_hash::FxHashSet<i64>> {
+    use crate::db::{Col, Tbl};
+    use sea_query::{Expr, PostgresQueryBuilder, Query};
+
+    let ut_path = store.path_for_target(TargetTable::UserTags);
+    if !ut_path.exists() {
+        return Ok(Default::default());
+    }
+    let sql = Query::select()
+        .column(Col::ItemId)
+        .from_subquery(
+            crate::util::parquet_query(&ut_path.to_string_lossy()),
+            Tbl::UserTags,
+        )
+        .and_where(Expr::col(Col::Type).eq("itemfile_type"))
+        .and_where(Expr::col(Col::LabelStr).eq("gztext"))
+        .to_string(PostgresQueryBuilder);
+    let mut stmt = store.conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+    let mut ids = rustc_hash::FxHashSet::default();
+    for row in rows {
+        ids.insert(row?);
+    }
+    Ok(ids)
 }
 
 // ========================================================
@@ -785,7 +829,10 @@ mod tests {
         let registry = TagRegistry::with_standard();
         let triager = ItemTriager::new(&registry);
         let res = triager
-            .triage_itemfiles(vec![(ItemId::Stored(42), if_path.clone())])
+            .triage_itemfiles(
+                vec![(ItemId::Stored(42), if_path.clone())],
+                &Default::default(),
+            )
             .unwrap();
         assert_eq!(res.len(), 1);
         let r = &res[0];

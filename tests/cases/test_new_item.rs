@@ -19,7 +19,7 @@ use crate::cases::{find, one, path_q, run_tag, setup, tag, values};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use ttfm::edit::{create_note, ConflictPolicy, WriteOptions};
-use ttfm::types::{ItemId, ItemKind, Origin, SType, TagType};
+use ttfm::types::{ItemId, ItemKind, Origin};
 
 const NEW_NAME: &str = "_new_ttfm_item";
 
@@ -32,9 +32,8 @@ fn new_creates_an_empty_item_of_the_declared_kind() {
     ] {
         let resp = tag(&store, &registry, "new::", edit).unwrap();
         let item = one(&store, &registry, query);
-        assert_eq!(item.item_kind, ItemKind::Note);
+        assert_eq!(item.item_kind, ItemKind::Item);
         assert_eq!(values(&item, "name"), [name]);
-        assert_eq!(item.get_tag_value("content").unwrap_or_default(), "");
         assert_eq!((resp.new_items, resp.edited_items), (1, vec![item.id]));
     }
 
@@ -60,7 +59,7 @@ fn new_creates_an_empty_item_of_the_declared_kind() {
             (1, 1, 0)
         );
     }
-    assert_eq!(find(&store, &registry, "item_kind:note").len(), 2);
+    assert_eq!(find(&store, &registry, "item_kind:item").len(), 2);
 
     let year_ago = SystemTime::now() - Duration::from_secs(365 * 24 * 60 * 60);
     for (edit, query, file, dated) in [
@@ -109,7 +108,7 @@ fn what_cannot_be_created_is_rejected_and_changes_nothing() {
             "{target} {edit}"
         );
     }
-    let created = "project:B | item_kind:note | itemfile:*";
+    let created = "project:B | item_kind:item | itemfile:*";
     assert!(find(&store, &registry, created).is_empty());
     assert!(!root.join("x.md").exists());
     assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"a.txt");
@@ -122,35 +121,33 @@ fn path_turns_a_note_into_a_file_with_a_new_id() {
     std::fs::write(root.join("repo/.gitignore"), "*.log").unwrap();
     let tag = |q: &str, e: &str| tag(&store, &registry, q, e);
     let path = |file: &str| format!("path:{}", root.join(file).display());
-    let note =
-        ItemId::Stored(create_note(&store, &registry, "line1\nline2").unwrap());
-    tag(&format!("item_id:{note}"), "project:A rank:7").unwrap();
+    tag("new::", "project:A rank:7").unwrap();
+    let note = one(&store, &registry, "project:A").id;
 
     let ignored = format!("{} memo:x", path("repo/x.log"));
     assert!(tag("project:A", &ignored).is_err());
     assert!(tag("project:A", &path("a.txt")).is_err());
     let item = one(&store, &registry, "project:A");
-    assert_eq!((item.id, item.item_kind), (note, ItemKind::Note));
+    assert_eq!((item.id, item.item_kind), (note, ItemKind::Item));
     assert!(values(&item, "memo").is_empty());
 
     let edit = format!("{} status:new", path("memo.md"));
     let resp = tag("project:A", &edit).unwrap();
     let item = one(&store, &registry, &path("memo.md"));
     assert_eq!(item.raw_repr(), "memo.md");
-    assert_eq!(
-        std::fs::read(root.join("memo.md")).unwrap(),
-        b"line1\nline2"
-    );
+    assert_ne!(item.id, note);
     assert_eq!(resp.renumbered, [(note, item.id)]);
+    assert!(find(&store, &registry, "item_kind:item").is_empty());
+    assert_eq!(std::fs::read(root.join("memo.md")).unwrap(), b"");
     assert_eq!((item.origin(), item.rank), (Origin::File, 7));
     assert_eq!(values(&item, "project"), ["A"]);
     assert_eq!(values(&item, "status"), ["new"]);
-    assert!(find(&store, &registry, "item_kind:note").is_empty());
 
-    create_note(&store, &registry, "body").unwrap();
+    let n2 = ItemId::Stored(create_note(&store, &registry, "body").unwrap());
     let serial = WriteOptions::noconfirm().on_conflict(ConflictPolicy::Serial);
     let edit = path("a.txt");
-    run_tag(&store, &registry, "item_kind:note", &edit, serial).unwrap();
+    run_tag(&store, &registry, &format!("item_id:{n2}"), &edit, serial)
+        .unwrap();
     assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"a.txt");
     assert_eq!(std::fs::read(root.join("a_1.txt")).unwrap(), b"body");
 }
@@ -160,20 +157,32 @@ fn a_note_is_named_by_its_user_or_else_automatically() {
     let (store, registry, _d, root) = setup(&["a.txt"]);
     let tag = |q: &str, e: &str| tag(&store, &registry, q, e).unwrap();
     create_note(&store, &registry, "body").unwrap();
-    let unnamed = one(&store, &registry, "item_kind:note");
-    assert!(unnamed
-        .tags
-        .entries
-        .iter()
-        .all(|e| e.typed_tag.tag_type() != TagType::Base(SType::Name)));
+    let unnamed = one(&store, &registry, "itemfile_type:text");
+    assert_eq!(unnamed.raw_repr(), NEW_NAME);
 
     let id = one(&store, &registry, "filename:a.txt").id.to_string();
     tag("item_id:", "memo:saved");
-    let names: Vec<String> = find(&store, &registry, "memo:saved")
+    let saved_items = find(&store, &registry, "memo:saved");
+    assert!(saved_items
         .iter()
-        .flat_map(|i| values(i, "name"))
+        .all(|i| values(i, "itemfile_type") == ["gztext"]));
+    let bodies: Vec<String> = saved_items
+        .iter()
+        .map(|i| {
+            let ip = PathBuf::from(i.get_tag_value("itemfile").unwrap());
+            ttfm::itemdata::read_itemdata(
+                &ip,
+                true,
+                ttfm::itemdata::MAX_ITEMDATA_BYTES,
+            )
+            .unwrap()
+        })
         .collect();
-    assert!(names.contains(&id), "{names:?}");
+    assert_eq!(saved_items.len(), 1, "{bodies:?}");
+    assert!(
+        bodies[0].contains(&format!(":{id} (1 items)")),
+        "{bodies:?}"
+    );
 
     tag("new::", "project:A");
     tag("new::", "name:plan project:B");
@@ -184,7 +193,7 @@ fn a_note_is_named_by_its_user_or_else_automatically() {
     tag("project:E", "name:foo");
     let saved = one(&store, &registry, "project:E").id.as_i64();
     let sql = "SELECT string_agg(label_str, ',') FROM _oneview \
-               WHERE type = 'name' AND item_id = ?";
+               WHERE type = 'name' AND origin = 'user' AND item_id = ?";
     let names: String =
         store.conn.query_row(sql, [saved], |r| r.get(0)).unwrap();
     assert_eq!(names, "foo");
@@ -193,7 +202,7 @@ fn a_note_is_named_by_its_user_or_else_automatically() {
         ("project:A", "a.md", "a.md"),
         ("project:B", "b.md", "plan"),
         ("project:C", "c.md", "later"),
-        ("project:D", "d.md", "d.md"),
+        ("project:D", "d.txt.gz", "d.txt.gz"),
     ] {
         tag(query, &format!("path:{}", root.join(file).display()));
         assert_eq!(one(&store, &registry, query).raw_repr(), name, "{query}");

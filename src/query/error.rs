@@ -950,6 +950,8 @@ pub const ARITHMETIC_STRING_UNSUPPORTED: &str =
     "Unsupported arithmetic operation for String (only '+' and '*' are allowed)";
 pub const ARITHMETIC_MIXED_TYPES: &str =
     "Arithmetic between String and non-String is not allowed";
+pub const COMPARISON_MIXED_TYPES: &str =
+    "Comparison between String and non-String is not allowed";
 pub const AGGREGATION_STRING_UNSUPPORTED: &str =
     "Unsupported aggregation for String type";
 
@@ -962,6 +964,13 @@ pub fn unsupported_mixed_type_arithmetic(
     right: &str,
 ) -> anyhow::Error {
     anyhow::anyhow!("{}: {} and {}", ARITHMETIC_MIXED_TYPES, left, right)
+}
+
+pub fn unsupported_mixed_type_comparison(
+    left: &str,
+    right: &str,
+) -> anyhow::Error {
+    anyhow::anyhow!("{}: {} and {}", COMPARISON_MIXED_TYPES, left, right)
 }
 
 pub fn unsupported_string_aggregation(op: &str) -> anyhow::Error {

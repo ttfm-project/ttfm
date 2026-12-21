@@ -101,9 +101,9 @@ fn tagged_files() -> (Store, &'static TagRegistry) {
             ("filename:at01.txt", "year:10 proj:M random:a"),
             ("filename:at02.txt", "year:9 proj:B random:c"),
             ("type:priority", "strategy:replace"),
-            ("count(extension:md)", ""),
-            ("count(extension:txt)", ""),
-            ("count(extension:rs)", ""),
+            ("new::", "name:2 score:2"),
+            ("new::", "name:10 score:10"),
+            ("new::", "name:20 score:20"),
         ] {
             tag(&store, &registry, query, edit);
         }
@@ -1012,12 +1012,12 @@ fn user_types_order_numbers_by_size_and_several_labels_by_the_first_one() {
 #[test]
 fn notes_are_ordered_by_their_value_and_kind() {
     let (store, registry) = tagged_files();
-    let q = "item_kind:note";
+    let q = "item_kind:item";
     let (asc, desc) = (["2", "10", "20"], ["20", "10", "2"]);
-    assert_order(&store, registry, q, Order::asc("value"), &asc);
-    assert_order(&store, registry, q, Order::desc("value"), &desc);
+    assert_order(&store, registry, q, Order::asc("score"), &asc);
+    assert_order(&store, registry, q, Order::desc("score"), &desc);
 
-    let q = "extension:md | item_kind:note";
+    let q = "extension:md | item_kind:item";
     for (order, files) in [
         (Order::asc("item_kind"), 0..2),
         (Order::desc("item_kind"), 3..5),

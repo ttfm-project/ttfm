@@ -34,17 +34,12 @@ pub(super) fn is_transferable(
     registry: &TagRegistry,
     tag_type: &TagType,
 ) -> bool {
-    registry.edit_of(tag_type).is_ok_and(|e| {
-        matches!(e.strategy(), EditStrategy::Append | EditStrategy::Replace)
-    })
+    registry.edit_of(tag_type).is_ok_and(|e| e.can_transfer())
 }
 
-pub(super) fn is_automatic_name(item: &Item, tag: &TypedTag) -> bool {
-    let value = tag.as_str();
-    let content = item.get_tag_value("content").unwrap_or_default();
+pub(super) fn is_automatic_name(tag: &TypedTag) -> bool {
     tag.tag_type() == TagType::Base(SType::Name)
-        && (value == PROVISIONAL_NAME
-            || content.split(" &: ").next() == Some(value.as_str()))
+        && tag.as_str() == PROVISIONAL_NAME
 }
 
 pub(super) fn carried_tags<'a>(
@@ -55,7 +50,7 @@ pub(super) fn carried_tags<'a>(
         let tag_type = t.tag_type();
         let is_kept = !matches!(tag_type, TagType::Base(_))
             || is_transferable(registry, &tag_type);
-        is_kept && !is_automatic_name(item, t)
+        is_kept && !is_automatic_name(t)
     })
 }
 
@@ -65,6 +60,7 @@ fn append_actions(id: &ItemId, item: &Item, tag: TypedTag) -> Vec<WriteAction> {
     }
     vec![WriteAction::Add {
         item: id.clone(),
+        kind: item.item_kind,
         tags: vec![TagOp::Append(tag)],
     }]
 }
@@ -76,6 +72,19 @@ impl Directive {
         id: &ItemId,
         item: &Item,
     ) -> Result<Vec<WriteAction>> {
+        let target_type = match &self {
+            Directive::Tag(tag, _) | Directive::DeleteTag(tag) => {
+                tag.tag_type()
+            }
+            Directive::DeleteType(tag_type) => tag_type.clone(),
+        };
+        if super::fs_operate::is_itemfile_edit_type(&target_type) {
+            bail!(
+                "tag type '{}' requires fs_operate, not modify \
+                 (plan contract violation)",
+                target_type
+            );
+        }
         match self {
             Directive::Tag(tag, strategy) => {
                 match effective_strategy(item, &tag.tag_type(), strategy) {
@@ -83,10 +92,12 @@ impl Directive {
                     EditStrategy::Replace => vec![
                         WriteAction::Delete {
                             item: id.clone(),
+                            kind: item.item_kind,
                             tags: vec![DeleteTarget::Type(tag.tag_type())],
                         },
                         WriteAction::Add {
                             item: id.clone(),
+                            kind: item.item_kind,
                             tags: vec![TagOp::Replace(tag)],
                         },
                     ],
@@ -110,6 +121,7 @@ impl Directive {
                     || user_tags(item).any(|t| t.tag_type() == tag_type))
                 .then(|| WriteAction::Delete {
                     item: id.clone(),
+                    kind: item.item_kind,
                     tags: vec![DeleteTarget::Type(tag_type)],
                 })
                 .into_iter()
@@ -120,6 +132,7 @@ impl Directive {
                     return matches_item_id(id, &tag.label)
                         .then(|| WriteAction::Delete {
                             item: id.clone(),
+                            kind: item.item_kind,
                             tags: vec![DeleteTarget::Type(TagType::Base(
                                 SType::ItemId,
                             ))],
@@ -132,6 +145,7 @@ impl Directive {
                     .any(|t| *t == tag)
                     .then(|| WriteAction::Delete {
                         item: id.clone(),
+                        kind: item.item_kind,
                         tags: vec![DeleteTarget::Tag(tag)],
                     })
                     .into_iter()
@@ -356,6 +370,9 @@ fn check_untag_allowed(
 // name が無い場合に representative または item_kind から name タグを out に補完する。
 // existing は既存タグ（directives 適用済み）、out は注入先（registry ラベルが既にある）。
 fn inject_name(item: &Item, existing: &[TypedTag], out: &mut Vec<TypedTag>) {
+    if item.origin() == Origin::File {
+        return;
+    }
     if existing
         .iter()
         .chain(out.iter())
@@ -377,7 +394,7 @@ fn inject_name(item: &Item, existing: &[TypedTag], out: &mut Vec<TypedTag>) {
 }
 
 // Volatile 登録時に item から注入するタグ群。
-// ModifyInjection 戦略のタグ（content / item_kind）と name 補完をまとめて返す。
+// ModifyInjection 戦略のタグ（definition / item_kind / query）と name 補完をまとめて返す。
 fn injection_labels(
     item: &Item,
     current_tags: &[TypedTag],
@@ -385,6 +402,11 @@ fn injection_labels(
 ) -> Vec<TypedTag> {
     let mut tags: Vec<TypedTag> = registry
         .iter_arcs()
+        .filter(|f| {
+            !current_tags
+                .iter()
+                .any(|t| t.tag_type().as_str() == f.name())
+        })
         .filter_map(|f| {
             let e = f.edit()?;
             matches!(e.strategy(), EditStrategy::ModifyInjection)
@@ -441,22 +463,37 @@ fn fold_volatile(
     actions: Vec<WriteAction>,
     registry: &TagRegistry,
 ) -> Vec<WriteAction> {
-    let mut ops: Vec<TagOp> =
-        item.tags.iter_typed_tags().map(TagOp::Append).collect();
+    let mut ops: Vec<TagOp> = if item.origin() == Origin::File {
+        Vec::new()
+    } else {
+        item.tags
+            .entries
+            .iter()
+            .filter(|e| {
+                !(e.origin == Origin::Builtin
+                    && e.typed_tag.tag_type().as_str() == "item")
+            })
+            .map(|e| TagOp::Append(e.typed_tag.clone()))
+            .collect()
+    };
     actions
         .into_iter()
         .flat_map(TagDelta::flatten)
         .for_each(|d| d.apply(&mut ops));
     let tags: Vec<TypedTag> = ops.iter().map(|op| op.tag().clone()).collect();
-    if item.origin() != Origin::File {
-        ops.extend(
-            injection_labels(item, &tags, registry)
-                .into_iter()
-                .map(TagOp::Append),
-        );
-    }
+    ops.extend(
+        injection_labels(item, &tags, registry)
+            .into_iter()
+            .map(TagOp::Append),
+    );
+    let kind = ops
+        .iter()
+        .find(|op| op.tag().tag_type() == TagType::Base(SType::ItemKind))
+        .and_then(|op| op.tag().as_str().parse::<crate::types::ItemKind>().ok())
+        .unwrap_or(item.item_kind);
     vec![WriteAction::Add {
         item: item.id.clone(),
+        kind,
         tags: ops,
     }]
 }
@@ -558,12 +595,7 @@ mod tests {
     fn tags_of_an_uneditable_plugin_type_are_carried_to_the_file() {
         let mut registry = registry();
         registry.register(ReadOnlyPluginTag);
-        let tags = [
-            ("item_kind", "note"),
-            ("content", "body"),
-            ("genre", "jazz"),
-            ("project", "A"),
-        ];
+        let tags = [("item_kind", "item"), ("genre", "jazz"), ("project", "A")];
         let item =
             make_item(0, tags.map(|(t, v)| TypedTag::new(t, v)).to_vec());
         let carried: Vec<String> =
@@ -572,23 +604,11 @@ mod tests {
     }
 
     #[test]
-    fn a_name_taken_from_the_content_is_automatic() {
-        let is_automatic = |name: &str, content: &str| {
-            let name = TypedTag::new(SType::Name, name);
-            is_automatic_name(
-                &make_item(
-                    0,
-                    vec![TypedTag::new(SType::Content, content), name.clone()],
-                ),
-                &name,
-            )
-        };
-        assert!(
-            is_automatic("1", "1")
-                && is_automatic("A", "A &: 2")
-                && is_automatic(PROVISIONAL_NAME, "")
-        );
-        assert!(!is_automatic("plan", "1") && !is_automatic("plan", ""));
+    fn only_the_provisional_name_is_automatic() {
+        let is_automatic =
+            |name: &str| is_automatic_name(&TypedTag::new(SType::Name, name));
+        assert!(is_automatic(PROVISIONAL_NAME));
+        assert!(!is_automatic("plan") && !is_automatic("1"));
     }
 
     fn eq(q: &str, qt: QueryType) -> EditQuery {
@@ -1029,7 +1049,7 @@ mod tests {
         let tags = add_tags(&actions);
         assert!(
             has_tag(tags, |l| l.tag_type() == TagType::Base(SType::Name)
-                && l.as_str() == "note"),
+                && l.as_str() == "item"),
             "name must fall back to item_kind when representative is empty"
         );
     }
@@ -1049,7 +1069,7 @@ mod tests {
             == TagType::Base(SType::Rank)
             && l.label.as_i64() == 5));
         assert!(has_tag(tags, |l| l.tag_type()
-            == TagType::Base(SType::Content)
+            == TagType::Base(SType::Definition)
             && l.as_str() == "project:A"));
         assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
@@ -1115,7 +1135,7 @@ mod tests {
         .unwrap();
         let tags = add_tags(&actions);
         assert!(has_tag(tags, |l| l.tag_type()
-            == TagType::Base(SType::Content)
+            == TagType::Base(SType::Definition)
             && l.as_str() == "project:A"));
         assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
@@ -1134,7 +1154,7 @@ mod tests {
         .unwrap();
         let tags = add_tags(&actions);
         assert!(has_tag(tags, |l| l.tag_type()
-            == TagType::Base(SType::Content)
+            == TagType::Base(SType::Definition)
             && l.as_str() == "project"));
         assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
@@ -1142,7 +1162,7 @@ mod tests {
     }
 
     #[test]
-    fn modify_volatile_other_projection_single_add_note() {
+    fn modify_volatile_other_projection_single_add_item() {
         let item = make_volatile_item(SType::Parentdir, "/home/aki/projects");
         let actions = modify_query(
             &item,
@@ -1153,11 +1173,8 @@ mod tests {
         .unwrap();
         let tags = add_tags(&actions);
         assert!(has_tag(tags, |l| l.tag_type()
-            == TagType::Base(SType::Content)
-            && l.as_str() == "/home/aki/projects"));
-        assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
-            && l.as_str() == "note"));
+            && l.as_str() == "item"));
     }
 
     #[test]
@@ -1200,7 +1217,7 @@ mod tests {
             modify_query(&item, None, QueryType::Tag, &registry()).unwrap();
         let tags = add_tags(&actions);
         assert!(has_tag(tags, |l| l.tag_type()
-            == TagType::Base(SType::Content)
+            == TagType::Base(SType::Definition)
             && l.as_str() == "project:A"));
         assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
@@ -1243,10 +1260,7 @@ mod tests {
         let tags = add_tags(&actions);
         assert!(has_tag(tags, |l| l.tag_type()
             == TagType::Base(SType::ItemKind)
-            && l.as_str() == "note"));
-        assert!(has_tag(tags, |l| l.tag_type()
-            == TagType::Base(SType::Content)
-            && l.as_str() == "project:A &: status:done"));
+            && l.as_str() == "item"));
     }
 
     // bitical_type: 移行後、type: タグはもうリネームされず素通りする。
@@ -1342,7 +1356,8 @@ mod tests {
         let item = Item {
             id: ItemId::Stored(10),
             item_kind: ItemKind::Type,
-            representative: vec![TypedTag::new(SType::Content, "score")].into(),
+            representative: vec![TypedTag::new(SType::Definition, "score")]
+                .into(),
             rank: 0,
             intrinsic: crate::types::Intrinsic::default(),
             tags: Tags::new(),
@@ -1383,5 +1398,136 @@ mod tests {
         let miss = modify(&make_item(fid + 1), &nodes, QueryType::Untag, &reg)
             .unwrap();
         assert!(miss.is_empty());
+    }
+
+    #[test]
+    fn modify_result_snapshot_injects_query_only() {
+        let reg = registry();
+        let mut tags = Tags::new();
+        tags.push(
+            TypedTag::new(SType::Query, "count(extension:txt)"),
+            Origin::Builtin,
+        );
+        tags.push(
+            TypedTag::new(SType::Value, Bitical::Integer(2)),
+            Origin::Builtin,
+        );
+        tags.push(TypedTag::new("item", "foo#1"), Origin::Builtin);
+        tags.push(TypedTag::new(SType::Name, "2"), Origin::Builtin);
+        let item = Item {
+            id: ItemId::Settling(Origin::File, 0),
+            item_kind: ItemKind::File,
+            representative: vec![TypedTag::new(SType::Name, "2")].into(),
+            rank: 0,
+            intrinsic: crate::types::Intrinsic::default(),
+            tags,
+            item_count: None,
+        };
+        let actions = modify_query(
+            &item,
+            Some(&eq("rank:5", QueryType::Tag)),
+            QueryType::Tag,
+            &reg,
+        )
+        .unwrap();
+        assert_eq!(actions.len(), 1);
+        let WriteAction::Add {
+            item: id,
+            kind,
+            tags,
+        } = &actions[0]
+        else {
+            panic!("expected WriteAction::Add");
+        };
+        assert_eq!(*id, ItemId::Settling(Origin::File, 0));
+        assert_eq!(*kind, ItemKind::File);
+        assert!(has_tag(tags, |l| l.tag_type()
+            == TagType::Base(SType::Rank)
+            && l.as_str() == "5"));
+        assert!(has_tag(tags, |l| l.tag_type()
+            == TagType::Base(SType::Query)
+            && l.as_str() == "count(extension:txt)"));
+        for forbidden in ["item", "value", "name", "item_kind", "definition"] {
+            assert!(
+                !has_tag(tags, |l| l.tag_type().as_str() == forbidden),
+                "snapshot action must not contain '{forbidden}'"
+            );
+        }
+    }
+
+    #[test]
+    fn modify_rejects_user_query_tag_as_modify_injection() {
+        let reg = registry();
+        let item = make_item(1, vec![]);
+        let err = modify_query(
+            &item,
+            Some(&eq("query:foo", QueryType::Tag)),
+            QueryType::Tag,
+            &reg,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("query")
+                || err.to_string().contains("cannot be set"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn modify_rejects_itemdata_and_itemfile_type_as_plan_contract_violation() {
+        let reg = registry();
+        let item = make_item(1, vec![]);
+        for (q, qt) in [
+            ("itemdata:\"hello\"", QueryType::Tag),
+            ("itemdata:", QueryType::Untag),
+            ("itemfile_type:gztext", QueryType::Tag),
+        ] {
+            let err =
+                modify_query(&item, Some(&eq(q, qt)), qt, &reg).unwrap_err();
+            assert!(
+                err.to_string().contains("requires fs_operate"),
+                "unexpected error for {q}: {err}"
+            );
+        }
+        let err = modify(
+            &item,
+            &[ResolvedNode {
+                tag_type: TagType::Base(SType::ItemfileType),
+                label: None,
+                strategy: EditStrategy::Replace,
+            }],
+            QueryType::Untag,
+            &reg,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot be removed")
+                || err.to_string().contains("has no removal")
+                || err.to_string().contains("requires fs_operate"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fold_volatile_drops_builtin_item_projection_tag() {
+        let reg = TagRegistry::with_standard();
+        let mut item = Item::new_empty(ItemId::Volatile(0), ItemKind::Type);
+        item.representative = vec![TypedTag::new(SType::Type, "size")].into();
+        item.tags
+            .push(TypedTag::new("item", "a.txt#File(1)"), Origin::Builtin);
+        item.tags.push(TypedTag::new("memo", "keep"), Origin::User);
+        let actions = fold_volatile(&item, vec![], &reg);
+        assert_eq!(actions.len(), 1);
+        let WriteAction::Add { tags, .. } = &actions[0] else {
+            panic!("expected Add");
+        };
+        assert!(
+            tags.iter().all(|op| op.tag().tag_type().as_str() != "item"),
+            "builtin item tag must not be persisted: {tags:?}"
+        );
+        assert!(
+            tags.iter().any(|op| op.tag().tag_type().as_str() == "memo"),
+            "user tag must be preserved: {tags:?}"
+        );
     }
 }

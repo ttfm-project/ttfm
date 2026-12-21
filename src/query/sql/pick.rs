@@ -753,5 +753,9 @@ fn build_tag_value_eav_row_expr(
         }
         StorageMapping::Fixed(col) => Expr::col(*col).into(),
         StorageMapping::Composite => Expr::val(None::<f64>).into(),
+        StorageMapping::Itemfile => unreachable!(
+            "StorageMapping::Itemfile must be handled by Fetcher, \
+             not SQL builders"
+        ),
     }
 }

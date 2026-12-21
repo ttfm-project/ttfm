@@ -565,6 +565,8 @@ fn refresh_after_edit_with_fallback<W: Write, E: Write>(
         order: order.clone(),
         seed,
         short: false,
+        strict_external: false,
+        attach_external: false,
     };
     let search_res = {
         let mut sink = ColorWarningSink {
@@ -710,6 +712,8 @@ fn execute_search_and_render<W: Write, E: Write>(
         order: order.clone(),
         seed,
         short: false,
+        strict_external: false,
+        attach_external: false,
     };
     let mut sink = ColorWarningSink { writer: err_out };
     let resp = search(store, registry, query, opts, &mut sink).map_err(

@@ -41,6 +41,7 @@ pub enum TargetTable {
     BaseTags,
     TagsByLocation,
     ItemReferences,
+    Definitions,
     SystemTags,
     UserTags,
     DataTypes,
@@ -170,6 +171,10 @@ impl Store {
         self.home_dir().join("ttfm.toml")
     }
 
+    pub fn try_load_db_info(&self) -> Result<Option<crate::itemfile::DbInfo>> {
+        crate::itemfile::load_db_info(&self.db_dir)
+    }
+
     pub fn db_info(&self) -> Result<crate::itemfile::DbInfo> {
         crate::itemfile::ensure_db_info(&self.db_dir)
     }
@@ -254,30 +259,28 @@ impl Store {
         use sea_query::{Expr, JoinType, PostgresQueryBuilder, Query};
         use std::str::FromStr;
 
-        let ir_path = self.path_for_target(TargetTable::ItemReferences);
+        let def_path = self.path_for_target(TargetTable::Definitions);
         let ut_path = self.path_for_target(TargetTable::UserTags);
-        if !ir_path.exists() || !ut_path.exists() {
+        if !def_path.exists() || !ut_path.exists() {
             return Ok(crate::tag::TypeRegistry::default());
         }
 
-        let ir_sub = util::parquet_query(&ir_path.to_string_lossy());
+        let def_sub = util::parquet_query(&def_path.to_string_lossy());
         let ut_sub = util::parquet_query(&ut_path.to_string_lossy());
 
         let query = Query::select()
-            .column((Tbl::ItemReferences, Col::Content))
+            .column((Tbl::Definitions, Col::Definition))
             .column((Tbl::UserTags, Col::Type))
             .column((Tbl::UserTags, Col::LabelStr))
-            .from_subquery(ir_sub, Tbl::ItemReferences)
+            .from_subquery(def_sub, Tbl::Definitions)
             .join_subquery(
                 JoinType::InnerJoin,
                 ut_sub,
                 Tbl::UserTags,
-                Expr::col((Tbl::ItemReferences, Col::ItemId))
+                Expr::col((Tbl::Definitions, Col::ItemId))
                     .equals((Tbl::UserTags, Col::ItemId)),
             )
-            .and_where(
-                Expr::col((Tbl::ItemReferences, Col::ItemKind)).eq("type"),
-            )
+            .and_where(Expr::col((Tbl::Definitions, Col::ItemKind)).eq("type"))
             .to_string(PostgresQueryBuilder);
 
         let mut stmt = self.conn.prepare(&query)?;
@@ -373,6 +376,7 @@ pub enum Tbl {
     BaseTags,
     TagsByLocation,
     ItemReferences,
+    Definitions,
     SystemTags,
     UserTags,
     DataTypes,
@@ -723,14 +727,12 @@ impl Col {
         <Self as std::str::FromStr>::from_str(s).ok()
     }
 
-    pub fn item_references_columns() -> [Self; 5] {
-        [
-            Self::ItemId,
-            Self::Rank,
-            Self::Name,
-            Self::ItemKind,
-            Self::Content,
-        ]
+    pub fn item_references_columns() -> [Self; 3] {
+        [Self::ItemId, Self::Rank, Self::ItemKind]
+    }
+
+    pub fn definitions_columns() -> [Self; 4] {
+        [Self::ItemId, Self::Rank, Self::ItemKind, Self::Definition]
     }
 
     pub fn tag_value_columns() -> Vec<Self> {
@@ -858,6 +860,13 @@ impl Schema {
             }
             TargetTable::ItemReferences => {
                 for col in Col::item_references_columns() {
+                    let mut def = SeaColumnDef::new(col);
+                    BiticalType::from_col(col).prepare_column(&mut def);
+                    create.col(&mut def);
+                }
+            }
+            TargetTable::Definitions => {
+                for col in Col::definitions_columns() {
                     let mut def = SeaColumnDef::new(col);
                     BiticalType::from_col(col).prepare_column(&mut def);
                     create.col(&mut def);
@@ -1496,5 +1505,23 @@ mod tests {
         store.clear().unwrap();
         let info2 = store.db_info().unwrap();
         assert_ne!(info2.db_created_hash, info1.db_created_hash);
+    }
+
+    #[test]
+    fn test_try_load_db_info_is_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("db");
+        let store = Store::open(&db_dir).unwrap();
+        let info_path = db_dir.join(crate::itemfile::INFO_FILE_NAME);
+        if info_path.exists() {
+            std::fs::remove_file(&info_path).unwrap();
+        }
+        assert!(!info_path.exists());
+        assert_eq!(store.try_load_db_info().unwrap(), None);
+        assert!(!info_path.exists());
+
+        let created = store.db_info().unwrap();
+        assert!(info_path.exists());
+        assert_eq!(store.try_load_db_info().unwrap(), Some(created));
     }
 }

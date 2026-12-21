@@ -3162,6 +3162,7 @@ dependencies = [
  "duckdb",
  "file-id",
  "filetime",
+ "flate2",
  "fs4",
  "glob",
  "ignore",

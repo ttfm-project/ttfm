@@ -17,16 +17,16 @@ TTFMではItemの参照を保持する。
   - 原則として `file_id`（InodeおよびDevice ID）と、取得可能な環境では作成時刻(`btime`)によって同一性が追跡される。
     - ただし同一パス上のinodeが置き換わった場合(旧inodeが消失+`is_dir`一致+新旧が1対1)は、同一とみなす。
 - **Item Reference**: ファイル以外の対象を示す参照。
-    - **ItemKinds** (登録可能な種): `tag` / `type` / `note`
+    - **ItemKinds** (登録可能な種): `tag` / `type` / `item`
         `tag`: `Type:Label` 形式のTypedTagそのもの
         `type` : TypedTagのType
-        `note`: (noteはユーザーがDBに格納可能なメモ)
+        `item`: 実ファイル参照を持たない汎用アイテム
         - なお `label`（型を伴わない裸のラベル値）は独自 identity を持たないため**登録対象としない**（常に tag 行から導出される Volatile）。
 
 ## 3. 永続化状態 (Stored / Volatile)
 Item は永続化の有無によって区別される。
 
-- **Stored Item**: DB に永続化済みの Item。`item_references`（File Reference 経由なら `file_references`）に行を持ち、**正式な item_id** が採番されている。index 済みファイルや、明示的に登録された type/tag/note 定義がこれにあたる。
+- **Stored Item**: DB に永続化済みの Item。`item_references` / `definitions`（File Reference 経由なら `file_references`）に行を持ち、**正式な item_id** が採番されている。index済みファイル、明示的に登録された type/tag 定義、および `item` がこれにあたる。
 - **Volatile Item**: まだ DB に永続化されていない Item。正式な item_id を持たない。検索結果には現れるが永続化されていないもの
 
 TTFM は Itemが Volatile かどうかを、検索結果から判定せず、登録されたItemは結果的に Stored Itemになる。

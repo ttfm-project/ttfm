@@ -37,6 +37,7 @@ fs4 = "1.1"
 filetime = "0.2.27"
 reedline = { version = "0.47.0", default-features = false }
 crossterm = "0.29"
+flate2 = "1.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

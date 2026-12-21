@@ -160,7 +160,7 @@ fn new_gathers_tags_and_links_into_new_items() {
 
     let groups = "path:*/files/*/*.txt";
     copy(&store, &registry, groups, "path:", "new{2}::").unwrap();
-    assert_eq!(links("item_kind:note"), [1, 2]);
+    assert_eq!(links("item_kind:item"), [1, 2]);
 
     let index = root.join("index.md");
     let to = format!("new::{}", index.display());
@@ -168,7 +168,7 @@ fn new_gathers_tags_and_links_into_new_items() {
     assert_eq!(links(&path_q(&index)), [3]);
 
     copy(&store, &registry, "extension:txt", "*: - name:", "new::").unwrap();
-    let note = one(&store, &registry, "item_kind:note & project:A");
+    let note = one(&store, &registry, "item_kind:item & project:A");
     assert_eq!(note.raw_repr(), "_new_ttfm_item");
     assert_eq!(values(&note, "project"), ["A", "B"]);
     assert_eq!(values(&note, "filelink").len(), 3);
@@ -254,7 +254,19 @@ fn tags_of_a_saved_result_are_copied_except_its_automatic_name() {
     tag(&store, &registry, "project: &: size:", "memo:nest").unwrap();
     tag(&store, &registry, "new::", "memo:new").unwrap();
     create_note(&store, &registry, "body").unwrap();
-    copy(&store, &registry, "item_kind:note", "*:", "filename:bb.txt").unwrap();
+    let saved_queries: Vec<String> = find(&store, &registry, "query:*")
+        .iter()
+        .flat_map(|i| values(i, "query"))
+        .collect();
+    assert!(saved_queries.contains(&"count(project:)".to_string()));
+    copy(
+        &store,
+        &registry,
+        "query:* | (item_kind:item & memo:new)",
+        "*:",
+        "filename:bb.txt",
+    )
+    .unwrap();
     let b = one(&store, &registry, "filename:bb.txt");
     assert_eq!(
         (b.raw_repr(), values(&b, "memo")),
@@ -263,14 +275,9 @@ fn tags_of_a_saved_result_are_copied_except_its_automatic_name() {
             vec!["avg".into(), "count".into(), "nest".into(), "new".into()]
         )
     );
-    assert!(values(&b, "query").contains(&"count(project:)".to_string()));
-    assert_eq!(
-        (values(&b, "value"), values(&b, "bitical_type")),
-        (
-            vec!["1".into(), "5.5".into()],
-            vec!["double".into(), "integer".into()]
-        )
-    );
+    // query: uses ModifyInjection, so decal *: does not transfer it.
+    assert!(values(&b, "query").is_empty());
+    assert_eq!(values(&b, "name"), ["bb.txt"]);
 }
 
 #[cfg(unix)]

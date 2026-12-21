@@ -66,7 +66,7 @@ pub fn item_to_query_term(item: &Item) -> QueryNode {
                         .find(|e| {
                             matches!(
                                 e.typed_tag.tag_type().as_str(),
-                                "content" | "name" | "tag"
+                                "definition" | "name" | "tag"
                             )
                         })
                         .map(|e| e.typed_tag.as_str())
@@ -94,7 +94,7 @@ pub fn item_to_query_term(item: &Item) -> QueryNode {
                         .find(|e| {
                             matches!(
                                 e.typed_tag.tag_type().as_str(),
-                                "content" | "name"
+                                "definition" | "name"
                             )
                         })
                         .map(|e| e.typed_tag.as_str())
@@ -109,7 +109,7 @@ pub fn item_to_query_term(item: &Item) -> QueryNode {
                 ))
             }
         }
-        ItemKind::File | ItemKind::Note => {
+        ItemKind::File | ItemKind::Item => {
             if item.id.is_stored() {
                 QueryNode::TypedTag(TypedTag::new(
                     "item_id",
@@ -158,16 +158,30 @@ pub fn expand_eval_operand(
     op: Operand,
     store: &Store,
     registry: &TagRegistry,
+    strict_external: bool,
     sink: &mut dyn WarningSink,
 ) -> Result<Operand> {
     match op {
         Operand::Query(q) => {
-            let expanded = expand_eval(*q, store, registry, sink)?;
+            let expanded =
+                expand_eval(*q, store, registry, strict_external, sink)?;
             Ok(Operand::Query(Box::new(expanded)))
         }
         Operand::Calculation(calc) => {
-            let left = expand_eval_operand(calc.left, store, registry, sink)?;
-            let right = expand_eval_operand(calc.right, store, registry, sink)?;
+            let left = expand_eval_operand(
+                calc.left,
+                store,
+                registry,
+                strict_external,
+                sink,
+            )?;
+            let right = expand_eval_operand(
+                calc.right,
+                store,
+                registry,
+                strict_external,
+                sink,
+            )?;
             Ok(Operand::Calculation(Box::new(CalculationNode {
                 left,
                 op: calc.op,
@@ -176,14 +190,24 @@ pub fn expand_eval_operand(
         }
         Operand::Aggregation(agg) => {
             let exp_agg = match *agg {
-                AggregationNode::Count(inner) => AggregationNode::Count(
-                    Box::new(expand_eval(*inner, store, registry, sink)?),
-                ),
+                AggregationNode::Count(inner) => {
+                    AggregationNode::Count(Box::new(expand_eval(
+                        *inner,
+                        store,
+                        registry,
+                        strict_external,
+                        sink,
+                    )?))
+                }
                 AggregationNode::Arithmetic { op, inner } => {
                     AggregationNode::Arithmetic {
                         op,
                         inner: Box::new(expand_eval(
-                            *inner, store, registry, sink,
+                            *inner,
+                            store,
+                            registry,
+                            strict_external,
+                            sink,
                         )?),
                     }
                 }
@@ -199,15 +223,18 @@ pub fn expand_eval(
     node: QueryNode,
     store: &Store,
     registry: &TagRegistry,
+    strict_external: bool,
     sink: &mut dyn WarningSink,
 ) -> Result<QueryNode> {
     match node {
         QueryNode::Eval(inner) => {
-            let expanded_inner = expand_eval(*inner, store, registry, sink)?;
+            let expanded_inner =
+                expand_eval(*inner, store, registry, strict_external, sink)?;
             let resolver = Resolver::from_node(expanded_inner, registry, sink)?
-                .with_store(store);
+                .with_store(store)?
+                .with_external_read(strict_external, false);
             let fetcher = Fetcher::new(&resolver, &store.conn);
-            let items = fetcher.fetch_for_eval(0, 0)?;
+            let items = fetcher.fetch_for_eval(0, 0, sink)?;
             if items.is_empty() {
                 return Ok(QueryNode::Or(vec![]));
             }
@@ -218,56 +245,87 @@ pub fn expand_eval(
         QueryNode::And(nodes) => {
             let expanded = nodes
                 .into_iter()
-                .map(|n| expand_eval(n, store, registry, sink))
+                .map(|n| expand_eval(n, store, registry, strict_external, sink))
                 .collect::<Result<Vec<_>>>()?;
             Ok(QueryNode::And(expanded))
         }
         QueryNode::Or(nodes) => {
             let expanded = nodes
                 .into_iter()
-                .map(|n| expand_eval(n, store, registry, sink))
+                .map(|n| expand_eval(n, store, registry, strict_external, sink))
                 .collect::<Result<Vec<_>>>()?;
             Ok(QueryNode::Or(expanded))
         }
         QueryNode::Difference(l, r) => {
-            let exp_l = expand_eval(*l, store, registry, sink)?;
-            let exp_r = expand_eval(*r, store, registry, sink)?;
+            let exp_l =
+                expand_eval(*l, store, registry, strict_external, sink)?;
+            let exp_r =
+                expand_eval(*r, store, registry, strict_external, sink)?;
             Ok(QueryNode::Difference(Box::new(exp_l), Box::new(exp_r)))
         }
         QueryNode::Nest(nest) => {
             let exp_left = nest
                 .left
-                .map(|l| expand_eval(*l, store, registry, sink))
+                .map(|l| {
+                    expand_eval(*l, store, registry, strict_external, sink)
+                })
                 .transpose()?
                 .map(Box::new);
-            let exp_right =
-                expand_eval_operand(nest.right, store, registry, sink)?;
+            let exp_right = expand_eval_operand(
+                nest.right,
+                store,
+                registry,
+                strict_external,
+                sink,
+            )?;
             Ok(QueryNode::Nest(NestNode {
                 left: exp_left,
                 right: exp_right,
             }))
         }
         QueryNode::Comparison(cmp) => {
-            let first = expand_eval_operand(cmp.first, store, registry, sink)?;
+            let first = expand_eval_operand(
+                cmp.first,
+                store,
+                registry,
+                strict_external,
+                sink,
+            )?;
             let mut rest = Vec::with_capacity(cmp.rest.len());
             for (op, r_op) in cmp.rest {
                 rest.push((
                     op,
-                    expand_eval_operand(r_op, store, registry, sink)?,
+                    expand_eval_operand(
+                        r_op,
+                        store,
+                        registry,
+                        strict_external,
+                        sink,
+                    )?,
                 ));
             }
             Ok(QueryNode::Comparison(ComparisonNode { first, rest }))
         }
         QueryNode::Aggregation(agg) => {
             let exp_agg = match agg {
-                AggregationNode::Count(inner) => AggregationNode::Count(
-                    Box::new(expand_eval(*inner, store, registry, sink)?),
-                ),
+                AggregationNode::Count(inner) => {
+                    AggregationNode::Count(Box::new(expand_eval(
+                        *inner,
+                        store,
+                        registry,
+                        strict_external,
+                        sink,
+                    )?))
+                }
                 AggregationNode::Arithmetic { op, inner } => {
                     AggregationNode::Arithmetic {
                         op,
                         inner: Box::new(expand_eval(
-                            *inner, store, registry, sink,
+                            *inner,
+                            store,
+                            registry,
+                            strict_external,
+                            sink,
                         )?),
                     }
                 }
@@ -275,7 +333,13 @@ pub fn expand_eval(
             Ok(QueryNode::Aggregation(exp_agg))
         }
         QueryNode::DateTimeRange { first, op, range } => {
-            let exp_first = expand_eval_operand(first, store, registry, sink)?;
+            let exp_first = expand_eval_operand(
+                first,
+                store,
+                registry,
+                strict_external,
+                sink,
+            )?;
             Ok(QueryNode::DateTimeRange {
                 first: exp_first,
                 op,

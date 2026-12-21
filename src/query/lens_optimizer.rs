@@ -417,7 +417,8 @@ impl CollapseKey {
                             label.clone(),
                         ))
                     }
-                    crate::query::lens_schema::StorageMapping::Composite => {
+                    crate::query::lens_schema::StorageMapping::Composite
+                    | crate::query::lens_schema::StorageMapping::Itemfile => {
                         None
                     }
                 }

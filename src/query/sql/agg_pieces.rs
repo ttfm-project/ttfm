@@ -179,6 +179,10 @@ pub(super) fn resolve_proj_operand_parts(
                 StorageMapping::Basic { column, .. } => *column,
                 StorageMapping::Fixed(c) => *c,
                 StorageMapping::Composite => Col::LabelStr,
+                StorageMapping::Itemfile => unreachable!(
+                    "StorageMapping::Itemfile must be handled by Fetcher, \
+                     not SQL builders"
+                ),
             };
             Some((col, tt, expr))
         }
@@ -452,6 +456,10 @@ pub(super) fn build_resolved_operand_expr_for_arithmetic(
                     StorageMapping::Composite => {
                         Expr::col(Col::LabelStr).into()
                     }
+                    StorageMapping::Itemfile => unreachable!(
+                        "StorageMapping::Itemfile must be handled by Fetcher, \
+                         not SQL builders"
+                    ),
                 }
             }
             ResolvedOperand::LabelGrouping { .. } => {
@@ -1072,6 +1080,10 @@ pub(super) fn build_nvalue_standalone_subquery(
                     );
                     stmt.expr_as(Expr::val(0.0f64), Nvalue);
                 }
+                StorageMapping::Itemfile => unreachable!(
+                    "StorageMapping::Itemfile must be handled by Fetcher, \
+                     not SQL builders"
+                ),
             }
             if let Some(tt) = &proj_tag_type {
                 stmt.and_where(Expr::col((Proj, Col::Type)).eq(tt.as_str()));
@@ -1506,6 +1518,10 @@ impl<'a> NestPivot<'a> {
                         );
                         continue;
                     }
+                    StorageMapping::Itemfile => unreachable!(
+                        "StorageMapping::Itemfile must be handled by Fetcher, \
+                         not SQL builders"
+                    ),
                 },
                 ResolvedOperand::LabelGrouping {
                     tag_type, storage, ..

@@ -289,6 +289,14 @@ fn resolve_simple_filter_condition<T: sea_query::Iden + Clone + 'static>(
                     .add(Expr::col((table.clone(), *target_col)).is_in(s_vals)),
             )
         }
+        ResolvedNode::ColumnMatchNotIn { target_col, labels } => {
+            let s_vals: Vec<_> = labels.iter().map(|l| l.as_str()).collect();
+            Some(
+                Condition::all().add(
+                    Expr::col((table.clone(), *target_col)).is_not_in(s_vals),
+                ),
+            )
+        }
         ResolvedNode::MatchIn {
             tag_type,
             target_col,
@@ -951,6 +959,45 @@ fn build_nest_pivot_multi_nv_cte(
 
 // ── Nest + LabelSetOp high-level SQL ──────────────────────────────────────
 
+fn build_item_display_label_expr(src: &Src) -> SimpleExpr {
+    use sea_query::Iden;
+
+    let label_select = |tag_type: String| {
+        let mut s = Query::select();
+        s.expr(super::util::coalesce_label_columns_as_string())
+            .from(src)
+            .and_where(
+                Expr::col(Col::ItemId).eq(Expr::col((TopItems, Col::ItemId))),
+            )
+            .and_where(Expr::col(Col::Type).eq(tag_type));
+        super::util::subquery(s)
+    };
+    let name_select = label_select(Iden::to_string(&crate::db::Val::Name));
+    let def_select =
+        label_select(crate::types::SType::Definition.as_str().to_string());
+    let removed_select =
+        label_select(crate::types::SType::RemovedFilePath.as_str().to_string());
+    let item_id_col = format!(
+        "{}.{}",
+        Iden::to_string(&TopItems),
+        Iden::to_string(&Col::ItemId)
+    );
+    Func::cust(crate::db::DuckDbFunc::Concat)
+        .args([
+            Func::cust(crate::db::DuckDbFunc::Coalesce)
+                .args([
+                    name_select,
+                    def_select,
+                    removed_select,
+                    Expr::val("unknown").into(),
+                ])
+                .into(),
+            Expr::val("#").into(),
+            Expr::cust(crate::db::CustomFunc::item_id_display(&item_id_col)),
+        ])
+        .into()
+}
+
 pub(super) fn build_fetch_nest_sql(
     src: &Src,
     resolver: &crate::query::lens_resolver::Resolver,
@@ -1255,7 +1302,7 @@ pub(super) fn nest(
                 false,
             )
         } else if matches!(&desc.storage, StorageMapping::Fixed(_)) {
-            // OneView は item_references を複数行に unpivot し intrinsic Fixed 列
+            // OneView は item_references / definitions を unpivot し Fixed 列
             // (rank/origin/item_id/item_kind) を全行に複製するため、window 関数の前に
             // (item_id, col) で畳んで item 単位を保証する。file 由来の Fixed
             // (mtime/size/path) は元々 1 item 1 行なので畳んでも無害。
@@ -1465,31 +1512,7 @@ pub(super) fn nest(
         }
     };
 
-    let mut name_select = Query::select();
-    name_select
-        .expr(super::util::coalesce_label_columns_as_string())
-        .from(src)
-        .and_where(
-            Expr::col(Col::ItemId).eq(Expr::col((TopItems, Col::ItemId))),
-        )
-        .and_where(
-            Expr::col(Col::Type).eq(Iden::to_string(&crate::db::Val::Name)),
-        );
-    let item_id_col = format!(
-        "{}.{}",
-        Iden::to_string(&TopItems),
-        Iden::to_string(&Col::ItemId)
-    );
-    let item_label_expr = Func::cust(crate::db::DuckDbFunc::Concat).args([
-        Func::cust(crate::db::DuckDbFunc::Coalesce)
-            .args([
-                super::util::subquery(name_select),
-                Expr::val("unknown").into(),
-            ])
-            .into(),
-        Expr::val("#").into(),
-        Expr::cust(crate::db::CustomFunc::item_id_display(&item_id_col)),
-    ]);
+    let item_label_expr = build_item_display_label_expr(&src);
     let item_sp =
         make_tag_struct_pack("item", BiticalType::String, item_label_expr);
     let item_list_expr = Expr::cust_with_exprs(
@@ -1838,31 +1861,7 @@ fn label_set_op_sql(
     let repr_expr =
         Expr::cust(format!("list_value({}.label)", Iden::to_string(&TopItems)));
 
-    let mut name_select = Query::select();
-    name_select
-        .expr(super::util::coalesce_label_columns_as_string())
-        .from(src)
-        .and_where(
-            Expr::col(Col::ItemId).eq(Expr::col((TopItems, Col::ItemId))),
-        )
-        .and_where(
-            Expr::col(Col::Type).eq(Iden::to_string(&crate::db::Val::Name)),
-        );
-    let item_id_col = format!(
-        "{}.{}",
-        Iden::to_string(&TopItems),
-        Iden::to_string(&Col::ItemId)
-    );
-    let item_label_expr = Func::cust(crate::db::DuckDbFunc::Concat).args([
-        Func::cust(crate::db::DuckDbFunc::Coalesce)
-            .args([
-                super::util::subquery(name_select),
-                Expr::val("unknown").into(),
-            ])
-            .into(),
-        Expr::val("#").into(),
-        Expr::cust(crate::db::CustomFunc::item_id_display(&item_id_col)),
-    ]);
+    let item_label_expr = build_item_display_label_expr(&src);
     let item_sp =
         make_tag_struct_pack("item", BiticalType::String, item_label_expr);
     let item_list_expr = Expr::cust_with_exprs(
@@ -2571,5 +2570,48 @@ mod tests {
             .to_string(PostgresQueryBuilder);
         assert!(sql.contains("'name'"), "{sql}");
         assert!(!sql.contains("filename"), "{sql}");
+    }
+
+    #[test]
+    fn test_item_display_label_falls_back_to_definition_before_unknown() {
+        let expr = build_item_display_label_expr(&Src::OneView);
+        let sql = Query::select()
+            .expr(expr)
+            .from(TopItems)
+            .to_owned()
+            .to_string(PostgresQueryBuilder);
+        let name_pos = sql.find("'name'").expect("name fallback missing");
+        let def_pos = sql
+            .find("'definition'")
+            .expect("definition fallback missing");
+        let unknown_pos =
+            sql.find("'unknown'").expect("unknown fallback missing");
+        assert!(name_pos < def_pos && def_pos < unknown_pos, "{sql}");
+    }
+
+    #[test]
+    fn test_item_display_label_falls_back_to_removed_file_path_before_unknown()
+    {
+        let expr = build_item_display_label_expr(&Src::OneView);
+        let sql = Query::select()
+            .expr(expr)
+            .from(TopItems)
+            .to_owned()
+            .to_string(PostgresQueryBuilder);
+        let name_pos = sql.find("'name'").expect("name fallback missing");
+        let def_pos = sql
+            .find("'definition'")
+            .expect("definition fallback missing");
+        let removed_pos = sql
+            .find("'removed_file_path'")
+            .expect("removed_file_path fallback missing");
+        let unknown_pos =
+            sql.find("'unknown'").expect("unknown fallback missing");
+        assert!(
+            name_pos < def_pos
+                && def_pos < removed_pos
+                && removed_pos < unknown_pos,
+            "{sql}"
+        );
     }
 }

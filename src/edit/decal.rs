@@ -63,7 +63,7 @@ impl Picked {
             let is_name = e.typed_tag.tag_type() == TagType::Base(SType::Name);
             is_name
                 && (e.origin != Origin::User
-                    || modify::is_automatic_name(item, &e.typed_tag))
+                    || modify::is_automatic_name(&e.typed_tag))
         };
         let chosen = item
             .tags
@@ -76,13 +76,22 @@ impl Picked {
             others.into_iter().partition(|e| {
                 modify::is_transferable(registry, &e.typed_tag.tag_type())
             });
+        let mut skipped_types =
+            distinct(skipped.iter().map(|e| e.typed_tag.tag_type()));
+        let itemdata_tt = TagType::Base(SType::Itemdata);
+        if item.get_tag_value(SType::Itemfile.as_str()).is_some()
+            && types.matches(&TypedTag::new(SType::Itemdata, ""))
+            && !skipped_types.contains(&itemdata_tt)
+        {
+            skipped_types.push(itemdata_tt);
+        }
         Self {
             tags: tags.into_iter().map(|e| e.typed_tag.clone()).collect(),
             files: files
                 .iter()
                 .map(|e| PathBuf::from(e.typed_tag.as_str()))
                 .collect(),
-            skipped: distinct(skipped.iter().map(|e| e.typed_tag.tag_type())),
+            skipped: skipped_types,
         }
     }
 
@@ -157,6 +166,7 @@ fn copy_request(
         place,
         members,
         carried: vec![],
+        is_gztext: false,
     }
 }
 
@@ -328,7 +338,11 @@ impl Decal<'_> {
                 self.store,
                 self.registry,
                 &query,
-                SearchOptions::default(),
+                SearchOptions {
+                    cache: false,
+                    strict_external: true,
+                    ..SearchOptions::default()
+                },
                 self.sink,
             )?;
             for item in found.results {
@@ -433,12 +447,13 @@ impl Decal<'_> {
                 .to_string_lossy()
                 .into_owned();
             let item = blank(Origin::File);
-            draft.creates.push(copy_request(
-                &item,
-                path,
-                Place::Itemfile(filename),
-                vec![],
-            ));
+            let is_gztext =
+                giver.item.get_tag_value("itemfile_type").as_deref()
+                    == Some("gztext");
+            let mut req =
+                copy_request(&item, path, Place::Itemfile(filename), vec![]);
+            req.is_gztext = is_gztext;
+            draft.creates.push(req);
             draft.push(item, tags_for([*giver], false));
         }
         Ok(draft)
@@ -573,6 +588,16 @@ impl Decal<'_> {
                 }
                 file_targets.push(to.clone());
                 let item = blank(Origin::File);
+                let is_gztext =
+                    s.item.get_tag_value("itemfile_type").as_deref()
+                        == Some("gztext");
+                if is_gztext && !to.to_string_lossy().ends_with(".gz") {
+                    bail!(
+                        "copying gztext itemfile to a path requires \
+                         a '.gz' extension: {}",
+                        to.display()
+                    );
+                }
                 draft.creates.push(copy_request(
                     &item,
                     from,
@@ -637,14 +662,39 @@ impl Decal<'_> {
         if sources.is_empty() {
             return Ok(EditResponse::default());
         }
-        let skipped_types =
-            distinct(sources.iter().flat_map(|s| s.picked.skipped.clone()));
+        let is_new_itemfile = matches!(
+            &target,
+            Target::New(NewTarget {
+                copies_file: true,
+                path: None,
+                ..
+            })
+        );
+        let skipped_types = distinct(
+            sources
+                .iter()
+                .flat_map(|s| s.picked.skipped.clone())
+                .filter(|tt| {
+                    !(is_new_itemfile
+                        && *tt == TagType::Base(SType::ItemfileType))
+                }),
+        );
         let Some(draft) = self.draft(&target, sources)? else {
             return Ok(EditResponse::default());
         };
         if draft.edits.is_empty() {
+            let all_skipped =
+                distinct(skipped_types.into_iter().chain(draft.skipped_types));
+            if !all_skipped.is_empty() {
+                let names: Vec<String> =
+                    all_skipped.iter().map(ToString::to_string).collect();
+                self.sink.warn(Warning(format!(
+                    "Skipped non-transferable tag types: {}",
+                    names.join(", ")
+                )));
+            }
             return Ok(EditResponse {
-                has_skipped: draft.has_skipped,
+                has_skipped: draft.has_skipped || !all_skipped.is_empty(),
                 ..Default::default()
             });
         }

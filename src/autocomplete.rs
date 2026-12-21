@@ -695,13 +695,18 @@ pub fn order_candidates(
     }
     let (words, span) = match ctx {
         CompletionContext::OrderKey { prefix, span } => {
-            let types = match shape.and_then(|s| s.label_order_types.as_ref()) {
+            let types: Vec<String> = match shape
+                .and_then(|s| s.label_order_types.as_ref())
+            {
                 Some(types) => types.iter().map(ToString::to_string).collect(),
                 None => fetch_type_names(
                     store,
                     reg,
                     prefix.strip_suffix(':').unwrap_or(prefix),
-                ),
+                )
+                .into_iter()
+                .filter(|t| t != "itemdata")
+                .collect(),
             };
             let words: Vec<String> = ordered
                 .then_some("default")
@@ -1397,10 +1402,13 @@ fn candidates_for_context(
                 {
                     return vec![];
                 }
-                let tags = fetch_tag_candidates_with_mode(
+                let tags: Vec<String> = fetch_tag_candidates_with_mode(
                     store, registry, &tag_type, &prefix, mode, offset, limit,
                 )
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| tag_type != "itemfile_type" || t != "binary")
+                .collect();
                 let kind = if registry
                     .get(&tag_type)
                     .map(|f| !f.format_suggestions().is_empty())
@@ -1972,8 +1980,8 @@ mod candidate_tests {
     #[test]
     fn test_fetch_tag_candidates_includes_unused_registered_label() {
         let (_dir, store, reg) = setup_test_store_with_files(&["main.rs"]);
-        let ir = store.path_for_target(crate::db::TargetTable::ItemReferences);
-        let path = ir.display().to_string().replace('\'', "''");
+        let def_p = store.path_for_target(crate::db::TargetTable::Definitions);
+        let path = def_p.display().to_string().replace('\'', "''");
         store
             .conn
             .execute(
@@ -1981,8 +1989,7 @@ mod candidate_tests {
                     "COPY (SELECT * FROM read_parquet('{path}') \
                      UNION ALL \
                      SELECT 99::BIGINT AS item_id, 7::BIGINT AS rank, \
-                     'project:orphan' AS name, 'tag' AS item_kind, \
-                     'project:orphan' AS content) \
+                     'tag' AS item_kind, 'project:orphan' AS definition) \
                      TO '{path}' (FORMAT PARQUET)"
                 ),
                 [],
@@ -2259,9 +2266,9 @@ mod candidate_tests {
             ops.iter().map(|r| r.trim()).collect::<Vec<_>>(),
             ["|", "-"]
         );
-        let types = raws("co");
+        let types = raws("de");
         assert!(
-            types.iter().any(|r| r.starts_with("content"))
+            types.iter().any(|r| r.starts_with("definition"))
                 && !types.iter().any(|r| r.starts_with("count"))
         );
     }
@@ -2619,5 +2626,40 @@ mod suffix_tests {
         } else {
             panic!("expected TypedTag, got {node:?}");
         }
+    }
+
+    #[test]
+    fn test_order_and_itemfile_type_edit_filter_unsupported_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let reg = TagRegistry::with_standard();
+        crate::indexing::Indexer::new(&store, &reg)
+            .initialize_tables()
+            .unwrap();
+
+        let order_cands = order_candidates(
+            &store,
+            &reg,
+            &CompletionContext::OrderKey {
+                prefix: "item".to_string(),
+                span: (0, 4),
+            },
+            None,
+            false,
+        );
+        assert!(
+            order_cands.iter().all(|c| c.raw != "itemdata:"),
+            "itemdata: must not appear in order candidates: {order_cands:?}"
+        );
+
+        let line = r#"t "name:a" itemfile_type:"#;
+        let edit_cands =
+            fetch_candidates(&store, &reg, line, line.len(), 0, 20);
+        assert!(
+            edit_cands.iter().any(|c| c.raw.trim() == "text")
+                && edit_cands.iter().any(|c| c.raw.trim() == "gztext")
+                && edit_cands.iter().all(|c| c.raw.trim() != "binary"),
+            "unexpected itemfile_type edit candidates: {edit_cands:?}"
+        );
     }
 }

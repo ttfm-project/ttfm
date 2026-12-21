@@ -84,8 +84,13 @@ pub enum ResolvedNode {
         target_col: Col,
         labels: Vec<Label>,
     },
+    /// 物理カラムへの複数値 NOT IN マッチ（外部条件除外用）。
+    ColumnMatchNotIn {
+        target_col: Col,
+        labels: Vec<Label>,
+    },
     /// 定義アイテム参照 (`tag:"X"` / `type:"X"`)。
-    /// item_references の定義行（item_kind=kind, content=value）を参照し、
+    /// definitions の定義行（item_kind=kind, definition=value）を参照し、
     /// 未登録なら value を representative とする Volatile を1行合成する。
     DefinitionRef {
         def: crate::query::sql::definition::ResolvedDefinition,
@@ -210,6 +215,15 @@ pub enum ResolvedNode {
         storage: StorageMapping,
         op: crate::query::ast::BasicOp,
         range: crate::types::DateTimeRange,
+    },
+    /// 外部 Itemfile ストレージ（`itemdata:` 等）に対する比較マッチ。
+    ItemfileMatch {
+        op: ComparisonOp,
+        label: Label,
+    },
+    /// 外部 Itemfile ストレージ（`itemdata:`）の投影。
+    ItemfileProjection {
+        context: Option<Box<ResolvedNode>>,
     },
 }
 
@@ -488,7 +502,8 @@ impl ResolvedNode {
 
             ResolvedNode::Nest {
                 context: Some(ctx), ..
-            } => {
+            }
+            | ResolvedNode::ItemfileProjection { context: Some(ctx) } => {
                 vec![ctx.as_ref()]
             }
             _ => vec![],
@@ -540,7 +555,8 @@ impl ResolvedNode {
             | ResolvedNode::NestMatch { .. }
             | ResolvedNode::NestNestMatch { .. }
             | ResolvedNode::MergedNestMatch { .. }
-            | ResolvedNode::LabelSetOp { .. } => true,
+            | ResolvedNode::LabelSetOp { .. }
+            | ResolvedNode::ItemfileProjection { .. } => true,
             ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
                 nodes.iter().any(|n| n.is_projection_recursive())
             }
@@ -549,6 +565,93 @@ impl ResolvedNode {
             }
 
             _ => false,
+        }
+    }
+
+    /// 自身、または入れ子のいずれかが外部 Itemfile ストレージを参照するか。
+    pub fn uses_external_storage(&self) -> bool {
+        match self {
+            ResolvedNode::ItemfileMatch { .. }
+            | ResolvedNode::ItemfileProjection { .. } => true,
+            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
+                nodes.iter().any(Self::uses_external_storage)
+            }
+            ResolvedNode::Difference(l, r) => {
+                l.uses_external_storage() || r.uses_external_storage()
+            }
+            ResolvedNode::LabelSetOp { operands, .. } => {
+                operands.iter().any(Self::uses_external_storage)
+            }
+            ResolvedNode::Nest {
+                context: Some(ctx), ..
+            }
+            | ResolvedNode::NestMatch {
+                context: Some(ctx), ..
+            } => ctx.uses_external_storage(),
+            ResolvedNode::NestNestMatch {
+                left_context,
+                right_context,
+                ..
+            } => {
+                left_context
+                    .as_deref()
+                    .is_some_and(Self::uses_external_storage)
+                    || right_context
+                        .as_deref()
+                        .is_some_and(Self::uses_external_storage)
+            }
+            ResolvedNode::MergedNestMatch { matches, .. } => {
+                matches.iter().any(|m| {
+                    m.context
+                        .as_deref()
+                        .is_some_and(Self::uses_external_storage)
+                })
+            }
+            ResolvedNode::Aggregation(agg)
+            | ResolvedNode::AggregationMatch { agg, .. }
+            | ResolvedNode::AggregationTagMatch { agg, .. }
+            | ResolvedNode::AggregationCalculationMatch { agg, .. } => {
+                agg.inner_node().uses_external_storage()
+            }
+            ResolvedNode::AggregationAggregationMatch {
+                left, right, ..
+            } => {
+                left.inner_node().uses_external_storage()
+                    || right.inner_node().uses_external_storage()
+            }
+            _ => false,
+        }
+    }
+
+    /// 外部ストレージ条件を `itemfile:*` の健全な上位集合へ置換する。
+    /// `Difference` の右辺が外部ストレージを参照する場合は候補を取りこぼさないよう右辺を落とす。
+    pub fn candidate_query(&self) -> ResolvedNode {
+        match self {
+            ResolvedNode::And(nodes) => ResolvedNode::And(
+                nodes.iter().map(Self::candidate_query).collect(),
+            ),
+            ResolvedNode::Or(nodes) => ResolvedNode::Or(
+                nodes.iter().map(Self::candidate_query).collect(),
+            ),
+            ResolvedNode::Difference(a, b) => {
+                if b.uses_external_storage() {
+                    a.candidate_query()
+                } else {
+                    ResolvedNode::Difference(
+                        Box::new(a.candidate_query()),
+                        b.clone(),
+                    )
+                }
+            }
+            ResolvedNode::ItemfileMatch { .. } => itemfile_wildcard_match(),
+            ResolvedNode::ItemfileProjection { context } => match context {
+                Some(ctx) => ResolvedNode::And(vec![
+                    itemfile_wildcard_match(),
+                    ctx.candidate_query(),
+                ]),
+                None => itemfile_wildcard_match(),
+            },
+            other => other.clone(),
         }
     }
 
@@ -562,6 +665,9 @@ impl ResolvedNode {
             | ResolvedNode::NestMatch {
                 context: ref mut ctx,
                 ..
+            }
+            | ResolvedNode::ItemfileProjection {
+                context: ref mut ctx,
             } => {
                 if let Some(old) = ctx.take() {
                     // 既存のコンテキストがある場合は And で結合
@@ -649,11 +755,18 @@ impl ResolvedNode {
                     .collect();
                 Condition::all().add(Expr::col(*target_col).is_in(exprs))
             }
+            ResolvedNode::ColumnMatchNotIn { target_col, labels } => {
+                let exprs: Vec<SimpleExpr> = labels
+                    .iter()
+                    .map(|l| l.resolved_value().to_simple_expr())
+                    .collect();
+                Condition::all().add(Expr::col(*target_col).is_not_in(exprs))
+            }
             ResolvedNode::DefinitionRef { def, .. } => {
-                // 定義行: type='content' AND label_str=value AND item_kind=kind。
+                // 定義行: type='definition', label_str=value, item_kind=kind。
                 // （Volatile fallback は pick/fetch SQL 側で合成。Condition では Stored 部分のみ表現）
                 Condition::all()
-                    .add(Expr::col(Col::Type).eq("content"))
+                    .add(Expr::col(Col::Type).eq("definition"))
                     .add(
                         Expr::col(Col::LabelStr)
                             .eq(def.value.value().as_display_name()),
@@ -701,7 +814,9 @@ impl ResolvedNode {
             | ResolvedNode::MergedNestMatch { .. }
             | ResolvedNode::ScalarMatch { .. }
             | ResolvedNode::LabelSetOp { .. }
-            | ResolvedNode::DateTimeMatch { .. } => {
+            | ResolvedNode::DateTimeMatch { .. }
+            | ResolvedNode::ItemfileMatch { .. }
+            | ResolvedNode::ItemfileProjection { .. } => {
                 // 算術演算や集約比較は、単一の WHERE 句の Condition だけでは不十分な場合が多いため、
                 // build_pick_sql 側で完全に SelectStatement を構築する。
                 // 連結用には Condition::any() を返しておく。
@@ -725,6 +840,9 @@ impl ResolvedNode {
             ResolvedNode::NestNestMatch { .. } => None, // 比較演算子 → フラットリスト (Lv.1)
             ResolvedNode::MergedNestMatch { keys, .. } => {
                 extract_tag_type_from_operand(keys.first().unwrap())
+            }
+            ResolvedNode::ItemfileProjection { .. } => {
+                Some(TagType::Base(SType::Itemdata))
             }
             // Intersect: 常に先頭オペランドの投影型を返す
             // 仕様: Proj/Nest の & 演算は結果が必ず Lv.2+ Projection になる
@@ -1237,13 +1355,18 @@ impl ResolvedNode {
     /// - その他 → `None`
     pub fn as_label_set_op_operand(&self) -> Option<ResolvedNode> {
         match self {
-            ResolvedNode::Nest { nvalue: None, .. } => Some(self.clone()),
-            ResolvedNode::LabelSetOp { .. } => Some(self.clone()),
+            ResolvedNode::Nest { nvalue: None, .. }
+            | ResolvedNode::ItemfileProjection { .. }
+            | ResolvedNode::LabelSetOp { .. } => Some(self.clone()),
             ResolvedNode::And(nodes) => {
                 let nests: Vec<_> = nodes
                     .iter()
                     .filter(|n| {
-                        matches!(n, ResolvedNode::Nest { nvalue: None, .. })
+                        matches!(
+                            n,
+                            ResolvedNode::Nest { nvalue: None, .. }
+                                | ResolvedNode::ItemfileProjection { .. }
+                        )
                     })
                     .collect();
                 let non_proj: Vec<_> = nodes
@@ -1267,6 +1390,7 @@ impl ResolvedNode {
 fn get_nest_keys_len(node: &ResolvedNode) -> Option<usize> {
     match node {
         ResolvedNode::Nest { keys, .. } => Some(keys.len()),
+        ResolvedNode::ItemfileProjection { .. } => Some(1),
         ResolvedNode::And(nodes) => {
             nodes.iter().find_map(|n| get_nest_keys_len(n))
         }
@@ -1380,8 +1504,84 @@ fn cond_projection(storage: &StorageMapping) -> Condition {
         StorageMapping::Basic { tag_type, .. } => {
             Condition::all().add(check_tag_match(tag_type))
         }
-        StorageMapping::Composite => Condition::any(),
+        StorageMapping::Composite | StorageMapping::Itemfile => {
+            Condition::any()
+        }
     }
+}
+
+fn itemfile_wildcard_match() -> ResolvedNode {
+    ResolvedNode::Match {
+        tag_type: TagType::Base(SType::Itemfile),
+        storage: StorageMapping::Basic {
+            column: Col::LabelStr,
+            tag_type: SType::Itemfile.as_str().to_string(),
+        },
+        bitical_type: BiticalType::String,
+        op: ComparisonOp::Label(crate::query::ast::BasicOp::Eq),
+        label: Label::other(Bitical::String("*".to_string())),
+    }
+}
+
+fn is_external_storage(lens: &Lens, tt: &TagType) -> bool {
+    matches!(
+        lens.look_up(tt).map(|d| &d.storage),
+        Some(StorageMapping::Itemfile)
+    )
+}
+
+fn reject_external_operand(op: &ResolvedOperand) -> Result<()> {
+    let has_external = op.walk().into_iter().any(|o| {
+        matches!(
+            o,
+            ResolvedOperand::TagRef {
+                storage: StorageMapping::Itemfile,
+                ..
+            } | ResolvedOperand::LabelGrouping {
+                storage: StorageMapping::Itemfile,
+                ..
+            }
+        )
+    });
+    if has_external {
+        bail!("'itemdata:' is not supported in arithmetic expressions");
+    }
+    Ok(())
+}
+
+fn validate_external_storage(node: &ResolvedNode) -> Result<()> {
+    if node.uses_external_storage() {
+        let has_nest = node.walk().into_iter().any(|n| match n {
+            ResolvedNode::Nest { keys, nvalue, .. } => {
+                keys.len() > 1 || nvalue.is_some()
+            }
+            ResolvedNode::NestMatch { .. }
+            | ResolvedNode::NestNestMatch { .. }
+            | ResolvedNode::MergedNestMatch { .. } => true,
+            _ => false,
+        });
+        if has_nest {
+            bail!("'itemdata:' cannot be combined with a Nest query");
+        }
+    }
+    for n in node.walk() {
+        if let ResolvedNode::ItemfileMatch { op, label } = n {
+            let is_eq = matches!(
+                op,
+                ComparisonOp::Scalar(
+                    crate::query::ast::BasicOp::Eq
+                        | crate::query::ast::BasicOp::Ne
+                ) | ComparisonOp::Label(
+                    crate::query::ast::BasicOp::Eq
+                        | crate::query::ast::BasicOp::Ne
+                )
+            );
+            if is_eq {
+                crate::itemdata::validate_itemdata_pattern(&label.as_str())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cond_column_match(tag: SType, label: &Label) -> Condition {
@@ -1481,6 +1681,8 @@ fn resolve_calculation_node(
 ) -> Result<ResolvedCalculationNode> {
     let left = resolve_operand(lens, &calc.left)?;
     let right = resolve_operand(lens, &calc.right)?;
+    reject_external_operand(&left)?;
+    reject_external_operand(&right)?;
     validate_calculation_types(&left, &right, calc.op)?;
     Ok(ResolvedCalculationNode {
         left,
@@ -1530,11 +1732,17 @@ fn resolve_aggregation_node(
         AggregationNode::Count(node) => {
             // Count Aggregation wraps a QueryNode
             let resolved_inner = resolve_query_node(lens, *node.clone())?;
+            if resolved_inner.uses_external_storage() {
+                bail!("'itemdata:' is not supported in aggregation queries");
+            }
             Ok(ResolvedAggregationNode::Count(Box::new(resolved_inner)))
         }
         AggregationNode::Arithmetic { op, inner } => {
             // Arithmetic Aggregation wraps a QueryNode (typically Projection)
             let resolved_inner = resolve_query_node(lens, *inner.clone())?;
+            if resolved_inner.uses_external_storage() {
+                bail!("'itemdata:' is not supported in aggregation queries");
+            }
             Ok(ResolvedAggregationNode::Arithmetic {
                 op: *op,
                 inner: Box::new(resolved_inner),
@@ -1598,6 +1806,12 @@ pub(crate) fn resolve_query_node(
             let desc = lens
                 .look_up(&tag_type)
                 .ok_or_else(|| anyhow::anyhow!("Unknown SType: {:?}", tag))?;
+            if desc.storage == StorageMapping::Itemfile {
+                return Ok(ResolvedNode::ItemfileMatch {
+                    op: ComparisonOp::Scalar(crate::query::ast::BasicOp::Eq),
+                    label,
+                });
+            }
             Ok(ResolvedNode::Match {
                 tag_type,
                 storage: desc.storage.clone(),
@@ -1736,6 +1950,24 @@ pub(crate) fn resolve_query_node(
             right: op,
         }) => {
             let resolved_op = resolve_operand(lens, &op)?;
+            if matches!(
+                &resolved_op,
+                ResolvedOperand::TagRef {
+                    storage: StorageMapping::Itemfile,
+                    ..
+                }
+            ) {
+                return Ok(ResolvedNode::ItemfileProjection { context: None });
+            }
+            if matches!(
+                &resolved_op,
+                ResolvedOperand::LabelGrouping {
+                    storage: StorageMapping::Itemfile,
+                    ..
+                }
+            ) {
+                bail!("'itemdata:' cannot be used with label grouping");
+            }
             Ok(ResolvedNode::Nest {
                 keys: vec![resolved_op],
                 nvalue: None,
@@ -1826,6 +2058,11 @@ fn resolve_date_time_range(
                     tag_type: tag.as_str().to_string(),
                 },
             };
+            if storage == StorageMapping::Itemfile {
+                bail!(
+                    "'itemdata:' is not supported in date/time range queries"
+                );
+            }
             Ok(ResolvedNode::DateTimeMatch {
                 tag_type: tag,
                 storage,
@@ -1896,13 +2133,21 @@ fn resolve_aggregation(
 ) -> Result<ResolvedAggregationNode> {
     use crate::query::ast::AggregationNode;
     match agg {
-        AggregationNode::Count(node) => Ok(ResolvedAggregationNode::Count(
-            Box::new(resolve_query_node(lens, *node)?),
-        )),
+        AggregationNode::Count(node) => {
+            let inner = resolve_query_node(lens, *node)?;
+            if inner.uses_external_storage() {
+                bail!("'itemdata:' is not supported in aggregation queries");
+            }
+            Ok(ResolvedAggregationNode::Count(Box::new(inner)))
+        }
         AggregationNode::Arithmetic { op, inner } => {
+            let resolved_inner = resolve_query_node(lens, *inner)?;
+            if resolved_inner.uses_external_storage() {
+                bail!("'itemdata:' is not supported in aggregation queries");
+            }
             Ok(ResolvedAggregationNode::Arithmetic {
                 op,
-                inner: Box::new(resolve_query_node(lens, *inner)?),
+                inner: Box::new(resolved_inner),
             })
         }
     }
@@ -1933,6 +2178,9 @@ fn resolve_nest(
         println!("DEBUG resolve_nest: entering");
     }
     let left = resolve_query_node(lens, *nest.left.unwrap())?;
+    if left.uses_external_storage() {
+        bail!("'itemdata:' cannot be combined with a Nest query");
+    }
     let right_node = nest.right.into_node();
 
     let (keys, context) = extract_projection_operand_with_context(left)?;
@@ -1986,6 +2234,9 @@ fn resolve_nest(
         // 右辺を一般的に解決し、その結果に応じて分岐する（深さ2+）
         right_node => {
             let resolved_right = resolve_query_node(lens, right_node)?;
+            if resolved_right.uses_external_storage() {
+                bail!("'itemdata:' cannot be combined with a Nest query");
+            }
             match resolved_right {
                 ResolvedNode::Nest {
                     keys: inner_keys,
@@ -2548,6 +2799,8 @@ pub(crate) fn resolve_calculation(
 ) -> Result<ResolvedCalculationNode> {
     let left = resolve_operand_for_calc(lens, calc.left)?;
     let right = resolve_operand_for_calc(lens, calc.right)?;
+    reject_external_operand(&left)?;
+    reject_external_operand(&right)?;
     validate_calculation_types(&left, &right, calc.op)?;
     Ok(ResolvedCalculationNode {
         left,
@@ -2628,6 +2881,7 @@ fn validate_order_op_not_partial_glob(node: &ResolvedNode) -> Result<()> {
     use crate::query::ast::BasicOp;
 
     let (op, rhs, is_string) = match node {
+        ResolvedNode::ItemfileMatch { op, label } => (*op, Some(label), true),
         ResolvedNode::Match {
             tag_type,
             bitical_type,
@@ -2767,6 +3021,17 @@ fn resolve_proj_node_with_literal(
                 })
             }
         }
+        ResolvedNode::ItemfileProjection { context } => {
+            let final_op = if lit_is_lhs { flip_op(op) } else { op };
+            let m = ResolvedNode::ItemfileMatch {
+                op: final_op,
+                label: lit,
+            };
+            Ok(match context {
+                Some(ctx) => ResolvedNode::And(vec![*ctx, m]),
+                None => m,
+            })
+        }
         other => bail!(
             "Query operand in comparison must resolve to Nest, got: {:?}",
             other
@@ -2784,6 +3049,9 @@ fn resolve_single_match(
     match (left, right) {
         (Operand::TypeRef(tt), Operand::Literal(lab)) => {
             let (storage, bitical_type) = get_storage_and_type(lens, &tt);
+            if storage == StorageMapping::Itemfile {
+                return Ok(ResolvedNode::ItemfileMatch { op, label: lab });
+            }
             Ok(ResolvedNode::Match {
                 tag_type: tt,
                 storage,
@@ -2794,6 +3062,12 @@ fn resolve_single_match(
         }
         (Operand::Literal(lab), Operand::TypeRef(tt)) => {
             let (storage, bitical_type) = get_storage_and_type(lens, &tt);
+            if storage == StorageMapping::Itemfile {
+                return Ok(ResolvedNode::ItemfileMatch {
+                    op: flip_op(op),
+                    label: lab,
+                });
+            }
             Ok(ResolvedNode::Match {
                 tag_type: tt,
                 storage,
@@ -2887,6 +3161,9 @@ fn resolve_single_match(
         }
         // size: > (1000 + 500)
         (Operand::TypeRef(tt), Operand::Calculation(calc)) => {
+            if is_external_storage(lens, &tt) {
+                bail!("'itemdata:' is not supported in this comparison");
+            }
             let (storage, bitical_type) = get_storage_and_type(lens, &tt);
             let res_calc = resolve_calculation(lens, *calc)?;
             Ok(ResolvedNode::TagCalculationMatch {
@@ -2901,6 +3178,9 @@ fn resolve_single_match(
         // 意味: size: が (1+2) より大きい → size: > (1+2)
         // 解決後の TagCalculationMatch は (tag op calc) の順なので、演算子を反転させる必要がある
         (Operand::Calculation(calc), Operand::TypeRef(tt)) => {
+            if is_external_storage(lens, &tt) {
+                bail!("'itemdata:' is not supported in this comparison");
+            }
             let (storage, bitical_type) = get_storage_and_type(lens, &tt);
             let res_calc = resolve_calculation(lens, *calc)?;
             Ok(ResolvedNode::TagCalculationMatch {
@@ -2943,6 +3223,9 @@ fn resolve_single_match(
         }
         // max(size:) == size:
         (Operand::Aggregation(agg), Operand::TypeRef(tt)) => {
+            if is_external_storage(lens, &tt) {
+                bail!("'itemdata:' is not supported in this comparison");
+            }
             let (storage, bitical_type) = get_storage_and_type(lens, &tt);
             let res_agg = resolve_aggregation(lens, *agg)?;
             Ok(ResolvedNode::AggregationTagMatch {
@@ -2955,6 +3238,9 @@ fn resolve_single_match(
         }
         // size: == max(size:)
         (Operand::TypeRef(tt), Operand::Aggregation(agg)) => {
+            if is_external_storage(lens, &tt) {
+                bail!("'itemdata:' is not supported in this comparison");
+            }
             let (storage, bitical_type) = get_storage_and_type(lens, &tt);
             let res_agg = resolve_aggregation(lens, *agg)?;
             Ok(ResolvedNode::AggregationTagMatch {
@@ -3021,6 +3307,11 @@ fn resolve_single_match(
         }
         // width: > height:
         (Operand::TypeRef(tt_l), Operand::TypeRef(tt_r)) => {
+            if is_external_storage(lens, &tt_l)
+                || is_external_storage(lens, &tt_r)
+            {
+                bail!("'itemdata:' is not supported in this comparison");
+            }
             let (sl, tl) = get_storage_and_type(lens, &tt_l);
             let (sr, tr) = get_storage_and_type(lens, &tt_r);
             Ok(ResolvedNode::TagTagMatch {
@@ -3040,6 +3331,13 @@ fn resolve_single_match(
         (Operand::Query(node), Operand::Literal(lit)) => {
             let resolved = resolve_query_node(lens, *node)?;
             match resolved {
+                ResolvedNode::ItemfileProjection { context } => {
+                    let m = ResolvedNode::ItemfileMatch { op, label: lit };
+                    Ok(match context {
+                        Some(ctx) => ResolvedNode::And(vec![*ctx, m]),
+                        None => m,
+                    })
+                }
                 ResolvedNode::Nest {
                     keys,
                     nvalue,
@@ -3084,6 +3382,16 @@ fn resolve_single_match(
         (Operand::Literal(lit), Operand::Query(node)) => {
             let resolved = resolve_query_node(lens, *node)?;
             match resolved {
+                ResolvedNode::ItemfileProjection { context } => {
+                    let m = ResolvedNode::ItemfileMatch {
+                        op: flip_op(op),
+                        label: lit,
+                    };
+                    Ok(match context {
+                        Some(ctx) => ResolvedNode::And(vec![*ctx, m]),
+                        None => m,
+                    })
+                }
                 ResolvedNode::Nest {
                     keys,
                     nvalue,
@@ -3275,7 +3583,7 @@ fn stored_order_key(storage: StorageMapping) -> Option<ItemOrderKey> {
             value: TagOrderValue::Column(column),
             guard: None,
         }),
-        StorageMapping::Composite => None,
+        StorageMapping::Composite | StorageMapping::Itemfile => None,
     }
 }
 
@@ -3315,7 +3623,7 @@ pub enum DataSource {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DefinitionStorage {
-    pub item_references: Option<PathBuf>,
+    pub definitions: Option<PathBuf>,
     pub tags_dir: Option<PathBuf>,
     pub indexed: bool,
     pub attach_item_tags: bool,
@@ -3329,6 +3637,7 @@ fn oneview_sources_exist(store: &crate::db::Store) -> bool {
         TargetTable::SystemTags,
         TargetTable::UserTags,
         TargetTable::ItemReferences,
+        TargetTable::Definitions,
         TargetTable::RemovedFiles,
     ]
     .into_iter()
@@ -3353,12 +3662,12 @@ fn has_any_parquet(dir: &Path) -> bool {
 
 impl DefinitionStorage {
     pub fn from_store(store: &crate::db::Store) -> Self {
-        let item_references =
-            Some(store.path_for_target(crate::db::TargetTable::ItemReferences))
+        let definitions =
+            Some(store.path_for_target(crate::db::TargetTable::Definitions))
                 .filter(|p| p.exists());
         let tags_dir = Some(store.tags_dir()).filter(|d| d.exists());
         Self {
-            item_references,
+            definitions,
             tags_dir,
             indexed: store.is_indexed(),
             attach_item_tags: oneview_sources_exist(store),
@@ -3404,12 +3713,12 @@ impl DefinitionStorage {
                 return Ok(true);
             }
         }
-        let Some(ir) = &self.item_references else {
+        let Some(ir) = &self.definitions else {
             return Ok(false);
         };
         let mut q = crate::util::parquet_query(&ir.to_string_lossy());
         q.and_where(Expr::col(Col::ItemKind).eq(ItemKind::Type.as_str()))
-            .and_where(Expr::col(Col::Content).eq(t.as_str()));
+            .and_where(Expr::col(Col::Definition).eq(t.as_str()));
         exists(q)
     }
 
@@ -3448,6 +3757,14 @@ impl DefinitionStorage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ItemfileStorage {
+    pub villas: Vec<PathBuf>,
+    pub db_hash: String,
+    pub strict_errors: bool,
+    pub attach_tags: bool,
+}
+
 // ========== Resolver 構造体 ==========
 
 /// クエリの論理展開と物理解決を統合する構造体
@@ -3459,6 +3776,7 @@ pub struct Resolver {
     resolved_order: ResolvedOrders,
     short: bool,
     pub definition_storage: DefinitionStorage,
+    pub itemfile_storage: ItemfileStorage,
 }
 
 impl Resolver {
@@ -3477,6 +3795,7 @@ impl Resolver {
 
         // 物理解決（このファイル内のresolve_query_node）
         let resolved = resolve_query_node(&lens, expanded.clone())?;
+        validate_external_storage(&resolved)?;
 
         // Phase 5: 最適化パスの適用
         let optimized = crate::query::lens_optimizer::optimize(resolved);
@@ -3488,6 +3807,7 @@ impl Resolver {
             resolved_order: ResolvedOrders::Items(Vec::new()),
             short: false,
             definition_storage: DefinitionStorage::default(),
+            itemfile_storage: ItemfileStorage::default(),
         })
     }
 
@@ -3540,9 +3860,72 @@ impl Resolver {
         self.short
     }
 
-    pub fn with_store(mut self, store: &crate::db::Store) -> Self {
+    pub fn with_store(mut self, store: &crate::db::Store) -> Result<Self> {
         self.definition_storage = DefinitionStorage::from_store(store);
+        if self.uses_external_storage() {
+            self.itemfile_storage.villas = store.try_villa_paths()?;
+            self.itemfile_storage.db_hash = store
+                .try_load_db_info()?
+                .map(|info| info.db_created_hash)
+                .unwrap_or_default();
+        }
+        Ok(self)
+    }
+
+    pub fn with_external_read(
+        mut self,
+        strict_errors: bool,
+        attach_tags: bool,
+    ) -> Self {
+        self.itemfile_storage.strict_errors = strict_errors;
+        self.itemfile_storage.attach_tags = attach_tags;
         self
+    }
+
+    pub fn uses_external_storage(&self) -> bool {
+        self.resolved_query.uses_external_storage()
+    }
+
+    pub(crate) fn with_subquery(&self, resolved_query: ResolvedNode) -> Self {
+        Self {
+            lens: self.lens.clone(),
+            expanded_query: self.expanded_query.clone(),
+            resolved_query,
+            resolved_order: ResolvedOrders::Items(Vec::new()),
+            short: false,
+            definition_storage: self.definition_storage.clone(),
+            itemfile_storage: self.itemfile_storage.clone(),
+        }
+    }
+
+    pub(crate) fn with_subquery_preserving_options(
+        &self,
+        resolved_query: ResolvedNode,
+    ) -> Self {
+        Self {
+            lens: self.lens.clone(),
+            expanded_query: self.expanded_query.clone(),
+            resolved_query,
+            resolved_order: self.resolved_order.clone(),
+            short: self.short,
+            definition_storage: self.definition_storage.clone(),
+            itemfile_storage: self.itemfile_storage.clone(),
+        }
+    }
+
+    pub(crate) fn candidate_resolver(&self) -> Self {
+        let cand_node = crate::query::lens_optimizer::optimize(
+            self.resolved_query.candidate_query(),
+        );
+        Self {
+            lens: self.lens.clone(),
+            expanded_query: self.expanded_query.clone(),
+            resolved_query: cand_node,
+            resolved_order: self.resolved_order.clone(),
+            short: false,
+            definition_storage: self.definition_storage.clone(),
+            itemfile_storage: self.itemfile_storage.clone(),
+        }
     }
 
     pub fn with_store_tags_dir(mut self, tags_dir: Option<PathBuf>) -> Self {
@@ -3617,6 +4000,9 @@ impl Resolver {
                 desc: false,
             });
         };
+        if is_external_storage(&self.lens, tag_type) {
+            bail!("ordering by '{}' is not supported", tag_type);
+        }
         let index = types
             .iter()
             .position(|k| k.as_ref() == Some(tag_type))
@@ -3669,6 +4055,9 @@ impl Resolver {
             "rank" => ItemOrderKey::Column(Col::Rank),
             "item_id" => ItemOrderKey::Column(Col::ItemId),
             _ => {
+                if is_external_storage(&self.lens, tag_type) {
+                    bail!("ordering by '{}' is not supported", tag_type);
+                }
                 self.ensure_order_type_exists(tag_type, conn)?;
                 self.item_order_key(tag_type)
             }
@@ -5734,5 +6123,269 @@ mod tests_walk_fold {
                 .unwrap()
                 .with_short(true);
         assert_eq!(r_mtime.get_single_direct_projection(), None);
+    }
+
+    #[test]
+    fn test_resolver_itemdata_uses_itemfile_variants() {
+        let reg = TagRegistry::with_standard();
+
+        let r_match = Resolver::new_nowarn("itemdata:*", &reg).unwrap();
+        assert!(r_match.uses_external_storage());
+        assert!(matches!(
+            r_match.resolved_query,
+            ResolvedNode::ItemfileMatch { .. }
+        ));
+
+        let r_eq_empty =
+            Resolver::new_nowarn(r#"itemdata: := """#, &reg).unwrap();
+        assert!(r_eq_empty.uses_external_storage());
+        assert!(matches!(
+            r_eq_empty.resolved_query,
+            ResolvedNode::ItemfileMatch { .. }
+        ));
+
+        let r_rev_empty =
+            Resolver::new_nowarn(r#""" := itemdata:"#, &reg).unwrap();
+        assert!(r_rev_empty.uses_external_storage());
+        assert!(matches!(
+            r_rev_empty.resolved_query,
+            ResolvedNode::ItemfileMatch { .. }
+        ));
+
+        let r_proj = Resolver::new_nowarn("itemdata:", &reg).unwrap();
+        assert!(r_proj.uses_external_storage());
+        assert!(!r_proj.returns_items());
+        assert!(matches!(
+            r_proj.resolved_query,
+            ResolvedNode::ItemfileProjection { .. }
+        ));
+
+        let r_and =
+            Resolver::new_nowarn("project:S3 & itemdata:", &reg).unwrap();
+        assert!(r_and.uses_external_storage());
+        assert!(!r_and.returns_items());
+        assert!(matches!(
+            r_and.resolved_query,
+            ResolvedNode::And(ref xs)
+                if xs.iter().any(|n| {
+                    matches!(n, ResolvedNode::ItemfileProjection { .. })
+                })
+        ));
+    }
+
+    #[test]
+    fn test_resolver_allows_itemdata_set_ops_and_single_projections() {
+        let reg = TagRegistry::with_standard();
+        for q in [
+            "itemdata: | project:",
+            "itemdata: & project:",
+            "itemdata: -: project:",
+            "itemdata: & itemfile:",
+            "project: & itemdata:*TODO*",
+            "project: - itemdata:*TODO*",
+        ] {
+            let r = Resolver::new_nowarn(q, &reg)
+                .unwrap_or_else(|e| panic!("expected ok for {q}: {e}"));
+            assert!(r.uses_external_storage(), "{q}");
+            assert!(!r.returns_items(), "expected projection for {q}");
+        }
+        for q in ["project:alpha | itemdata:", "itemdata:*TODO* | project:"] {
+            let r = Resolver::new_nowarn(q, &reg)
+                .unwrap_or_else(|e| panic!("expected ok for {q}: {e}"));
+            assert!(r.uses_external_storage(), "{q}");
+            assert!(r.returns_items(), "expected flat list for {q}");
+        }
+    }
+
+    #[test]
+    fn test_parenthesized_itemdata_projection_comparison_preserves_context() {
+        let reg = TagRegistry::with_standard();
+        let r =
+            Resolver::new_nowarn(r#"(project:A & itemdata:) := "hello""#, &reg)
+                .unwrap();
+        assert!(r.uses_external_storage());
+        assert!(r.returns_items());
+        assert!(matches!(
+            r.resolved_query,
+            ResolvedNode::And(ref xs)
+                if xs.iter().any(|n| matches!(n, ResolvedNode::Match { .. }))
+                    && xs.iter().any(|n| {
+                        matches!(n, ResolvedNode::ItemfileMatch { .. })
+                    })
+        ));
+    }
+
+    #[test]
+    fn test_itemdata_projection_order_itemdata_unsupported_and_random_ok() {
+        let reg = TagRegistry::with_standard();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let order_itemdata = [Order::Type {
+            tag_type: TagType::Base(SType::Itemdata),
+            desc: false,
+        }];
+        for q in ["itemdata:", "itemdata: | project:"] {
+            let err = Resolver::new_nowarn(q, &reg)
+                .unwrap()
+                .with_order(&order_itemdata, None, &conn)
+                .err()
+                .expect("expected order error");
+            assert!(
+                err.to_string()
+                    .contains("ordering by 'itemdata' is not supported"),
+                "unexpected error for {q}: {err}"
+            );
+        }
+        let r_rand = Resolver::new_nowarn("itemdata:", &reg)
+            .unwrap()
+            .with_order(&[Order::Random], Some(42), &conn)
+            .unwrap();
+        assert_eq!(r_rand.label_order().len(), 1);
+        assert!(r_rand.label_order_types().is_empty());
+    }
+
+    #[test]
+    fn test_resolver_itemdata_error_messages_match_behavior() {
+        let reg = TagRegistry::with_standard();
+        assert!(
+            Resolver::new_nowarn("itemdata: | project:", &reg).is_ok(),
+            "itemdata: with Projection should succeed"
+        );
+        for q in [
+            "itemdata:*TODO* | (project: &: status:)",
+            "itemdata: &: count()",
+            "parentdir: &: itemdata:",
+        ] {
+            let err = Resolver::new_nowarn(q, &reg)
+                .err()
+                .expect("expected nest error")
+                .to_string();
+            assert!(
+                err.contains(
+                    "'itemdata:' cannot be combined with a Nest query"
+                ),
+                "unexpected error for {q}: {err}"
+            );
+            assert!(!err.contains("Projection or Nest"), "stale msg: {err}");
+        }
+        let lens = Lens::base_standard();
+        let lg_err = resolve_query_node(
+            &lens,
+            QueryNode::base_nest(Operand::LabelGrouping {
+                tag_type: TagType::Base(SType::Itemdata),
+                pattern: "foo*".to_string(),
+            }),
+        )
+        .err()
+        .expect("expected label grouping error")
+        .to_string();
+        assert!(
+            lg_err.contains("'itemdata:' cannot be used with label grouping"),
+            "unexpected label grouping error: {lg_err}"
+        );
+    }
+
+    #[test]
+    fn test_resolver_rejects_unsupported_itemdata_usages() {
+        let reg = TagRegistry::with_standard();
+        for q in [
+            "count(itemdata:*)",
+            "itemdata:* & (parentdir: &: count())",
+            "itemdata:* & (parentdir: &: extension:)",
+            "itemdata: | (parentdir: &: extension:)",
+            "parentdir: &: itemdata:",
+            r#"(itemdata: + "x")"#,
+            "itemdata: > size:",
+        ] {
+            assert!(
+                Resolver::new_nowarn(q, &reg).is_err(),
+                "expected error for unsupported query: {q}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolver_rejects_order_by_itemdata() {
+        let reg = TagRegistry::with_standard();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let order = [Order::Type {
+            tag_type: TagType::Base(SType::Itemdata),
+            desc: false,
+        }];
+        for q in ["itemdata:*", "extension:txt"] {
+            let err = Resolver::new_nowarn(q, &reg)
+                .unwrap()
+                .with_order(&order, None, &conn)
+                .err()
+                .expect("expected order error");
+            assert!(
+                err.to_string()
+                    .contains("ordering by 'itemdata' is not supported"),
+                "unexpected error for {q}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolved_node_candidate_query_drops_external_diff_rhs() {
+        let reg = TagRegistry::with_standard();
+        let r =
+            Resolver::new_nowarn(r#"project:A - itemdata:*x*"#, &reg).unwrap();
+        let cand = r.resolved_query.candidate_query();
+        assert!(!cand.uses_external_storage());
+        assert!(matches!(cand, ResolvedNode::Match { .. }));
+
+        let r2 = Resolver::new_nowarn("itemdata:*", &reg).unwrap();
+        let cand2 = r2.resolved_query.candidate_query();
+        assert!(!cand2.uses_external_storage());
+        assert!(matches!(
+            cand2,
+            ResolvedNode::Match {
+                tag_type: TagType::Base(SType::Itemfile),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_resolver_rejects_malformed_itemdata_glob() {
+        let reg = TagRegistry::with_standard();
+        assert!(Resolver::new_nowarn("itemdata:[abc", &reg).is_err());
+    }
+
+    #[test]
+    fn test_column_match_on_itemdata_preserves_label() {
+        let lens = Lens::base_standard();
+        let node = resolve_query_node(
+            &lens,
+            QueryNode::ColumnMatch {
+                tag: SType::Itemdata,
+                label: Label::from("abc"),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            node,
+            ResolvedNode::ItemfileMatch { label, .. }
+                if label.as_str() == "abc"
+        ));
+    }
+
+    #[test]
+    fn test_resolver_with_external_read_and_candidate_resolver() {
+        let reg = TagRegistry::with_standard();
+        let r = Resolver::new_nowarn("itemdata:*x* - project:A", &reg)
+            .unwrap()
+            .with_external_read(true, false);
+        assert!(r.itemfile_storage.strict_errors);
+        assert!(!r.itemfile_storage.attach_tags);
+
+        let r2 = r.with_external_read(false, true);
+        assert!(!r2.itemfile_storage.strict_errors);
+        assert!(r2.itemfile_storage.attach_tags);
+
+        let cand = r2.candidate_resolver();
+        assert!(!cand.uses_external_storage());
+        assert!(!cand.itemfile_storage.strict_errors);
+        assert!(cand.itemfile_storage.attach_tags);
     }
 }

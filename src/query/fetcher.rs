@@ -43,7 +43,40 @@ impl<'a> Fetcher<'a> {
         self.fetch_from(&Src::OneView, n, offset)
     }
 
+    pub fn fetch_with_warnings(
+        &self,
+        n: usize,
+        offset: usize,
+        sink: &mut dyn crate::query::error::WarningSink,
+    ) -> Result<Vec<Item>> {
+        self.fetch_from_with_warnings(&Src::OneView, n, offset, sink)
+    }
+
     pub fn fetch_from(
+        &self,
+        src: &Src,
+        n: usize,
+        offset: usize,
+    ) -> Result<Vec<Item>> {
+        self.fetch_from_with_warnings(src, n, offset, &mut Vec::new())
+    }
+
+    pub fn fetch_from_with_warnings(
+        &self,
+        src: &Src,
+        n: usize,
+        offset: usize,
+        sink: &mut dyn crate::query::error::WarningSink,
+    ) -> Result<Vec<Item>> {
+        if self.resolver.uses_external_storage() {
+            return crate::query::itemfile_fetch::fetch_itemfile_query(
+                self, src, n, offset, sink,
+            );
+        }
+        self.fetch_from_sql(src, n, offset)
+    }
+
+    pub(crate) fn fetch_from_sql(
         &self,
         src: &Src,
         n: usize,
@@ -81,7 +114,20 @@ impl<'a> Fetcher<'a> {
         Ok(results)
     }
 
-    pub fn fetch_for_eval(&self, n: usize, offset: usize) -> Result<Vec<Item>> {
+    pub fn fetch_for_eval(
+        &self,
+        n: usize,
+        offset: usize,
+        sink: &mut dyn crate::query::error::WarningSink,
+    ) -> Result<Vec<Item>> {
+        if self.resolver.uses_external_storage() {
+            return self.fetch_from_with_warnings(
+                &Src::OneView,
+                n,
+                offset,
+                sink,
+            );
+        }
         use sea_query::PostgresQueryBuilder;
         let resolver = &self.resolver;
 
@@ -124,12 +170,13 @@ impl<'a> Fetcher<'a> {
                     }
                 } else if matches!(
                     tag_row.tag_type.as_str(),
-                    "content" | "tag" | "value"
+                    "definition" | "tag" | "value"
                 ) {
                     #[allow(deprecated)]
                     res.apply_raw_tag(tag_row);
                 }
             }
+            fill_definition_representative(&mut res);
             Ok(res)
         })? {
             let item = item?;
@@ -213,6 +260,7 @@ impl<'a> Fetcher<'a> {
             #[allow(deprecated)]
             res.apply_raw_tag(tag_row);
         }
+        fill_definition_representative(&mut res);
         Ok(res)
     }
 
@@ -318,7 +366,22 @@ impl<'a> Fetcher<'a> {
             }
         }
 
+        fill_definition_representative(&mut res);
         Ok(res)
+    }
+}
+
+/// Type / Tag 定義行は `definitions.parquet` に `name` 列を持たないため、
+/// user の `name:` 上書きが無く representative が空の場合、`definition` を代表名にする。
+fn fill_definition_representative(item: &mut Item) {
+    if item.representative.is_empty()
+        && matches!(item.item_kind, ItemKind::Type | ItemKind::Tag)
+    {
+        if let Some(def) = item.get_tag_value("definition") {
+            item.representative =
+                vec![crate::types::TypedTag::new(SType::Definition, def)]
+                    .into();
+        }
     }
 }
 

@@ -1,6 +1,8 @@
 use super::sql::{self, UserTagDelete};
 use crate::db::{Col, Store, TargetTable, Tbl};
-use crate::types::{BiticalType, ItemId, Origin, SType, TagType, TypedTag};
+use crate::types::{
+    BiticalType, ItemId, ItemKind, Origin, SType, TagType, TypedTag,
+};
 use crate::util::{parquet_query, IdenExt, ParquetExt, SelectExt};
 use anyhow::Result;
 use sea_query::{Expr, Order, PostgresQueryBuilder, Query, UnionType};
@@ -10,10 +12,12 @@ use strum::IntoEnumIterator;
 pub enum WriteAction {
     Add {
         item: ItemId,
+        kind: ItemKind,
         tags: Vec<TagOp>,
     },
     Delete {
         item: ItemId,
+        kind: ItemKind,
         tags: Vec<DeleteTarget>,
     },
 }
@@ -28,9 +32,11 @@ impl WriteAction {
 
     pub(crate) fn with_item(self, item: ItemId) -> Self {
         match self {
-            WriteAction::Add { tags, .. } => WriteAction::Add { item, tags },
-            WriteAction::Delete { tags, .. } => {
-                WriteAction::Delete { item, tags }
+            WriteAction::Add { kind, tags, .. } => {
+                WriteAction::Add { item, kind, tags }
+            }
+            WriteAction::Delete { kind, tags, .. } => {
+                WriteAction::Delete { item, kind, tags }
             }
         }
     }
@@ -39,7 +45,7 @@ impl WriteAction {
         &self,
     ) -> impl Iterator<Item = (ItemId, &TypedTag)> {
         let (item, ops) = match self {
-            WriteAction::Add { item, tags } => (*item, tags.as_slice()),
+            WriteAction::Add { item, tags, .. } => (*item, tags.as_slice()),
             WriteAction::Delete { item, .. } => (*item, &[][..]),
         };
         ops.iter().filter_map(move |op| match op {
@@ -107,40 +113,77 @@ fn is_rank_delete(target: &DeleteTarget) -> bool {
     }
 }
 
-fn rank_target_map<'a>(
-    id: i64,
-    item_ranks: &'a mut rustc_hash::FxHashMap<i64, i64>,
-    file_ranks: &'a mut rustc_hash::FxHashMap<i64, i64>,
-) -> &'a mut rustc_hash::FxHashMap<i64, i64> {
+fn non_file_target(id: i64, kind: ItemKind) -> Option<TargetTable> {
     if Origin::within(id) == Origin::File {
-        file_ranks
+        return None;
+    }
+    if Origin::within(id) == Origin::Builtin
+        || matches!(kind, ItemKind::Type | ItemKind::Tag)
+    {
+        Some(TargetTable::Definitions)
     } else {
-        item_ranks
+        Some(TargetTable::ItemReferences)
+    }
+}
+
+#[derive(Default)]
+struct RankTargets {
+    items: rustc_hash::FxHashMap<i64, i64>,
+    defs: rustc_hash::FxHashMap<i64, i64>,
+    files: rustc_hash::FxHashMap<i64, i64>,
+}
+
+impl RankTargets {
+    fn map_mut(
+        &mut self,
+        id: i64,
+        kind: ItemKind,
+    ) -> &mut rustc_hash::FxHashMap<i64, i64> {
+        match non_file_target(id, kind) {
+            None => &mut self.files,
+            Some(TargetTable::Definitions) => &mut self.defs,
+            Some(_) => &mut self.items,
+        }
+    }
+
+    fn initial_rank(
+        &self,
+        registry: &crate::tag::TagRegistry,
+        id: i64,
+        kind: ItemKind,
+    ) -> i64 {
+        let map = match non_file_target(id, kind) {
+            None => &self.files,
+            Some(TargetTable::Definitions) => &self.defs,
+            Some(_) => &self.items,
+        };
+        map.get(&id)
+            .copied()
+            .unwrap_or_else(|| builtin_default_rank(registry, id))
     }
 }
 
 fn record_rank_change(
     registry: &crate::tag::TagRegistry,
     action: &WriteAction,
-    item_ranks: &mut rustc_hash::FxHashMap<i64, i64>,
-    file_ranks: &mut rustc_hash::FxHashMap<i64, i64>,
+    targets: &mut RankTargets,
 ) {
     match action {
-        WriteAction::Delete { item, tags } => {
+        WriteAction::Delete { item, kind, tags } => {
             if !tags.iter().any(is_rank_delete) {
                 return;
             }
             let id = item.as_i64();
             let rank = builtin_default_rank(registry, id);
-            rank_target_map(id, item_ranks, file_ranks).insert(id, rank);
+            targets.map_mut(id, *kind).insert(id, rank);
         }
-        WriteAction::Add { item, tags } => {
+        WriteAction::Add { item, kind, tags } => {
             let Some(val) = tags.iter().find_map(extract_rank_op) else {
                 return;
             };
             let id = item.as_i64();
             let rank = builtin_default_rank(registry, id) + val;
-            rank_target_map(id, item_ranks, file_ranks).insert(id, rank);
+            targets.map_mut(id, *kind).insert(id, rank);
         }
     }
 }
@@ -148,41 +191,23 @@ fn record_rank_change(
 fn resolve_target_ranks(
     registry: &crate::tag::TagRegistry,
     actions: &[WriteAction],
-) -> (
-    rustc_hash::FxHashMap<i64, i64>,
-    rustc_hash::FxHashMap<i64, i64>,
-) {
-    let mut item_ranks = rustc_hash::FxHashMap::default();
-    let mut file_ranks = rustc_hash::FxHashMap::default();
+) -> RankTargets {
+    let mut targets = RankTargets::default();
     for action in actions {
-        record_rank_change(registry, action, &mut item_ranks, &mut file_ranks);
+        record_rank_change(registry, action, &mut targets);
     }
-    (item_ranks, file_ranks)
+    targets
 }
 
-fn determine_initial_rank(
-    item_ranks: &rustc_hash::FxHashMap<i64, i64>,
-    registry: &crate::tag::TagRegistry,
-    id: i64,
-) -> i64 {
-    if let Some(&rank) = item_ranks.get(&id) {
-        return rank;
-    }
-    builtin_default_rank(registry, id)
-}
+type IrInsertRow = (i64, Option<i64>, String);
+type DefInsertRow = (i64, Option<i64>, String, String);
 
-type IrInsertRow = (i64, Option<i64>, Option<String>, String, String);
-
-fn write_item_references_set(
+fn apply_ranks_and_save(
     store: &Store,
-    inserts: Vec<IrInsertRow>,
+    tmp: Tbl,
+    path: &std::path::Path,
     rank_updates: Vec<(i64, i64)>,
-    cascade_ids: &[i64],
 ) -> Result<()> {
-    let path = store.path_for_target(TargetTable::ItemReferences);
-    let tmp = Tbl::Target;
-    sql::item_references_write(&path.to_string_lossy(), inserts, cascade_ids)
-        .create_table_as(&store.conn, tmp)?;
     if !rank_updates.is_empty() {
         let staging = Tbl::Item;
         sql::rank_staging_query(rank_updates)
@@ -195,9 +220,35 @@ fn write_item_references_set(
         .from(tmp)
         .order_by(Col::ItemId, Order::Asc)
         .to_owned()
-        .save_parquet(&store.conn, &path)?;
+        .save_parquet(&store.conn, path)?;
     tmp.drop_table(&store.conn)?;
     Ok(())
+}
+
+fn write_item_references_set(
+    store: &Store,
+    inserts: Vec<IrInsertRow>,
+    rank_updates: Vec<(i64, i64)>,
+    cascade_ids: &[i64],
+) -> Result<()> {
+    let path = store.path_for_target(TargetTable::ItemReferences);
+    let tmp = Tbl::Target;
+    sql::item_references_write(&path.to_string_lossy(), inserts, cascade_ids)
+        .create_table_as(&store.conn, tmp)?;
+    apply_ranks_and_save(store, tmp, &path, rank_updates)
+}
+
+fn write_definitions_set(
+    store: &Store,
+    inserts: Vec<DefInsertRow>,
+    rank_updates: Vec<(i64, i64)>,
+    cascade_ids: &[i64],
+) -> Result<()> {
+    let path = store.path_for_target(TargetTable::Definitions);
+    let tmp = Tbl::Target;
+    sql::definitions_write(&path.to_string_lossy(), inserts, cascade_ids)
+        .create_table_as(&store.conn, tmp)?;
+    apply_ranks_and_save(store, tmp, &path, rank_updates)
 }
 
 fn write_file_and_removed_ranks_set(
@@ -236,7 +287,7 @@ fn count_changes(actions: &[WriteAction]) -> (usize, usize) {
     for action in actions {
         match action {
             WriteAction::Add { tags, .. } => updated += tags.len(),
-            WriteAction::Delete { item, tags } => {
+            WriteAction::Delete { item, tags, .. } => {
                 for target in tags {
                     match target {
                         DeleteTarget::Tag(_) => removed_tags += 1,
@@ -293,30 +344,31 @@ pub fn write(
 
     // 1. Volatile/Settling → Stored 採番
     let (resolved, new_item_ids) = resolve_volatiles(store, actions)?;
-    // 2. 未実体化の組み込み型定義（Sys 区画・行なし）に kind/content/name を補う
+    // 2. 未実体化の組み込み型定義（Sys 区画・行なし）に kind/definition を補う
     let resolved = inject_builtin_definitions(store, registry, resolved)?;
     modified_types.extend(definition_partition_types(store, &resolved));
     modified_types.retain(|t| !registry.is_excluded_from_tags(t));
 
-    let (item_ranks, file_ranks) = resolve_target_ranks(registry, &resolved);
+    let ranks = resolve_target_ranks(registry, &resolved);
 
     // 3. カウント
     let (updated, deleted) = count_changes(&resolved);
 
     // 4. 変更を収集
-    type IrInsertRow = (i64, Option<i64>, Option<String>, String, String);
     let mut ir_inserts: Vec<IrInsertRow> = vec![];
+    let mut def_inserts: Vec<DefInsertRow> = vec![];
     let mut ut_inserts: Vec<(i64, TypedTag)> = vec![];
     let mut ut_deletes: Vec<UserTagDelete> = vec![];
-    let mut user_cascade: Vec<i64> = vec![]; // User/System item_id カスケード削除
-    let mut file_cascade: Vec<i64> = vec![]; // File item_id カスケード削除
+    let mut item_cascade: Vec<i64> = vec![];
+    let mut def_cascade: Vec<i64> = vec![];
+    let mut file_cascade: Vec<i64> = vec![];
 
     for action in resolved {
         match action {
-            WriteAction::Add { item, tags } => {
+            WriteAction::Add { item, kind, tags } => {
                 let item_id = item.as_i64();
                 let mut item_kind: Option<String> = None;
-                let mut content: Option<String> = None;
+                let mut definition: Option<String> = None;
 
                 for op in tags {
                     let tag = match op {
@@ -326,43 +378,42 @@ pub fn write(
                         TagType::Base(SType::ItemKind) => {
                             item_kind = Some(tag.as_str())
                         }
-                        TagType::Base(SType::Content) => {
-                            content = Some(tag.as_str())
+                        TagType::Base(SType::Definition) => {
+                            definition = Some(tag.as_str())
                         }
                         _ => ut_inserts.push((item_id, tag)),
                     }
                 }
 
-                if item_kind.is_some() || content.is_some() {
-                    let rank =
-                        determine_initial_rank(&item_ranks, registry, item_id);
-                    let name_str = (Origin::within(item_id) == Origin::Builtin)
-                        .then(|| {
-                            let offset =
-                                (item_id - Origin::Builtin.block_lo()) as u32;
-                            registry
-                                .builtin_name_for_offset(offset)
-                                .map(|s| s.to_string())
-                        })
-                        .flatten();
-                    ir_inserts.push((
-                        item_id,
-                        Some(rank),
-                        name_str,
-                        item_kind.unwrap_or_default(),
-                        content.unwrap_or_default(),
-                    ));
+                if item_kind.is_some() || definition.is_some() {
+                    let rank = ranks.initial_rank(registry, item_id, kind);
+                    let kind_str =
+                        item_kind.unwrap_or_else(|| kind.as_str().to_string());
+                    if matches!(kind_str.as_str(), "type" | "tag")
+                        || definition.is_some()
+                    {
+                        def_inserts.push((
+                            item_id,
+                            Some(rank),
+                            kind_str,
+                            definition.unwrap_or_default(),
+                        ));
+                    } else {
+                        ir_inserts.push((item_id, Some(rank), kind_str));
+                    }
                 }
             }
-            WriteAction::Delete { item, tags } => {
+            WriteAction::Delete { item, kind, tags } => {
                 let item_id = item.as_i64();
                 for target in tags {
                     match target {
                         DeleteTarget::Type(TagType::Base(SType::ItemId)) => {
-                            if Origin::within(item_id) == Origin::File {
-                                file_cascade.push(item_id);
-                            } else {
-                                user_cascade.push(item_id);
+                            match non_file_target(item_id, kind) {
+                                None => file_cascade.push(item_id),
+                                Some(TargetTable::Definitions) => {
+                                    def_cascade.push(item_id)
+                                }
+                                Some(_) => item_cascade.push(item_id),
                             }
                         }
                         DeleteTarget::Type(tt) => {
@@ -393,16 +444,24 @@ pub fn write(
     let casts: Vec<(TagType, BiticalType)> =
         cast_migration.into_iter().collect();
 
-    // 5. 書き込み（順序固定: item_references → user_tags → rank 更新）
+    // 5. 書き込み（順序固定: item_references / definitions → user_tags → rank 更新）
     if !ir_inserts.is_empty()
-        || !item_ranks.is_empty()
-        || !user_cascade.is_empty()
+        || !ranks.items.is_empty()
+        || !item_cascade.is_empty()
     {
-        let updates: Vec<(i64, i64)> = item_ranks.into_iter().collect();
-        write_item_references_set(store, ir_inserts, updates, &user_cascade)?;
+        let updates: Vec<(i64, i64)> = ranks.items.into_iter().collect();
+        write_item_references_set(store, ir_inserts, updates, &item_cascade)?;
     }
-    let all_cascade: Vec<i64> = user_cascade
+    if !def_inserts.is_empty()
+        || !ranks.defs.is_empty()
+        || !def_cascade.is_empty()
+    {
+        let updates: Vec<(i64, i64)> = ranks.defs.into_iter().collect();
+        write_definitions_set(store, def_inserts, updates, &def_cascade)?;
+    }
+    let all_cascade: Vec<i64> = item_cascade
         .iter()
+        .chain(def_cascade.iter())
         .chain(file_cascade.iter())
         .copied()
         .collect();
@@ -421,8 +480,8 @@ pub fn write(
         )
         .save_parquet(&store.conn, &path)?;
     }
-    if !file_ranks.is_empty() {
-        let updates: Vec<(i64, i64)> = file_ranks.into_iter().collect();
+    if !ranks.files.is_empty() {
+        let updates: Vec<(i64, i64)> = ranks.files.into_iter().collect();
         write_file_and_removed_ranks_set(store, updates)?;
     }
     if !file_cascade.is_empty() {
@@ -531,16 +590,20 @@ fn resolve_volatiles(
         .map(|action| match action {
             WriteAction::Add {
                 item: ItemId::Volatile(c),
+                kind,
                 tags,
             } => WriteAction::Add {
                 item: ItemId::Stored(*mapping.get(&c).unwrap()),
+                kind,
                 tags,
             },
             WriteAction::Add {
                 item: ItemId::Settling(_, c),
+                kind,
                 tags,
             } => WriteAction::Add {
                 item: ItemId::Stored(*mapping.get(&c).unwrap()),
+                kind,
                 tags,
             },
             other => other,
@@ -554,8 +617,8 @@ fn resolve_volatiles(
 // 組み込み型定義（Sys 区画）の初回実体化
 // ──────────────────────────────────────────────
 
-// Sys 区画の id を持つが item_references にまだ行が無い Add に、
-// registry から導出した kind/content/name を補って行を作れるようにする。
+// Sys 区画の id を持つが definitions にまだ行が無い Add に、
+// registry から導出した kind/definition を補って行を作れるようにする。
 // 行が既にあれば触らない（通常の rank/tag 更新に任せる）。
 fn inject_builtin_definitions(
     store: &Store,
@@ -582,7 +645,11 @@ fn inject_builtin_definitions(
     Ok(actions
         .into_iter()
         .map(|action| match action {
-            WriteAction::Add { item, mut tags } if item.is_stored() => {
+            WriteAction::Add {
+                item,
+                kind,
+                mut tags,
+            } if item.is_stored() => {
                 let id = item.as_i64();
                 if Origin::within(id) == Origin::Builtin
                     && !existing.contains(&id)
@@ -595,38 +662,40 @@ fn inject_builtin_definitions(
                             "type",
                         )));
                         tags.push(TagOp::Append(TypedTag::new(
-                            SType::Content,
+                            SType::Definition,
                             name.to_string(),
                         )));
                     }
                 }
-                WriteAction::Add { item, tags }
+                WriteAction::Add { item, kind, tags }
             }
             other => other,
         })
         .collect())
 }
 
-// 指定 id のうち、既に item_references に行があるものの集合を返す。
+// 指定 id のうち、既に definitions / item_references に行があるものの集合を返す。
 pub(super) fn existing_item_ids(
     store: &Store,
     ids: &[i64],
 ) -> Result<std::collections::HashSet<i64>> {
-    let path = store.path_for_target(TargetTable::ItemReferences);
-    if !path.exists() {
-        return Ok(Default::default());
+    let mut out = std::collections::HashSet::new();
+    for (target, tbl) in [
+        (TargetTable::Definitions, Tbl::Definitions),
+        (TargetTable::ItemReferences, Tbl::ItemReferences),
+    ] {
+        let path = store.path_for_target(target);
+        if !path.exists() {
+            continue;
+        }
+        let sql = Query::select()
+            .column(Col::ItemId)
+            .from_subquery(parquet_query(&path.to_string_lossy()), tbl)
+            .and_where(Expr::col(Col::ItemId).is_in(ids.to_vec()))
+            .to_owned();
+        out.extend(crate::query::fetcher::fetch_ids(&store.conn, &sql)?);
     }
-    let sql = Query::select()
-        .column(Col::ItemId)
-        .from_subquery(
-            parquet_query(&path.to_string_lossy()),
-            Tbl::ItemReferences,
-        )
-        .and_where(Expr::col(Col::ItemId).is_in(ids.to_vec()))
-        .to_owned();
-    Ok(crate::query::fetcher::fetch_ids(&store.conn, &sql)?
-        .into_iter()
-        .collect())
+    Ok(out)
 }
 
 // ──────────────────────────────────────────────
@@ -679,6 +748,7 @@ mod tests {
     fn add(id: i64, ops: Vec<TagOp>) -> WriteAction {
         WriteAction::Add {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: ops,
         }
     }
@@ -686,6 +756,7 @@ mod tests {
     fn del(id: i64, targets: Vec<DeleteTarget>) -> WriteAction {
         WriteAction::Delete {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: targets,
         }
     }
@@ -743,16 +814,18 @@ mod tests {
     fn write_action_variants_are_constructible() {
         let add = WriteAction::Add {
             item: ItemId::Volatile(0),
+            kind: ItemKind::Tag,
             tags: vec![
                 TagOp::Append(TypedTag::new("project", "A")),
                 TagOp::Append(TypedTag::new(SType::ItemKind, "tag")),
-                TagOp::Append(TypedTag::new(SType::Content, "project:A")),
+                TagOp::Append(TypedTag::new(SType::Definition, "project:A")),
             ],
         };
         assert!(matches!(add, WriteAction::Add { .. }));
 
         let del = WriteAction::Delete {
             item: ItemId::Stored(42),
+            kind: ItemKind::Item,
             tags: vec![
                 DeleteTarget::Type(TagType::from("project")),
                 DeleteTarget::Tag(TypedTag::new("project", "A")),
@@ -796,6 +869,7 @@ mod tests {
             &registry,
             vec![WriteAction::Add {
                 item: ItemId::Volatile(0),
+                kind: ItemKind::Item,
                 tags: vec![TagOp::Append(TypedTag::new(SType::Rank, 9i64))],
             }],
             None,
@@ -832,6 +906,7 @@ mod tests {
             &registry,
             vec![WriteAction::Add {
                 item: ItemId::Volatile(0),
+                kind: ItemKind::Item,
                 tags: vec![TagOp::Append(TypedTag::new("category", "docs"))],
             }],
             None,
@@ -868,6 +943,7 @@ mod tests {
             &registry,
             vec![WriteAction::Add {
                 item: ItemId::Volatile(0),
+                kind: ItemKind::Item,
                 tags: vec![TagOp::Append(TypedTag::new("category", "docs"))],
             }],
             None,
@@ -885,10 +961,12 @@ mod tests {
         let actions = vec![
             WriteAction::Add {
                 item: ItemId::from(1),
+                kind: ItemKind::Item,
                 tags: vec![TagOp::Append(TypedTag::new("project", "alpha"))],
             },
             WriteAction::Delete {
                 item: ItemId::from(1),
+                kind: ItemKind::Item,
                 tags: vec![
                     DeleteTarget::Tag(TypedTag::new("status", "done")),
                     DeleteTarget::Type(TagType::Custom("priority".to_string())),
@@ -917,6 +995,7 @@ mod tests {
         let registry = TagRegistry::with_standard();
         let actions = vec![WriteAction::Add {
             item: ItemId::from(1),
+            kind: ItemKind::Item,
             tags: vec![TagOp::Append(TypedTag::new("mtime", "2026-01-01"))],
         }];
 
@@ -972,16 +1051,21 @@ mod tests {
         let actions = vec![
             WriteAction::Add {
                 item: ItemId::Volatile(0),
+                kind: ItemKind::Tag,
                 tags: vec![
                     TagOp::Append(TypedTag::new(SType::ItemKind, "tag")),
-                    TagOp::Append(TypedTag::new(SType::Content, "project:foo")),
+                    TagOp::Append(TypedTag::new(
+                        SType::Definition,
+                        "project:foo",
+                    )),
                 ],
             },
             WriteAction::Add {
                 item: ItemId::Volatile(1),
+                kind: ItemKind::Type,
                 tags: vec![
                     TagOp::Append(TypedTag::new(SType::ItemKind, "type")),
-                    TagOp::Append(TypedTag::new(SType::Content, "score")),
+                    TagOp::Append(TypedTag::new(SType::Definition, "score")),
                 ],
             },
         ];
@@ -1029,10 +1113,11 @@ mod tests {
             &registry,
             vec![WriteAction::Add {
                 item: ItemId::Volatile(0),
+                kind: ItemKind::Tag,
                 tags: vec![
                     TagOp::Append(TypedTag::new(SType::ItemKind, "tag")),
                     TagOp::Append(TypedTag::new(
-                        SType::Content,
+                        SType::Definition,
                         "project:orphan",
                     )),
                 ],
@@ -1048,6 +1133,7 @@ mod tests {
             &registry,
             vec![WriteAction::Delete {
                 item: ItemId::Stored(id),
+                kind: ItemKind::Tag,
                 tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemId))],
             }],
             None,
@@ -1071,6 +1157,7 @@ mod tests {
             &registry,
             vec![WriteAction::Add {
                 item: ItemId::Stored(id),
+                kind: ItemKind::File,
                 tags: vec![TagOp::Append(TypedTag::new("memo", "keep"))],
             }],
             None,
@@ -1223,17 +1310,14 @@ fn push_stored_definition(
     id: i64,
     out: &mut rustc_hash::FxHashSet<String>,
 ) {
-    let path = store.path_for_target(TargetTable::ItemReferences);
+    let path = store.path_for_target(TargetTable::Definitions);
     if !path.exists() {
         return;
     }
     let mut q = Query::select();
     q.column(Col::ItemKind)
-        .column(Col::Content)
-        .from_subquery(
-            parquet_query(&path.to_string_lossy()),
-            Tbl::ItemReferences,
-        )
+        .column(Col::Definition)
+        .from_subquery(parquet_query(&path.to_string_lossy()), Tbl::Definitions)
         .and_where(Expr::col(Col::ItemId).eq(id));
     let sql = q.to_string(PostgresQueryBuilder);
     let Ok(mut stmt) = store.conn.prepare(&sql) else {
@@ -1244,27 +1328,25 @@ fn push_stored_definition(
     }) else {
         return;
     };
-    if let Some(Ok((kind, content))) = rows.next() {
-        push_definition_type(out, &kind, &content);
+    if let Some(Ok((kind, definition))) = rows.next() {
+        push_definition_type(out, &kind, &definition);
     }
 }
 
-fn definition_kind_and_content(
-    tags: &[TagOp],
-) -> (Option<String>, Option<String>) {
+fn definition_kind_and_def(tags: &[TagOp]) -> (Option<String>, Option<String>) {
     let mut kind = None;
-    let mut content = None;
+    let mut definition = None;
     for op in tags {
         let tag = match op {
             TagOp::Append(t) | TagOp::Replace(t) => t,
         };
         match tag.tag_type() {
             TagType::Base(SType::ItemKind) => kind = Some(tag.as_str()),
-            TagType::Base(SType::Content) => content = Some(tag.as_str()),
+            TagType::Base(SType::Definition) => definition = Some(tag.as_str()),
             _ => {}
         }
     }
-    (kind, content)
+    (kind, definition)
 }
 
 fn definition_partition_types(
@@ -1274,21 +1356,21 @@ fn definition_partition_types(
     let mut out = rustc_hash::FxHashSet::default();
     for action in actions {
         match action {
-            WriteAction::Add { item, tags } => {
-                let (kind, content) = definition_kind_and_content(tags);
-                if let (Some(k), Some(c)) = (kind, content) {
-                    push_definition_type(&mut out, &k, &c);
+            WriteAction::Add { item, tags, .. } => {
+                let (kind, definition) = definition_kind_and_def(tags);
+                if let (Some(k), Some(d)) = (kind, definition) {
+                    push_definition_type(&mut out, &k, &d);
                 }
                 if let ItemId::Stored(id) = item {
                     push_stored_definition(store, *id, &mut out);
                 }
             }
-            WriteAction::Delete { item, tags } => {
+            WriteAction::Delete { item, tags, .. } => {
                 for target in tags {
                     let DeleteTarget::Tag(tag) = target else {
                         continue;
                     };
-                    if tag.tag_type() != TagType::Base(SType::Content) {
+                    if tag.tag_type() != TagType::Base(SType::Definition) {
                         continue;
                     }
                     push_definition_type(&mut out, "tag", &tag.as_str());
@@ -1338,7 +1420,7 @@ fn extract_action_tag_types(
 fn extract_cascade_item_ids(actions: &[WriteAction]) -> Vec<ItemId> {
     let mut ids = Vec::new();
     for action in actions {
-        if let WriteAction::Delete { item, tags } = action {
+        if let WriteAction::Delete { item, tags, .. } = action {
             for target in tags {
                 if matches!(
                     target,

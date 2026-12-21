@@ -158,9 +158,10 @@ fn type_prefers_stored_definition_over_volatile_duplicate() -> anyhow::Result<()
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Volatile(0),
+            kind: ttfm::types::ItemKind::Type,
             tags: vec![
                 TagOp::Append(TypedTag::new(SType::ItemKind, "type")),
-                TagOp::Append(TypedTag::new(SType::Content, "hash")),
+                TagOp::Append(TypedTag::new(SType::Definition, "hash")),
                 TagOp::Append(TypedTag::new(SType::Rank, 999)),
             ],
         }],
@@ -210,9 +211,10 @@ fn type_stored_row_shows_user_attached_tags() -> anyhow::Result<()> {
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Volatile(0),
+            kind: ttfm::types::ItemKind::Type,
             tags: vec![
                 TagOp::Append(TypedTag::new(SType::ItemKind, "type")),
-                TagOp::Append(TypedTag::new(SType::Content, "hash")),
+                TagOp::Append(TypedTag::new(SType::Definition, "hash")),
                 TagOp::Append(TypedTag::new(SType::Rank, 999)),
             ],
         }],
@@ -1549,6 +1551,98 @@ fn multiple_type_cast_in_single_command_is_rejected() -> anyhow::Result<()> {
 }
 
 #[test]
+fn multiple_type_cast_error_lists_changing_types() -> anyhow::Result<()> {
+    let (store, reg, _tmp) = setup_with_files(&["a.txt"]);
+    edit(
+        &store,
+        &reg,
+        "filename:a.txt",
+        Some("lvl:1 memo2:2"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    edit(
+        &store,
+        &reg,
+        "type:lvl",
+        Some("bitical_type:double"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    edit(
+        &store,
+        &reg,
+        "type:memo2",
+        Some("bitical_type:integer"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    let err = edit(
+        &store,
+        &reg,
+        "type:lvl | type:memo2",
+        Some("bitical_type:string"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("multiple type cast is not supported in a single command")
+            && err.contains("changing bitical_type:")
+            && err.contains("lvl")
+            && err.contains("memo2"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn single_changing_cast_with_unset_string_type_succeeds() -> anyhow::Result<()>
+{
+    let (store, reg, _tmp) = setup_with_files(&["a.txt"]);
+    edit(
+        &store,
+        &reg,
+        "filename:a.txt",
+        Some("score:10 status:open"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    edit(
+        &store,
+        &reg,
+        "type:score",
+        Some("bitical_type:double"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    edit(
+        &store,
+        &reg,
+        "type:score | type:status",
+        Some("bitical_type:string"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    Ok(())
+}
+
+#[test]
 fn cast_to_uuid_is_rejected() -> anyhow::Result<()> {
     let (store, reg, _tmp) = setup_with_files(&["a.txt"]);
     let valid_uuid = "550e8400-e29b-41d4-a716-446655440000";
@@ -1866,6 +1960,76 @@ fn cast_reloads_type_configs_before_oneview_recreate() -> anyhow::Result<()> {
         &mut Vec::new(),
     )?;
     assert_eq!(res.results.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn comparison_string_and_non_string_on_cast_types_is_error(
+) -> anyhow::Result<()> {
+    let (store, reg, _tmp) = setup_with_files(&["main.rs"]);
+    edit(
+        &store,
+        &reg,
+        "filename:main.rs",
+        Some("score:10 lvl:2"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    edit(
+        &store,
+        &reg,
+        "type:score",
+        Some("bitical_type:string"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    edit(
+        &store,
+        &reg,
+        "type:lvl",
+        Some("bitical_type:double"),
+        QueryType::Tag,
+        None,
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    for q in ["score:>5", r#"lvl:>"abc""#] {
+        let err = ttfm::search::search(
+            &store,
+            &reg,
+            q,
+            SearchOptions::default(),
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(
+                "Comparison between String and non-String is not allowed"
+            ),
+            "unexpected error for {q}: {err}"
+        );
+    }
+    assert!(ttfm::search::search(
+        &store,
+        &reg,
+        r#"score:>"2""#,
+        SearchOptions::default(),
+        &mut Vec::new(),
+    )
+    .is_ok());
+    assert!(ttfm::search::search(
+        &store,
+        &reg,
+        "lvl:>1",
+        SearchOptions::default(),
+        &mut Vec::new(),
+    )
+    .is_ok());
     Ok(())
 }
 

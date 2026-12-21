@@ -410,7 +410,7 @@ fn item_references_sorted_by_item_id_after_add_item() {
     ttfm::tagging::add_item(&store, &registry, "type", "my_type_a").unwrap();
     ttfm::tagging::add_item(&store, &registry, "type", "my_type_b").unwrap();
 
-    let path = store.path_for_target(ttfm::db::TargetTable::ItemReferences);
+    let path = store.path_for_target(ttfm::db::TargetTable::Definitions);
     let sql = format!(
         "SELECT item_id FROM read_parquet('{}')",
         path.to_string_lossy()
@@ -427,7 +427,7 @@ fn item_references_sorted_by_item_id_after_add_item() {
     assert!(ids.len() >= 2, "should have both added items");
     assert!(
         ids.windows(2).all(|w| w[0] <= w[1]),
-        "item_references not sorted by item_id (ORDER BY missing): {:?}",
+        "definitions not sorted by item_id (ORDER BY missing): {:?}",
         ids
     );
 }
@@ -738,8 +738,14 @@ fn a_returning_file_keeps_its_system_rank() {
     index(&store, &registry, &[&root]);
     tag(&store, &registry, "filename:a.txt", "color:red");
     let id = find(&store, &registry, "filename:a.txt")[0].id;
-    ttfm::rank::set_rank_by_id(&store, &registry, id.as_i64(), true, 42)
-        .unwrap();
+    ttfm::rank::set_rank_by_id(
+        &store,
+        &registry,
+        id.as_i64(),
+        ttfm::types::ItemKind::File,
+        42,
+    )
+    .unwrap();
 
     let away = root.parent().unwrap().join("a.txt");
     std::fs::rename(root.join("a.txt"), &away).unwrap();
@@ -755,8 +761,14 @@ fn a_reindexed_file_keeps_its_system_rank() {
     let (store, registry, _d, root) = setup(&["a.txt"]);
     index(&store, &registry, &[&root]);
     let id = find(&store, &registry, "filename:a.txt")[0].id;
-    ttfm::rank::set_rank_by_id(&store, &registry, id.as_i64(), true, 42)
-        .unwrap();
+    ttfm::rank::set_rank_by_id(
+        &store,
+        &registry,
+        id.as_i64(),
+        ttfm::types::ItemKind::File,
+        42,
+    )
+    .unwrap();
 
     let later = SystemTime::now() + std::time::Duration::from_secs(120);
     filetime::set_file_mtime(

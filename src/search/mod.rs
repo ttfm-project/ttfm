@@ -44,6 +44,10 @@ pub struct SearchOptions {
     pub seed: crate::types::Seed,
     /// 高速・最小情報取得（タグ列刈り取り、キャッシュ非同期生成スキップ）
     pub short: bool,
+    /// 外部ストレージ読み込みエラーをスキップせず中断エラーにするか
+    pub strict_external: bool,
+    /// 非 Projection 時も読み込んだ外部ストレージ値を `item.tags` に載せるか
+    pub attach_external: bool,
 }
 
 impl Default for SearchOptions {
@@ -56,6 +60,8 @@ impl Default for SearchOptions {
             order: Vec::new(),
             seed: crate::types::Seed::Default,
             short: false,
+            strict_external: false,
+            attach_external: false,
         }
     }
 }
@@ -86,45 +92,70 @@ pub(crate) fn result_cache(store: &Store) -> CacheManager {
     CacheManager::new(store.db_dir.join("cache"), CACHE_MAX_BYTES)
 }
 
-/// クエリ文字列を使用してインデックスを検索します。
-pub fn search(
+fn can_use_cache(
+    resolver: &crate::query::lens_resolver::Resolver,
+    options: &SearchOptions,
+) -> bool {
+    let n = options.n.unwrap_or(0);
+    !resolver.uses_external_storage()
+        && !options.short
+        && options.cache
+        && (n > 0 || options.cid.is_some())
+}
+
+fn finish_resolver(
+    base: crate::query::lens_resolver::Resolver,
+    store: &Store,
+    options: &SearchOptions,
+    seed: Option<u64>,
+) -> Result<crate::query::lens_resolver::Resolver> {
+    Ok(base
+        .with_order(&options.order, seed, &store.conn)?
+        .with_short(options.short)
+        .with_external_read(options.strict_external, options.attach_external))
+}
+
+fn search_direct(
+    base_resolver: crate::query::lens_resolver::Resolver,
     store: &Store,
     registry: &TagRegistry,
     query: &str,
-    options: SearchOptions,
+    options: &SearchOptions,
+    random: bool,
     sink: &mut dyn crate::query::error::WarningSink,
 ) -> Result<SearchResponse> {
     let n = options.n.unwrap_or(0);
     let offset = options.offset.unwrap_or(0);
-    let random = options.order.iter().any(crate::types::Order::is_random);
-    if !random && options.seed != crate::types::Seed::Default {
-        return Err(crate::query::error::seed_requires_random_order());
-    }
+    let seed =
+        random.then(|| resolve_seed(options.seed, options.cid.as_deref()));
+    let resolver = finish_resolver(base_resolver, store, options, seed)?;
+    let (results, has_more, used_seed) = search_core(
+        &resolver,
+        &crate::db::Src::OneView,
+        store,
+        registry,
+        n,
+        offset,
+        seed,
+        sink,
+    )?;
+    let mut response =
+        SearchResponse::from_results(results, None, has_more, n, offset, query);
+    response.seed = used_seed;
+    Ok(response)
+}
 
-    // キャッシュ無効パス。short:true、cache:false、または「全件(n=0)かつ読み込む cid も無い」場合。
-    // cid があれば n に関わらずキャッシュ読みを試みる（下の有効パスへ）。
-    if options.short || !options.cache || (n == 0 && options.cid.is_none()) {
-        let seed =
-            random.then(|| resolve_seed(options.seed, options.cid.as_deref()));
-        let (results, has_more, used_seed) = search_core(
-            store,
-            registry,
-            query,
-            n,
-            offset,
-            &options.order,
-            seed,
-            sink,
-            options.short,
-        )?;
-        let mut response = SearchResponse::from_results(
-            results, None, has_more, n, offset, query,
-        );
-        response.seed = used_seed;
-        return Ok(response);
-    }
-
-    // ここから先はキャッシュ有効が確定。CacheManager は必ず生成する。
+fn search_cached(
+    base_resolver: crate::query::lens_resolver::Resolver,
+    store: &Store,
+    registry: &TagRegistry,
+    query: &str,
+    options: &SearchOptions,
+    random: bool,
+    sink: &mut dyn crate::query::error::WarningSink,
+) -> Result<SearchResponse> {
+    let n = options.n.unwrap_or(0);
+    let offset = options.offset.unwrap_or(0);
     let cache = result_cache(store);
     let seed_cid = (random && options.seed == crate::types::Seed::Default)
         .then(|| {
@@ -138,23 +169,23 @@ pub fn search(
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
         });
     let seed = random.then(|| resolve_seed(options.seed, seed_cid.as_deref()));
+    let resolver = finish_resolver(base_resolver, store, options, seed)?;
 
     if let Some(res) = cache::try_resolve_cache(
-        store, registry, &cache, query, &options, seed, sink,
+        store, registry, &cache, query, options, seed, &resolver, sink,
     )? {
         return Ok(res);
     }
 
     let (results, has_more, used_seed) = search_core(
+        &resolver,
+        &crate::db::Src::OneView,
         store,
         registry,
-        query,
         n,
         offset,
-        &options.order,
         seed,
         sink,
-        options.short,
     )?;
 
     let is_generating = options
@@ -183,6 +214,47 @@ pub fn search(
         SearchResponse::from_results(results, cid, has_more, n, offset, query);
     response.seed = used_seed;
     Ok(response)
+}
+
+/// クエリ文字列を使用してインデックスを検索します。
+pub fn search(
+    store: &Store,
+    registry: &TagRegistry,
+    query: &str,
+    options: SearchOptions,
+    sink: &mut dyn crate::query::error::WarningSink,
+) -> Result<SearchResponse> {
+    let random = options.order.iter().any(crate::types::Order::is_random);
+    if !random && options.seed != crate::types::Seed::Default {
+        return Err(crate::query::error::seed_requires_random_order());
+    }
+    if query.trim().is_empty() {
+        return Err(anyhow::anyhow!("Empty search query is not allowed"));
+    }
+
+    let base_resolver =
+        resolve(store, registry, query, options.strict_external, sink)?;
+    if can_use_cache(&base_resolver, &options) {
+        search_cached(
+            base_resolver,
+            store,
+            registry,
+            query,
+            &options,
+            random,
+            sink,
+        )
+    } else {
+        search_direct(
+            base_resolver,
+            store,
+            registry,
+            query,
+            &options,
+            random,
+            sink,
+        )
+    }
 }
 
 pub fn item_ids_query(ids: impl IntoIterator<Item = ItemId>) -> String {
@@ -276,39 +348,37 @@ fn resolve(
     store: &Store,
     registry: &TagRegistry,
     query: &str,
+    strict_external: bool,
     sink: &mut dyn crate::query::error::WarningSink,
 ) -> Result<crate::query::lens_resolver::Resolver> {
     let parsed = crate::query::parser::parse(query, sink)?;
-    let expanded = eval::expand_eval(parsed, store, registry, sink)?;
-    Ok(crate::query::lens_resolver::Resolver::from_node(
-        expanded, registry, sink,
-    )?
-    .with_store(store))
+    let expanded =
+        eval::expand_eval(parsed, store, registry, strict_external, sink)?;
+    crate::query::lens_resolver::Resolver::from_node(expanded, registry, sink)?
+        .with_store(store)
 }
 
-/// 検索のコア処理。resolver 生成・fetch・スカラー表示整形・ページングを行う。
-/// キャッシュには一切依存しない。
+/// 検索のコア処理。解決済み Resolver とソース（OneView / キャッシュ Parquet）
+/// からデータ取得・表示整形・n+1 ページングを行う。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn search_core(
+    resolver: &crate::query::lens_resolver::Resolver,
+    src: &crate::db::Src,
     store: &Store,
     registry: &TagRegistry,
-    query: &str,
     n: usize,
     offset: usize,
-    order: &[crate::types::Order],
     seed: Option<u64>,
     sink: &mut dyn crate::query::error::WarningSink,
-    short: bool,
 ) -> Result<(Vec<crate::response::Item>, bool, Option<u64>)> {
-    if query.trim().is_empty() {
-        return Err(anyhow::anyhow!("Empty search query is not allowed"));
-    }
-    let resolver = resolve(store, registry, query, sink)?
-        .with_order(order, seed, &store.conn)?
-        .with_short(short);
-    let fetcher = crate::query::fetcher::Fetcher::new(&resolver, &store.conn);
-
-    let mut results = fetcher.fetch(n, offset)?;
-    apply_post_fetch_formatting(&mut results, &resolver, registry, short);
+    let fetcher = crate::query::fetcher::Fetcher::new(resolver, &store.conn);
+    let mut results = fetcher.fetch_from_with_warnings(src, n, offset, sink)?;
+    apply_post_fetch_formatting(
+        &mut results,
+        resolver,
+        registry,
+        resolver.short(),
+    );
 
     let has_more = n > 0 && results.len() > n;
     if has_more {
@@ -339,7 +409,7 @@ pub fn result_shape(
     registry: &TagRegistry,
     query: &str,
 ) -> Result<ResultShape> {
-    let resolver = resolve(store, registry, query, &mut Vec::new())?;
+    let resolver = resolve(store, registry, query, false, &mut Vec::new())?;
     Ok(ResultShape {
         returns_items: resolver.returns_items(),
         applies_order: resolver.applies_order(),
@@ -598,5 +668,90 @@ mod tests {
             results[0].representative.tags[0].value(),
             Bitical::String("222.5".into())
         );
+    }
+
+    #[test]
+    fn test_can_use_cache_rules() -> Result<()> {
+        use crate::query::lens_resolver::Resolver;
+        let reg = TagRegistry::with_standard();
+        let plain = Resolver::new_nowarn("extension:txt", &reg)?;
+        let external = Resolver::new_nowarn("itemdata:*", &reg)?;
+
+        let opts = |n, cid: Option<&str>, short, cache| SearchOptions {
+            n,
+            cid: cid.map(str::to_string),
+            short,
+            cache,
+            ..Default::default()
+        };
+        assert!(!can_use_cache(
+            &external,
+            &opts(Some(10), None, false, true)
+        ));
+        assert!(!can_use_cache(&plain, &opts(Some(10), None, true, true)));
+        assert!(!can_use_cache(&plain, &opts(Some(10), None, false, false)));
+        assert!(!can_use_cache(&plain, &opts(None, None, false, true)));
+        assert!(!can_use_cache(&plain, &opts(Some(0), None, false, true)));
+        assert!(can_use_cache(&plain, &opts(Some(10), None, false, true)));
+        assert!(can_use_cache(&plain, &opts(None, Some("cid"), false, true)));
+        Ok(())
+    }
+
+    #[test]
+    fn test_search_core_fetches_from_oneview_and_parquet() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let db_dir = root.join("db");
+        std::fs::create_dir(&db_dir)?;
+        File::create(root.join("a.txt"))?;
+        File::create(root.join("b.txt"))?;
+        let (store, registry, cache) = setup(&db_dir)?;
+        Indexer::new(&store, &registry).run_single(root, None, false)?;
+
+        let opts = SearchOptions {
+            n: Some(1),
+            ..Default::default()
+        };
+        let mut warnings: Vec<crate::query::error::Warning> = Vec::new();
+        let base =
+            resolve(&store, &registry, "extension:txt", false, &mut warnings)?;
+        let resolver = finish_resolver(base, &store, &opts, None)?;
+
+        let (results, has_more, used_seed) = search_core(
+            &resolver,
+            &crate::db::Src::OneView,
+            &store,
+            &registry,
+            1,
+            0,
+            None,
+            &mut warnings,
+        )?;
+        assert_eq!(results.len(), 1);
+        assert!(has_more);
+        assert_eq!(used_seed, None);
+
+        cache::run_cache_worker(
+            store.db_dir.clone(),
+            "core-cid",
+            "extension:txt",
+        )?;
+        let cache_src = crate::db::Src::Parquet(
+            cache.path_for("core-cid").to_string_lossy().into_owned(),
+        );
+        let (results, has_more, used_seed) = search_core(
+            &resolver,
+            &cache_src,
+            &store,
+            &registry,
+            1,
+            0,
+            None,
+            &mut warnings,
+        )?;
+        assert_eq!(results.len(), 1);
+        assert!(has_more);
+        assert_eq!(used_seed, None);
+        Ok(())
     }
 }

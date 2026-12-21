@@ -386,11 +386,15 @@ pub struct SafeMetadata {
     is_dir: bool,
 }
 
-fn metadata_btime_nanos(m: &std::fs::Metadata) -> Option<i64> {
-    use std::time::UNIX_EPOCH;
-    // btime 非対応 FS・UNIX エポック以前・i64 範囲外は None として扱う
-    let d = m.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+fn system_time_to_btime_nanos(t: std::time::SystemTime) -> Option<i64> {
+    // UNIX エポック以前・i64 範囲外は None として扱う
+    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
     i64::try_from(d.as_nanos()).ok()
+}
+
+fn metadata_btime_nanos(m: &std::fs::Metadata) -> Option<i64> {
+    // btime 非対応 FS は None として扱う
+    system_time_to_btime_nanos(m.created().ok()?)
 }
 
 /// パスの作成時刻（UNIX エポック基準ナノ秒）を取得します。
@@ -829,18 +833,28 @@ mod tests {
     }
 
     #[test]
-    fn test_safe_metadata_file_btime_distinguishes_recreation() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("recreate.txt");
-        std::fs::write(&path, "first").unwrap();
-        let Some(first) = file_btime(&path) else {
-            return;
-        };
-        std::fs::remove_file(&path).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        std::fs::write(&path, "second").unwrap();
-        let second = file_btime(&path).unwrap();
-        assert_ne!(first, second);
+    fn test_system_time_to_btime_nanos_precision_and_bounds() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let first = UNIX_EPOCH + Duration::new(1_700_000_000, 1);
+        let second = UNIX_EPOCH + Duration::new(1_700_000_000, 2);
+        let first_ns = system_time_to_btime_nanos(first).unwrap();
+        let second_ns = system_time_to_btime_nanos(second).unwrap();
+        assert_ne!(first_ns, second_ns);
+        assert_eq!(second_ns - first_ns, 1);
+
+        assert_eq!(system_time_to_btime_nanos(UNIX_EPOCH), Some(0));
+        if let Some(before) = UNIX_EPOCH.checked_sub(Duration::from_nanos(1)) {
+            assert_eq!(system_time_to_btime_nanos(before), None);
+        }
+        let max_nanos = Duration::from_nanos(i64::MAX as u64);
+        if let Some(at_max) = UNIX_EPOCH.checked_add(max_nanos) {
+            assert_eq!(system_time_to_btime_nanos(at_max), Some(i64::MAX));
+        }
+        let over_nanos = Duration::from_nanos(i64::MAX as u64 + 1);
+        if let Some(over) = UNIX_EPOCH.checked_add(over_nanos) {
+            assert_eq!(system_time_to_btime_nanos(over), None);
+        }
     }
 }
 

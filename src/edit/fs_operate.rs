@@ -52,12 +52,16 @@ pub fn check_location_tag(
     Ok(())
 }
 
+pub(crate) fn is_itemfile_edit_type(tt: &TagType) -> bool {
+    matches!(tt, TagType::Base(SType::Itemdata | SType::ItemfileType))
+}
+
 pub fn is_fs_strategy(s: EditStrategy) -> bool {
     matches!(s, EditStrategy::Relocate | EditStrategy::SetFileAttr)
 }
 
 pub fn is_fs_node(n: &ResolvedNode, query_type: QueryType) -> bool {
-    if is_fs_strategy(n.strategy) {
+    if is_fs_strategy(n.strategy) || is_itemfile_edit_type(&n.tag_type) {
         return true;
     }
     query_type == QueryType::Untag
@@ -86,6 +90,7 @@ pub struct FsMove {
     pub crossed: bool,
     pub(super) index_dir: PathBuf,
     pub is_itemfile_restore: bool,
+    pub clears_user_itemfile_type: bool,
     pub needs_rebind: bool,
     pub replaced_notice: bool,
     pub rebind_target: Option<(crate::types::FileRef, Option<i64>, bool)>,
@@ -108,6 +113,7 @@ pub struct FsDelete {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreateSource {
     Content(String),
+    Bytes(Vec<u8>),
     Copy(PathBuf),
 }
 
@@ -119,7 +125,27 @@ pub struct FsCreate {
     pub slot: Option<i64>,
     pub members: Vec<(PathBuf, ItemId)>,
     pub carried: Vec<TypedTag>,
+    pub is_gztext: bool,
     pub(super) index_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsItemdata {
+    pub item: ItemId,
+    pub slot_file: PathBuf,
+    pub itemfile_root: PathBuf,
+    pub data: String,
+    pub gz: bool,
+    pub is_untag: bool,
+    pub type_change: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsItemfileType {
+    pub item: ItemId,
+    pub slot_file: PathBuf,
+    pub itemfile_root: PathBuf,
+    pub to_gz: bool,
 }
 
 impl FsCreate {
@@ -143,6 +169,7 @@ pub struct CreateRequest {
     pub place: Place,
     pub members: Vec<(PathBuf, ItemId)>,
     pub carried: Vec<TypedTag>,
+    pub is_gztext: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +187,7 @@ pub struct FsHouse {
 pub struct FsDeleteItemfile {
     pub item: ItemId,
     pub path: PathBuf,
+    pub clears_user_itemfile_type: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,11 +214,27 @@ pub struct NonEmptyDirPlan {
     pub planned_villas: Vec<PlannedVilla>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct FsItemfileConflict {
+    pub item: ItemId,
+    /// `Some(slot_file)` for existing `Itemfile`, `None` for `item_kind:item`.
+    pub path: Option<PathBuf>,
+    pub current_type: String,
+    pub data_candidates: Vec<String>,
+    pub type_candidates: Vec<String>,
+    pub filename: Option<String>,
+    pub carried: Vec<TypedTag>,
+    pub pending_attrs: Vec<FileAttr>,
+}
+
 #[derive(Default)]
 pub struct FsPlan {
     pub moves: Vec<FsMove>,
     pub creates: Vec<FsCreate>,
     pub attrs: Vec<FsAttr>,
+    pub itemdatas: Vec<FsItemdata>,
+    pub itemfile_types: Vec<FsItemfileType>,
+    pub itemfile_conflicts: Vec<FsItemfileConflict>,
     pub deletes: Vec<FsDelete>,
     pub houses: Vec<FsHouse>,
     pub delete_itemfiles: Vec<FsDeleteItemfile>,
@@ -207,6 +251,9 @@ impl FsPlan {
         self.moves.extend(other.moves);
         self.creates.extend(other.creates);
         self.attrs.extend(other.attrs);
+        self.itemdatas.extend(other.itemdatas);
+        self.itemfile_types.extend(other.itemfile_types);
+        self.itemfile_conflicts.extend(other.itemfile_conflicts);
         self.deletes.extend(other.deletes);
         self.houses.extend(other.houses);
         self.delete_itemfiles.extend(other.delete_itemfiles);
@@ -223,16 +270,42 @@ impl FsPlan {
         &mut self,
         sink: &mut dyn WarningSink,
     ) -> HashSet<ItemId> {
+        self.warn_unsupported_split(sink).0
+    }
+
+    /// 対象外アイテムを警告出力しつつ `issues` から取り除き、
+    /// `(全スキップ対象, itemdata 対象外により編集自体を中断すべき対象)` を返す。
+    pub fn warn_unsupported_split(
+        &mut self,
+        sink: &mut dyn WarningSink,
+    ) -> (HashSet<ItemId>, HashSet<ItemId>) {
         let mut skipped = HashSet::new();
+        let mut itemdata_skipped = HashSet::new();
         self.issues.retain(|i| {
-            let FsIssue::CreateUnsupported(item) = i else {
-                return true;
+            let (item, is_itemdata) = match i {
+                FsIssue::CreateUnsupported(item) => (*item, false),
+                FsIssue::ItemdataUnsupported(item, _) => (*item, true),
+                _ => return true,
             };
             sink.warn(Warning(format!("{i} (not performed)")));
-            skipped.insert(*item);
+            skipped.insert(item);
+            if is_itemdata {
+                itemdata_skipped.insert(item);
+            }
             false
         });
-        skipped
+        if !itemdata_skipped.is_empty() {
+            self.attrs.retain(|a| !itemdata_skipped.contains(&a.item));
+            self.moves.retain(|m| !itemdata_skipped.contains(&m.item));
+            self.creates.retain(|c| !itemdata_skipped.contains(&c.item));
+            self.itemdatas
+                .retain(|d| !itemdata_skipped.contains(&d.item));
+            self.itemfile_types
+                .retain(|ft| !itemdata_skipped.contains(&ft.item));
+            self.itemfile_conflicts
+                .retain(|c| !itemdata_skipped.contains(&c.item));
+        }
+        (skipped, itemdata_skipped)
     }
 
     pub fn warn_villa_fallbacks(&self, sink: &mut dyn WarningSink) {
@@ -258,6 +331,7 @@ pub struct Moved {
     pub crossed: bool,
     index_dir: PathBuf,
     pub is_itemfile_restore: bool,
+    pub clears_user_itemfile_type: bool,
     pub needs_rebind: bool,
     pub rebind_target: Option<(crate::types::FileRef, Option<i64>, bool)>,
 }
@@ -267,6 +341,8 @@ pub struct AttrSet {
     pub item: ItemId,
     pub path: PathBuf,
     pub is_itemfile: bool,
+    pub itemfile_type_change: Option<bool>,
+    pub cleared_itemdata: bool,
 }
 
 #[derive(Default, Debug)]
@@ -304,7 +380,7 @@ impl FsOutcome {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FsIssue {
-    NotANote(ItemId),
+    NotAnItem(ItemId),
     SourceMissing(ItemId, PathBuf),
     ChainedMove(ItemId, PathBuf),
     TargetInsideSource(ItemId, PathBuf, PathBuf),
@@ -312,6 +388,7 @@ pub enum FsIssue {
     MultipleLocations(ItemId, Vec<PathBuf>, Vec<FsMove>),
     NoLocation(ItemId),
     CreateUnsupported(ItemId),
+    ItemdataUnsupported(ItemId, String),
     DirectoryNotEmpty(ItemId, PathBuf),
     DirectoryContainsUnindexed(ItemId, PathBuf),
     VillaAbsent(ItemId, PathBuf),
@@ -341,8 +418,15 @@ impl fmt::Display for FsIssue {
                 f,
                 "{i}: has no file, and only a full 'path:' can create one"
             ),
-            Self::NotANote(i) => {
-                write!(f, "{i}: only a note can be given a file by 'path:'")
+            Self::ItemdataUnsupported(i, reason) => {
+                write!(f, "{i}: {reason}")
+            }
+            Self::NotAnItem(i) => {
+                write!(
+                    f,
+                    "{i}: only an item (item_kind:item) can be given a file \
+                     by 'path:'"
+                )
             }
             Self::DirectoryNotEmpty(i, p) => {
                 write!(f, "{i}: directory {p:?} is not empty")
@@ -455,6 +539,7 @@ fn ensure_itemfile_dest_vacant(
             .houses
             .iter()
             .any(|h| h.itemfile_path.parent() == Some(slot_dir))
+        || plan.creates.iter().any(|c| c.to.parent() == Some(slot_dir))
     {
         bail!(
             "itemfile destination {:?} already exists (item_id {} collision)",
@@ -1284,6 +1369,7 @@ pub fn plan_fs(
         return plan_untags(store, inputs, &file_refs);
     }
     let registered_villas = store.try_villa_paths()?;
+    let single_target = inputs.len() == 1;
     let mut plan = FsPlan::default();
     let mut rebind_keys: Vec<Option<(crate::types::FileRef, Option<i64>)>> =
         Vec::new();
@@ -1323,6 +1409,15 @@ pub fn plan_fs(
     clear_colliding_rebinds(&mut plan.moves, &rebind_keys);
     classify_targets(&mut plan);
     check_free_space(&mut plan)?;
+    if single_target {
+        if let Some(FsIssue::ItemdataUnsupported(id, reason)) = plan
+            .issues
+            .iter()
+            .find(|i| matches!(i, FsIssue::ItemdataUnsupported(..)))
+        {
+            bail!("{id}: {reason}");
+        }
+    }
     Ok(plan)
 }
 
@@ -1359,7 +1454,28 @@ fn plan_itemfile_tag(
         return Ok(());
     }
     let mut restore_to: Option<PathBuf> = None;
+    let mut data_vals: Vec<String> = Vec::new();
+    let mut type_vals: Vec<String> = Vec::new();
+    let mut pending_attrs: Vec<FsAttr> = Vec::new();
     for n in nodes {
+        match n.tag_type {
+            TagType::Base(SType::Itemdata) => {
+                let val = label_of(n)?.as_str();
+                crate::itemdata::validate_itemdata_content(&val)?;
+                if !data_vals.contains(&val) {
+                    data_vals.push(val);
+                }
+                continue;
+            }
+            TagType::Base(SType::ItemfileType) => {
+                let val = label_of(n)?.as_str();
+                if !type_vals.contains(&val) {
+                    type_vals.push(val);
+                }
+                continue;
+            }
+            _ => {}
+        }
         match n.strategy {
             EditStrategy::Relocate => {
                 let to = PathBuf::from(label_of(n)?.as_str());
@@ -1372,7 +1488,7 @@ fn plan_itemfile_tag(
                 }
                 restore_to = Some(to);
             }
-            EditStrategy::SetFileAttr => plan.attrs.push(FsAttr {
+            EditStrategy::SetFileAttr => pending_attrs.push(FsAttr {
                 item: item.id,
                 from: ip.clone(),
                 attr: file_attr_of(&n.tag_type, &label_of(n)?, registry)?,
@@ -1381,13 +1497,204 @@ fn plan_itemfile_tag(
             _ => {}
         }
     }
+    if restore_to.is_some() && (!data_vals.is_empty() || !type_vals.is_empty())
+    {
+        bail!("cannot combine 'path:' and 'itemdata:' / 'itemfile_type:'");
+    }
+    let current_type = item
+        .get_tag_value("itemfile_type")
+        .unwrap_or_else(|| "binary".to_string());
     if let Some(to) = restore_to {
+        if current_type == "gztext" && !to.to_string_lossy().ends_with(".gz") {
+            bail!(
+                "restoring gztext itemfile requires a '.gz' extension: {}",
+                to.display()
+            );
+        }
         let before = plan.moves.len();
-        verify_move(plan, store, registered_villas, item.id, ip, to, true)?;
+        verify_move(
+            plan,
+            store,
+            registered_villas,
+            item.id,
+            ip.clone(),
+            to,
+            true,
+        )?;
         if plan.moves.len() > before {
+            if current_type == "gztext" {
+                plan.moves[before].clears_user_itemfile_type = true;
+            }
             let key =
                 assess_move_rebind(store, &mut plan.moves[before], db_rec)?;
             rebind_keys.push(key);
+        }
+    }
+    if !data_vals.is_empty() || !type_vals.is_empty() {
+        if current_type == "binary" {
+            let reason = match type_vals.first().map(String::as_str) {
+                Some(to) => {
+                    format!("cannot convert itemfile_type:binary to {to}")
+                }
+                None => {
+                    "cannot edit binary itemfile with 'itemdata:'".to_string()
+                }
+            };
+            plan.issues
+                .push(FsIssue::ItemdataUnsupported(item.id, reason));
+            return Ok(());
+        }
+        if data_vals.len() > 1 || type_vals.len() > 1 {
+            plan.itemfile_conflicts.push(FsItemfileConflict {
+                item: item.id,
+                path: Some(ip),
+                current_type,
+                data_candidates: data_vals,
+                type_candidates: type_vals,
+                filename: None,
+                carried: vec![],
+                pending_attrs: pending_attrs
+                    .into_iter()
+                    .map(|a| a.attr)
+                    .collect(),
+            });
+            return Ok(());
+        }
+        push_existing_itemfile_edit(
+            plan,
+            item.id,
+            ip,
+            &current_type,
+            data_vals.into_iter().next(),
+            type_vals.into_iter().next(),
+        )?;
+    }
+    plan.attrs.extend(pending_attrs);
+    Ok(())
+}
+
+fn push_existing_itemfile_edit(
+    plan: &mut FsPlan,
+    item: ItemId,
+    ip: PathBuf,
+    current_type: &str,
+    new_data: Option<String>,
+    new_type: Option<String>,
+) -> Result<()> {
+    let Some(root) =
+        crate::itemdata::itemfile_root_for_slot(&ip).map(Path::to_path_buf)
+    else {
+        bail!("invalid itemfile slot path: {}", ip.display());
+    };
+    let target_gz = match new_type.as_deref() {
+        Some("gztext") => true,
+        Some("text") => false,
+        Some(other) => bail!("invalid itemfile_type: {other:?}"),
+        None => current_type == "gztext",
+    };
+    if let Some(data) = new_data {
+        let type_change = match new_type.as_deref() {
+            Some("gztext") => Some(true),
+            Some("text") => Some(false),
+            _ => None,
+        };
+        plan.itemdatas.push(FsItemdata {
+            item,
+            slot_file: ip,
+            itemfile_root: root,
+            data,
+            gz: target_gz,
+            is_untag: false,
+            type_change,
+        });
+    } else if let Some(ft) = new_type.as_deref() {
+        let to_gz = ft == "gztext";
+        if to_gz != (current_type == "gztext") {
+            // 展開破損やサイズ上限超過はディスク変更前（計画段階）で検出し、全体中断させる。
+            let _ = crate::itemdata::read_itemdata(
+                &ip,
+                current_type == "gztext",
+                crate::itemdata::MAX_ITEMDATA_BYTES,
+            )?;
+            plan.itemfile_types.push(FsItemfileType {
+                item,
+                slot_file: ip,
+                itemfile_root: root,
+                to_gz,
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn materialize_itemfile_conflict(
+    plan: &mut FsPlan,
+    store: &Store,
+    conflict: FsItemfileConflict,
+    chosen_data: Option<String>,
+    chosen_type: Option<String>,
+) -> Result<()> {
+    if let Some(ip) = conflict.path {
+        push_existing_itemfile_edit(
+            plan,
+            conflict.item,
+            ip.clone(),
+            &conflict.current_type,
+            chosen_data,
+            chosen_type,
+        )?;
+        for attr in conflict.pending_attrs {
+            plan.attrs.push(FsAttr {
+                item: conflict.item,
+                from: ip.clone(),
+                attr,
+                is_itemfile: true,
+            });
+        }
+        return Ok(());
+    }
+    let Some(data) = chosen_data else {
+        return Ok(());
+    };
+    let gz = match chosen_type.as_deref() {
+        Some("gztext") => true,
+        Some("text") | None => false,
+        Some(other) => bail!("invalid itemfile_type: {other:?}"),
+    };
+    let bytes = if gz {
+        crate::itemdata::compress_gz(&data)?
+    } else {
+        data.into_bytes()
+    };
+    let filename = conflict
+        .filename
+        .unwrap_or_else(|| crate::edit::new_target::PROVISIONAL_NAME.into());
+    let registered_villas = store.try_villa_paths()?;
+    let reserved_max = plan
+        .creates
+        .iter()
+        .filter_map(|c| c.slot)
+        .chain(plan.houses.iter().map(|h| h.item.as_i64()))
+        .max();
+    let ids =
+        next_itemfile_ids_after(store, &registered_villas, reserved_max, 1)?;
+    let req = CreateRequest {
+        item: conflict.item,
+        source: CreateSource::Bytes(bytes),
+        place: Place::Itemfile(filename.clone()),
+        members: vec![],
+        carried: conflict.carried,
+        is_gztext: gz,
+    };
+    place_in_itemfile(plan, store, &registered_villas, req, filename, ids[0])?;
+    if let Some(created) = plan.creates.last() {
+        for attr in conflict.pending_attrs {
+            plan.attrs.push(FsAttr {
+                item: conflict.item,
+                from: created.to.clone(),
+                attr,
+                is_itemfile: true,
+            });
         }
     }
     Ok(())
@@ -1459,6 +1766,7 @@ fn place_at_path(
         slot: None,
         members: req.members,
         carried: req.carried,
+        is_gztext: req.is_gztext,
         index_dir,
     });
     Ok(())
@@ -1490,6 +1798,7 @@ fn place_in_itemfile(
         slot: Some(id),
         members: vec![],
         carried: req.carried,
+        is_gztext: req.is_gztext,
         index_dir: slot_dir,
     });
     Ok(())
@@ -1500,16 +1809,27 @@ fn next_itemfile_ids(
     registered_villas: &[PathBuf],
     count: usize,
 ) -> Result<Vec<i64>> {
+    next_itemfile_ids_after(store, registered_villas, None, count)
+}
+
+fn next_itemfile_ids_after(
+    store: &Store,
+    registered_villas: &[PathBuf],
+    reserved_max: Option<i64>,
+    count: usize,
+) -> Result<Vec<i64>> {
     let on_disk = crate::itemfile::scan_accessible_itemfiles(
         &store.itemfile_dir(),
         registered_villas,
         &store.db_created_hash()?,
     )?;
-    crate::indexing::triage::allocate_file_ids(
-        store,
-        count,
-        on_disk.items.iter().map(|(id, _)| *id).max(),
-    )
+    let max_id = on_disk
+        .items
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(reserved_max)
+        .max();
+    crate::indexing::triage::allocate_file_ids(store, count, max_id)
 }
 
 pub fn plan_creates(
@@ -1546,7 +1866,11 @@ pub fn plan_creates(
     Ok(plan)
 }
 
-fn plan_note_file(
+fn has_itemdata_or_type(nodes: &[ResolvedNode]) -> bool {
+    nodes.iter().any(|n| is_itemfile_edit_type(&n.tag_type))
+}
+
+fn plan_item_file(
     plan: &mut FsPlan,
     store: &Store,
     registry: &TagRegistry,
@@ -1554,15 +1878,106 @@ fn plan_note_file(
     nodes: &[ResolvedNode],
     registered_villas: &[PathBuf],
 ) -> Result<()> {
-    let Some(node) = nodes
+    let path_node = nodes
         .iter()
-        .find(|n| n.tag_type == TagType::Base(SType::Path))
-    else {
+        .find(|n| n.tag_type == TagType::Base(SType::Path));
+    let mut data_vals: Vec<String> = Vec::new();
+    for n in nodes
+        .iter()
+        .filter(|n| n.tag_type == TagType::Base(SType::Itemdata))
+    {
+        let val = label_of(n)?.as_str();
+        crate::itemdata::validate_itemdata_content(&val)?;
+        if !data_vals.contains(&val) {
+            data_vals.push(val);
+        }
+    }
+    let mut type_vals: Vec<String> = Vec::new();
+    for n in nodes
+        .iter()
+        .filter(|n| n.tag_type == TagType::Base(SType::ItemfileType))
+    {
+        let val = label_of(n)?.as_str();
+        if !type_vals.contains(&val) {
+            type_vals.push(val);
+        }
+    }
+
+    if path_node.is_some() && (!data_vals.is_empty() || !type_vals.is_empty()) {
+        bail!("cannot combine 'path:' and 'itemdata:' / 'itemfile_type:'");
+    }
+    if !data_vals.is_empty() || !type_vals.is_empty() {
+        if item.item_kind != ItemKind::Item {
+            plan.issues.push(FsIssue::ItemdataUnsupported(
+                item.id,
+                "cannot set 'itemdata:' on a definition item".to_string(),
+            ));
+            return Ok(());
+        }
+        if data_vals.is_empty() {
+            bail!(
+                "'itemfile_type:' on an item without file requires 'itemdata:'"
+            );
+        }
+        let filename = item
+            .get_tag_value("name")
+            .filter(|n| {
+                !n.is_empty() && Path::new(n).file_name() == Some(OsStr::new(n))
+            })
+            .unwrap_or_else(|| {
+                crate::edit::new_target::PROVISIONAL_NAME.to_string()
+            });
+        let carried: Vec<TypedTag> =
+            modify::carried_tags(item, registry).cloned().collect();
+        let mut pending_attrs = Vec::new();
+        for n in nodes
+            .iter()
+            .filter(|n| n.strategy == EditStrategy::SetFileAttr)
+        {
+            pending_attrs.push(file_attr_of(
+                &n.tag_type,
+                &label_of(n)?,
+                registry,
+            )?);
+        }
+        if data_vals.len() > 1 || type_vals.len() > 1 {
+            plan.itemfile_conflicts.push(FsItemfileConflict {
+                item: item.id,
+                path: None,
+                current_type: String::new(),
+                data_candidates: data_vals,
+                type_candidates: type_vals,
+                filename: Some(filename),
+                carried,
+                pending_attrs,
+            });
+            return Ok(());
+        }
+        let conflict = FsItemfileConflict {
+            item: item.id,
+            path: None,
+            current_type: String::new(),
+            data_candidates: data_vals.clone(),
+            type_candidates: type_vals.clone(),
+            filename: Some(filename),
+            carried,
+            pending_attrs,
+        };
+        materialize_itemfile_conflict(
+            plan,
+            store,
+            conflict,
+            data_vals.into_iter().next(),
+            type_vals.into_iter().next(),
+        )?;
+        return Ok(());
+    }
+    let Some(node) = path_node else {
         plan.issues.push(FsIssue::CreateUnsupported(item.id));
         return Ok(());
     };
-    if item.item_kind != ItemKind::Note {
-        plan.issues.push(FsIssue::NotANote(item.id));
+    if item.item_kind != ItemKind::Item {
+        plan.issues.push(FsIssue::NotAnItem(item.id));
         return Ok(());
     }
     let to = PathBuf::from(label_of(node)?.as_str());
@@ -1579,12 +1994,11 @@ fn plan_note_file(
     }
     let req = CreateRequest {
         item: item.id,
-        source: CreateSource::Content(
-            item.get_tag_value("content").unwrap_or_default(),
-        ),
+        source: CreateSource::Content(String::new()),
         place: Place::Path(to.clone()),
         members: vec![],
         carried: modify::carried_tags(item, registry).cloned().collect(),
+        is_gztext: false,
     };
     place_at_path(plan, store, registered_villas, req, to)
 }
@@ -1601,6 +2015,9 @@ fn plan_regular_tag(
     rebind_keys: &mut Vec<Option<(crate::types::FileRef, Option<i64>)>>,
 ) -> Result<()> {
     let paths = location_paths(item);
+    if writes_path(nodes) && has_itemdata_or_type(nodes) {
+        bail!("cannot combine 'path:' and 'itemdata:' / 'itemfile_type:'");
+    }
     if paths.len() > 1 && writes_path(nodes) {
         let mut candidate_moves = Vec::new();
         for from in &paths {
@@ -1638,8 +2055,8 @@ fn plan_regular_tag(
         return Ok(());
     }
     let from = match paths.as_slice() {
-        [] if writes_path(nodes) => {
-            return plan_note_file(
+        [] if writes_path(nodes) || has_itemdata_or_type(nodes) => {
+            return plan_item_file(
                 plan,
                 store,
                 registry,
@@ -1652,7 +2069,18 @@ fn plan_regular_tag(
             plan.issues.push(FsIssue::NoLocation(item.id));
             return Ok(());
         }
-        [from, ..] => from.clone(),
+        [from, ..] => {
+            if has_itemdata_or_type(nodes) {
+                plan.issues.push(FsIssue::ItemdataUnsupported(
+                    item.id,
+                    "cannot use 'itemdata:' or 'itemfile_type:' \
+                     on a regular file"
+                        .to_string(),
+                ));
+                return Ok(());
+            }
+            from.clone()
+        }
     };
     let mut parts = PathComponents::decompose(&from);
     for n in nodes {
@@ -1720,6 +2148,7 @@ fn plan_untags(
     file_refs: &HashMap<i64, FileRefRecord>,
 ) -> Result<FsPlan> {
     let registered_villas = store.try_villa_paths()?;
+    let single_target = inputs.len() == 1;
     let mut planned_villas: Vec<PlannedVilla> = Vec::new();
     let mut plan = FsPlan::default();
 
@@ -1758,13 +2187,86 @@ fn plan_untags(
                 {
                     plan.issues.push(FsIssue::VillaAbsent(item.id, ip));
                 } else if check_deletable(&mut plan, item.id, &ip)?.is_some() {
+                    let clears_user_itemfile_type =
+                        item.get_tag_value("itemfile_type").as_deref()
+                            == Some("gztext")
+                            || item.tags.entries.iter().any(|e| {
+                                e.origin == crate::types::Origin::User
+                                    && e.typed_tag.tag_type()
+                                        == TagType::Base(SType::ItemfileType)
+                            });
                     plan.delete_itemfiles.push(FsDeleteItemfile {
                         item: item.id,
                         path: ip,
+                        clears_user_itemfile_type,
                     });
                 }
                 continue;
             }
+        }
+
+        let itemdata_nodes: Vec<&ResolvedNode> = nodes
+            .iter()
+            .filter(|n| n.tag_type == TagType::Base(SType::Itemdata))
+            .collect();
+        if !itemdata_nodes.is_empty() {
+            let Some(ip) = itemfile_path(&item) else {
+                plan.issues.push(FsIssue::ItemdataUnsupported(
+                    item.id,
+                    "cannot untag 'itemdata:' on an item without itemfile"
+                        .to_string(),
+                ));
+                continue;
+            };
+            let db_hash = store.db_created_hash()?;
+            if detect_absent_villa(&ip, &registered_villas, &db_hash).is_some()
+            {
+                bail!("itemfile {ip:?} is on an absent Villa");
+            }
+            if !ip.exists() {
+                plan.issues.push(FsIssue::SourceMissing(item.id, ip));
+                continue;
+            }
+            let ft = item
+                .get_tag_value("itemfile_type")
+                .unwrap_or_else(|| "binary".to_string());
+            if ft == "binary" {
+                plan.issues.push(FsIssue::ItemdataUnsupported(
+                    item.id,
+                    "cannot untag 'itemdata:' on a binary itemfile".to_string(),
+                ));
+                continue;
+            }
+            let gz = ft == "gztext";
+            let matched = if itemdata_nodes.iter().any(|n| n.label.is_none()) {
+                true
+            } else {
+                let current = crate::itemdata::read_itemdata(
+                    &ip,
+                    gz,
+                    crate::itemdata::MAX_ITEMDATA_BYTES,
+                )?;
+                itemdata_nodes.iter().any(|n| {
+                    n.label.as_ref().is_some_and(|l| current == l.as_str())
+                })
+            };
+            if matched {
+                let Some(root) = crate::itemdata::itemfile_root_for_slot(&ip)
+                    .map(Path::to_path_buf)
+                else {
+                    bail!("invalid itemfile slot path: {}", ip.display());
+                };
+                plan.itemdatas.push(FsItemdata {
+                    item: item.id,
+                    slot_file: ip,
+                    itemfile_root: root,
+                    data: String::new(),
+                    gz,
+                    is_untag: true,
+                    type_change: None,
+                });
+            }
+            continue;
         }
 
         let path_nodes: Vec<ResolvedNode> = nodes
@@ -1812,6 +2314,15 @@ fn plan_untags(
     normalize_non_empty_dir_plans(&mut plan);
     sort_bottom_up(&mut plan.deletes);
     check_free_space(&mut plan)?;
+    if single_target {
+        if let Some(FsIssue::ItemdataUnsupported(id, reason)) = plan
+            .issues
+            .iter()
+            .find(|i| matches!(i, FsIssue::ItemdataUnsupported(..)))
+        {
+            bail!("{id}: {reason}");
+        }
+    }
     Ok(plan)
 }
 
@@ -1953,6 +2464,7 @@ fn checked_move(
         crossed,
         index_dir,
         is_itemfile_restore,
+        clears_user_itemfile_type: false,
         needs_rebind: false,
         replaced_notice: false,
         rebind_target: None,
@@ -2376,6 +2888,63 @@ fn reindex_ranges(
     (dirs, gone)
 }
 
+fn itemfile_type_write_actions(
+    outcome: &FsOutcome,
+) -> Vec<crate::edit::write::WriteAction> {
+    use crate::edit::write::{DeleteTarget, TagOp, WriteAction};
+
+    let mut actions = Vec::new();
+    let del_type = || DeleteTarget::Type(TagType::Base(SType::ItemfileType));
+    let push_clear = |actions: &mut Vec<WriteAction>, item: ItemId| {
+        actions.push(WriteAction::Delete {
+            item,
+            kind: ItemKind::File,
+            tags: vec![del_type()],
+        });
+    };
+    let push_set = |actions: &mut Vec<WriteAction>, item: ItemId| {
+        actions.push(WriteAction::Delete {
+            item,
+            kind: ItemKind::File,
+            tags: vec![del_type()],
+        });
+        actions.push(WriteAction::Add {
+            item,
+            kind: ItemKind::File,
+            tags: vec![TagOp::Append(TypedTag::new(
+                SType::ItemfileType,
+                "gztext",
+            ))],
+        });
+    };
+
+    for m in &outcome.moved {
+        if m.clears_user_itemfile_type {
+            push_clear(&mut actions, m.item);
+        }
+    }
+    for c in &outcome.created {
+        if c.is_gztext {
+            if let Some(slot) = c.slot {
+                push_set(&mut actions, ItemId::Stored(slot));
+            }
+        }
+    }
+    for a in &outcome.attrs_set {
+        match a.itemfile_type_change {
+            Some(true) => push_set(&mut actions, a.item),
+            Some(false) => push_clear(&mut actions, a.item),
+            None => {}
+        }
+    }
+    for d in &outcome.deleted_itemfiles {
+        if d.clears_user_itemfile_type {
+            push_clear(&mut actions, d.item);
+        }
+    }
+    actions
+}
+
 fn reindex(
     store: &crate::db::Store,
     registry: &TagRegistry,
@@ -2384,6 +2953,14 @@ fn reindex(
 ) -> Result<()> {
     if outcome.is_empty() {
         return Ok(());
+    }
+    // user_tags の itemfile_type 更新を再 index の直前に実行し、
+    // triage_itemfiles が常に最新の user 由来 gztext 状態を参照できるようにする。
+    // 部分失敗後の abort() でも未変更アイテムのメタデータを壊さないよう、
+    // 実際にディスク操作が成功した outcome ベースで WriteAction を組む。
+    let type_actions = itemfile_type_write_actions(outcome);
+    if !type_actions.is_empty() {
+        crate::edit::write::write(store, registry, type_actions, None)?;
     }
     rebind(store, outcome)?;
     apply_deleted_itemfiles(store, registry, outcome)?;
@@ -2473,6 +3050,12 @@ fn create_one(c: &FsCreate) -> Result<()> {
             .open(&c.to)?
             .write_all(body.as_bytes())
             .map_err(Into::into),
+        CreateSource::Bytes(bytes) => OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&c.to)?
+            .write_all(bytes)
+            .map_err(Into::into),
         CreateSource::Copy(from) => copy_tree(from, &c.to, CopiedMtime::Now),
     }
 }
@@ -2540,6 +3123,7 @@ fn perform(
             crossed: m.crossed,
             index_dir: m.index_dir.clone(),
             is_itemfile_restore: m.is_itemfile_restore,
+            clears_user_itemfile_type: m.clears_user_itemfile_type,
             needs_rebind: m.needs_rebind,
             rebind_target: m.rebind_target,
         });
@@ -2551,6 +3135,37 @@ fn perform(
         }
         outcome.created.push(c.clone());
     }
+    for d in &plan.itemdatas {
+        crate::itemdata::write_itemdata_atomic(
+            &d.itemfile_root,
+            &d.slot_file,
+            &d.data,
+            d.gz,
+        )
+        .map_err(|e| (d.slot_file.clone(), e))?;
+        outcome.attrs_set.push(AttrSet {
+            item: d.item,
+            path: d.slot_file.clone(),
+            is_itemfile: true,
+            itemfile_type_change: d.type_change,
+            cleared_itemdata: d.is_untag,
+        });
+    }
+    for ft in &plan.itemfile_types {
+        crate::itemdata::convert_itemfile_type_atomic(
+            &ft.itemfile_root,
+            &ft.slot_file,
+            ft.to_gz,
+        )
+        .map_err(|e| (ft.slot_file.clone(), e))?;
+        outcome.attrs_set.push(AttrSet {
+            item: ft.item,
+            path: ft.slot_file.clone(),
+            is_itemfile: true,
+            itemfile_type_change: Some(ft.to_gz),
+            cleared_itemdata: false,
+        });
+    }
     for a in &plan.attrs {
         let path = outcome.target_of(&a.item).unwrap_or(&a.from).clone();
         set_attr(&path, &a.attr).map_err(|e| (path.clone(), e))?;
@@ -2558,6 +3173,8 @@ fn perform(
             item: a.item,
             path,
             is_itemfile: a.is_itemfile,
+            itemfile_type_change: None,
+            cleared_itemdata: false,
         });
     }
     for h in &plan.houses {
@@ -2720,9 +3337,9 @@ mod tests {
 
     fn note(id: i64, body: &str) -> Item {
         let mut item = located_item(id, &[]);
-        item.item_kind = crate::ItemKind::Note;
+        item.item_kind = crate::ItemKind::Item;
         item.tags
-            .push(TypedTag::new(SType::Content, body), Origin::User);
+            .push(TypedTag::new(SType::Itemdata, body), Origin::User);
         item
     }
 
@@ -2750,7 +3367,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             plan.creates[0].source,
-            CreateSource::Content("body".into())
+            CreateSource::Content(String::new())
         );
         assert_eq!(plan.creates[0].to, x);
 
@@ -2763,7 +3380,8 @@ mod tests {
             QueryType::Tag,
         )
         .unwrap();
-        assert!(matches!(plan.issues[..], [FsIssue::NotANote(..)]));
+        assert!(matches!(plan.issues[..], [FsIssue::NotAnItem(..)]));
+        assert!(!plan.issues[0].to_string().contains("note"));
 
         let plan = plan_fs(
             &store,
@@ -2828,6 +3446,7 @@ mod tests {
             slot: None,
             members: vec![],
             carried: vec![],
+            is_gztext: false,
             index_dir,
         }
     }
@@ -3270,6 +3889,10 @@ mod tests {
         assert!(!is_fs_strategy(EditStrategy::Replace));
         assert!(!is_fs_strategy(EditStrategy::RemoveOnly));
         assert!(!is_fs_strategy(EditStrategy::ModifyInjection));
+        assert!(is_itemfile_edit_type(&TagType::Base(SType::Itemdata)));
+        assert!(is_itemfile_edit_type(&TagType::Base(SType::ItemfileType)));
+        assert!(!is_itemfile_edit_type(&TagType::Base(SType::Name)));
+        assert!(!is_itemfile_edit_type(&TagType::Base(SType::Itemfile)));
     }
 
     #[test]
@@ -3355,6 +3978,7 @@ mod tests {
                 crossed: true,
                 index_dir: dir.path().join("sub"),
                 is_itemfile_restore: false,
+                clears_user_itemfile_type: false,
                 needs_rebind: false,
                 replaced_notice: false,
                 rebind_target: None,
@@ -3398,6 +4022,8 @@ mod tests {
                 item: ItemId::Stored(1),
                 path: p.clone(),
                 is_itemfile: false,
+                itemfile_type_change: None,
+                cleared_itemdata: false,
             }]
         );
 
@@ -3537,6 +4163,7 @@ mod tests {
             crossed: false,
             index_dir: PathBuf::from(index_dir),
             is_itemfile_restore: false,
+            clears_user_itemfile_type: false,
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
@@ -3551,6 +4178,7 @@ mod tests {
             crossed: m.crossed,
             index_dir: m.index_dir.clone(),
             is_itemfile_restore: m.is_itemfile_restore,
+            clears_user_itemfile_type: m.clears_user_itemfile_type,
             needs_rebind: m.needs_rebind,
             rebind_target: m.rebind_target,
         }
@@ -3602,6 +4230,8 @@ mod tests {
                 item: ItemId::Stored(1),
                 path: path.clone(),
                 is_itemfile: false,
+                itemfile_type_change: None,
+                cleared_itemdata: false,
             }],
             ..FsOutcome::default()
         };
@@ -4005,5 +4635,88 @@ mod tests {
         assert!(!is_rebind_target_free(&store, 10, f_rf, Some(200))?);
         assert!(is_rebind_target_free(&store, 10, f_free, Some(300))?);
         Ok(())
+    }
+
+    #[test]
+    fn test_itemfile_type_write_actions_from_outcome() {
+        use crate::edit::write::{DeleteTarget, TagOp, WriteAction};
+
+        let del = |id: i64| WriteAction::Delete {
+            item: ItemId::Stored(id),
+            kind: ItemKind::File,
+            tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemfileType))],
+        };
+        let add_gz = |id: i64| WriteAction::Add {
+            item: ItemId::Stored(id),
+            kind: ItemKind::File,
+            tags: vec![TagOp::Append(TypedTag::new(
+                SType::ItemfileType,
+                "gztext",
+            ))],
+        };
+        let mk_move = |id: i64, clears: bool| Moved {
+            item: ItemId::Stored(id),
+            from: PathBuf::from("/from"),
+            to: PathBuf::from("/to"),
+            crossed: false,
+            index_dir: PathBuf::from("/to"),
+            is_itemfile_restore: clears,
+            clears_user_itemfile_type: clears,
+            needs_rebind: false,
+            rebind_target: None,
+        };
+        let mk_create = |slot: i64, is_gztext: bool| FsCreate {
+            item: ItemId::new_volatile(),
+            source: CreateSource::Content(String::new()),
+            to: PathBuf::from("/if/s/a.txt"),
+            slot: Some(slot),
+            members: vec![],
+            carried: vec![],
+            is_gztext,
+            index_dir: PathBuf::from("/if/s"),
+        };
+        let mk_attr = |id: i64, change: Option<bool>| AttrSet {
+            item: ItemId::Stored(id),
+            path: PathBuf::from("/if/a"),
+            is_itemfile: true,
+            itemfile_type_change: change,
+            cleared_itemdata: false,
+        };
+
+        let outcome = FsOutcome {
+            moved: vec![mk_move(1, true), mk_move(2, false)],
+            created: vec![mk_create(10, true), mk_create(11, false)],
+            attrs_set: vec![
+                mk_attr(20, Some(true)),
+                mk_attr(21, Some(false)),
+                mk_attr(22, None),
+            ],
+            deleted_itemfiles: vec![
+                FsDeleteItemfile {
+                    item: ItemId::Stored(30),
+                    path: PathBuf::from("/if/30/a.txt"),
+                    clears_user_itemfile_type: true,
+                },
+                FsDeleteItemfile {
+                    item: ItemId::Stored(31),
+                    path: PathBuf::from("/if/31/b.txt"),
+                    clears_user_itemfile_type: false,
+                },
+            ],
+            ..FsOutcome::default()
+        };
+
+        assert_eq!(
+            itemfile_type_write_actions(&outcome),
+            vec![
+                del(1),
+                del(10),
+                add_gz(10),
+                del(20),
+                add_gz(20),
+                del(21),
+                del(30),
+            ]
+        );
     }
 }

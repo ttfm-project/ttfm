@@ -50,6 +50,10 @@ ttfm search --short "extension:rs & path:" | head -n 5
 - `ttfm tag <SearchQuery> <EditQuery>`: 誤実行防止のため第2引数は必須。
 - `ttfm tag <SearchQuery> ""` : 空文字指定で検索結果をそのままDBへ登録する（EDIT.md §5.7 参照）。
 
+### 4.1 note登録 (`ttfm note`)
+- `ttfm note <text>`: `ttfm tag new::: itemdata:"<text>"` の糖衣構文。
+- `<text>` は glob やキャプチャとして解釈されないようリテラルとしてエスケープして渡す。
+
 ## 5. インタラクティブモード(`ttfm -i`)
 対話型（fdisk モデル）で検索・タグ編集・詳細確認を継続的に実行するモード。
 

@@ -418,20 +418,20 @@ fn modify_volatile_projection_gets_registered_as_note() -> anyhow::Result<()> {
         "parentdir projection should be Volatile"
     );
 
-    // modify → write で note として登録 + project:archived 付与
+    // modify → write の低レベル経路では item_kind:item として item_references に登録される
     let eq = parse_edit_query("project:archived", QueryType::Tag, &registry)?;
     let nodes = resolve_nodes(Some(&eq), QueryType::Tag, &registry)?;
     let actions = modify(item, &nodes, QueryType::Tag, &registry)?;
     write_and_refresh(&store, &registry, actions, None)?;
 
-    // item_references に note 行が存在する
+    // item_references に item 行が存在する
     let path = store.path_for_target(TargetTable::ItemReferences);
     let sql = format!(
-        "SELECT COUNT(*) FROM read_parquet('{}') WHERE item_kind = 'note'",
+        "SELECT COUNT(*) FROM read_parquet('{}') WHERE item_kind = 'item'",
         path.to_string_lossy()
     );
     let count: i64 = store.conn.query_row(&sql, [], |r| r.get(0))?;
-    assert_eq!(count, 1, "one note item should exist in item_references");
+    assert_eq!(count, 1, "one item should exist in item_references");
     Ok(())
 }
 
@@ -997,7 +997,7 @@ fn test_cli_note_creates_note_item() -> anyhow::Result<()> {
 
     let out = std::process::Command::new(ttfm_bin)
         .env("TTFM_HOME", &ttfm_home)
-        .args(["note", "memo A"])
+        .args(["-y", "note", "memo A"])
         .output()?;
     assert!(
         out.status.success(),
@@ -1010,13 +1010,22 @@ fn test_cli_note_creates_note_item() -> anyhow::Result<()> {
     let notes = ttfm::search::search_nowarn(
         &store,
         &registry,
-        "item_kind:note",
+        "itemfile_type:text",
         SearchOptions::default(),
     )?
     .results;
     assert_eq!(notes.len(), 1);
     assert!(notes[0].id.is_stored());
-    assert_eq!(notes[0].get_all_values("content"), ["memo A"]);
+    let ip =
+        std::path::PathBuf::from(notes[0].get_tag_value("itemfile").unwrap());
+    assert_eq!(
+        ttfm::itemdata::read_itemdata(
+            &ip,
+            false,
+            ttfm::itemdata::MAX_ITEMDATA_BYTES
+        )?,
+        "memo A"
+    );
     Ok(())
 }
 
@@ -1147,7 +1156,7 @@ fn tag_pattern_finds_tag_of_numeric_type_when_no_other_type_exists(
     let store = Store::open(dir.path().join("db"))?;
     Indexer::new(&store, &registry).initialize_tables()?;
     ttfm::edit::create_note(&store, &registry, "hello")?;
-    tag(&store, &registry, "item_kind:note", "2024:x")?;
+    tag(&store, &registry, "itemfile_type:text", "2024:x")?;
 
     assert_eq!(
         table_and_short_names(&store, &registry, "tag:\"2024:*\"")?,
@@ -1303,15 +1312,15 @@ fn complete(
 }
 
 fn fetch_rank(store: &Store, spec: &str) -> Option<i64> {
-    let content = spec
+    let def = spec
         .strip_prefix("tag:\"")
         .and_then(|s| s.strip_suffix('"'))?;
-    let path = store.path_for_target(TargetTable::ItemReferences);
+    let path = store.path_for_target(TargetTable::Definitions);
     let sql = format!(
         "SELECT rank FROM read_parquet('{}') \
-         WHERE item_kind = 'tag' AND content = '{}'",
+         WHERE item_kind = 'tag' AND definition = '{}'",
         path.to_string_lossy().replace('\'', "''"),
-        content.replace('\'', "''"),
+        def.replace('\'', "''"),
     );
     store.conn.query_row(&sql, [], |r| r.get(0)).ok()
 }

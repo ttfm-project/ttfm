@@ -38,6 +38,148 @@ pub struct ReplaceChoice {
     pub for_all: bool,
 }
 
+fn choose_replace_label(
+    item: &ItemId,
+    tag_type: &TagType,
+    labels: &[Label],
+    policy_override: Option<ConflictPolicy>,
+    interactive: bool,
+    prompt: &mut dyn ConfirmPrompt,
+    cache: &mut HashMap<(TagType, Vec<String>), Label>,
+) -> Result<Option<Label>> {
+    let mut distinct: Vec<Label> = Vec::new();
+    for l in labels {
+        if !distinct.contains(l) {
+            distinct.push(l.clone());
+        }
+    }
+    distinct.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+
+    if distinct.len() == 1 {
+        return Ok(Some(distinct[0].clone()));
+    }
+    let distinct_strings: Vec<String> =
+        distinct.iter().map(|l| l.as_str().to_string()).collect();
+    if let Some(cached) =
+        cache.get(&(tag_type.clone(), distinct_strings.clone()))
+    {
+        return Ok(Some(cached.clone()));
+    }
+    let chosen = match policy_override {
+        Some(ConflictPolicy::First) => {
+            let c = distinct[0].clone();
+            cache.insert((tag_type.clone(), distinct_strings), c.clone());
+            Some(c)
+        }
+        Some(ConflictPolicy::Abort) => {
+            bail!(
+                "ambiguous Replace for tag type '{tag_type}' on item {item}: \
+                 multiple distinct candidate values"
+            );
+        }
+        Some(ConflictPolicy::Skip) => None,
+        Some(ConflictPolicy::Serial) => {
+            bail!("serial policy is not supported for Replace tags");
+        }
+        None if interactive => {
+            let choice =
+                prompt.ask_replace_resolution(item, tag_type, &distinct)?;
+            if choice.for_all {
+                cache.insert(
+                    (tag_type.clone(), distinct_strings),
+                    choice.label.clone(),
+                );
+            }
+            Some(choice.label)
+        }
+        None => {
+            bail!(
+                "ambiguous Replace for tag type '{tag_type}' on item {item}: \
+                 multiple distinct candidate values"
+            );
+        }
+    };
+    Ok(chosen)
+}
+
+pub(super) fn resolve_itemfile_conflicts(
+    store: &crate::db::Store,
+    fs_plan: &mut FsPlan,
+    policy_override: Option<ConflictPolicy>,
+    interactive: bool,
+    prompt: &mut dyn ConfirmPrompt,
+    skipped: &mut HashSet<ItemId>,
+) -> Result<()> {
+    let conflicts = std::mem::take(&mut fs_plan.itemfile_conflicts);
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    let mut cache: HashMap<(TagType, Vec<String>), Label> = HashMap::new();
+    for conflict in conflicts {
+        let mut skip_item = false;
+        let chosen_data = if conflict.data_candidates.is_empty() {
+            None
+        } else {
+            let labels: Vec<Label> = conflict
+                .data_candidates
+                .iter()
+                .map(|s| Label::from(s.as_str()))
+                .collect();
+            match choose_replace_label(
+                &conflict.item,
+                &TagType::Base(SType::Itemdata),
+                &labels,
+                policy_override,
+                interactive,
+                prompt,
+                &mut cache,
+            )? {
+                Some(l) => Some(l.as_str()),
+                None => {
+                    skip_item = true;
+                    None
+                }
+            }
+        };
+        let chosen_type = if skip_item || conflict.type_candidates.is_empty() {
+            None
+        } else {
+            let labels: Vec<Label> = conflict
+                .type_candidates
+                .iter()
+                .map(|s| Label::from(s.as_str()))
+                .collect();
+            match choose_replace_label(
+                &conflict.item,
+                &TagType::Base(SType::ItemfileType),
+                &labels,
+                policy_override,
+                interactive,
+                prompt,
+                &mut cache,
+            )? {
+                Some(l) => Some(l.as_str()),
+                None => {
+                    skip_item = true;
+                    None
+                }
+            }
+        };
+        if skip_item {
+            skipped.insert(conflict.item);
+            continue;
+        }
+        super::fs_operate::materialize_itemfile_conflict(
+            fs_plan,
+            store,
+            conflict,
+            chosen_data,
+            chosen_type,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn resolve_replace_conflicts(
     actions: Vec<WriteAction>,
     policy_override: Option<ConflictPolicy>,
@@ -68,65 +210,16 @@ pub(super) fn resolve_replace_conflicts(
 
     for (item, tag_type) in sorted_keys {
         let labels = &item_replace_groups[&(item.clone(), tag_type.clone())];
-        let mut distinct: Vec<Label> = Vec::new();
-        for l in labels {
-            if !distinct.contains(l) {
-                distinct.push(l.clone());
-            }
-        }
-        distinct.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-
-        if distinct.len() == 1 {
-            chosen_map.insert((item, tag_type), Some(distinct[0].clone()));
-        } else {
-            let distinct_strings: Vec<String> =
-                distinct.iter().map(|l| l.as_str().to_string()).collect();
-            let chosen = if let Some(cached) =
-                cache.get(&(tag_type.clone(), distinct_strings.clone()))
-            {
-                Some(cached.clone())
-            } else {
-                match policy_override {
-                    Some(ConflictPolicy::First) => {
-                        let c = distinct[0].clone();
-                        cache.insert(
-                            (tag_type.clone(), distinct_strings),
-                            c.clone(),
-                        );
-                        Some(c)
-                    }
-                    Some(ConflictPolicy::Abort) => {
-                        bail!(
-                            "ambiguous Replace for tag type '{tag_type}' on item {item}: multiple distinct values from capture expansion"
-                        );
-                    }
-                    Some(ConflictPolicy::Skip) => None,
-                    Some(ConflictPolicy::Serial) => {
-                        bail!(
-                            "serial policy is not supported for Replace tags"
-                        );
-                    }
-                    None if interactive => {
-                        let choice = prompt.ask_replace_resolution(
-                            &item, &tag_type, &distinct,
-                        )?;
-                        if choice.for_all {
-                            cache.insert(
-                                (tag_type.clone(), distinct_strings),
-                                choice.label.clone(),
-                            );
-                        }
-                        Some(choice.label)
-                    }
-                    None => {
-                        bail!(
-                            "ambiguous Replace for tag type '{tag_type}' on item {item}: multiple distinct values from capture expansion"
-                        );
-                    }
-                }
-            };
-            chosen_map.insert((item, tag_type), chosen);
-        }
+        let chosen = choose_replace_label(
+            &item,
+            &tag_type,
+            labels,
+            policy_override,
+            interactive,
+            prompt,
+            &mut cache,
+        )?;
+        chosen_map.insert((item, tag_type), chosen);
     }
 
     let mut skipped_replace_types: HashSet<(ItemId, TagType)> = HashSet::new();
@@ -143,7 +236,7 @@ pub(super) fn resolve_replace_conflicts(
 
     for action in actions {
         match action {
-            WriteAction::Add { item, tags } => {
+            WriteAction::Add { item, kind, tags } => {
                 let mut new_tags = Vec::new();
                 for op in tags {
                     match op {
@@ -169,11 +262,12 @@ pub(super) fn resolve_replace_conflicts(
                 if !new_tags.is_empty() {
                     resolved_actions.push(WriteAction::Add {
                         item,
+                        kind,
                         tags: new_tags,
                     });
                 }
             }
-            WriteAction::Delete { item, tags } => {
+            WriteAction::Delete { item, kind, tags } => {
                 let new_tags: Vec<DeleteTarget> = tags
                     .into_iter()
                     .filter(|t| match t {
@@ -185,6 +279,7 @@ pub(super) fn resolve_replace_conflicts(
                 if !new_tags.is_empty() {
                     resolved_actions.push(WriteAction::Delete {
                         item,
+                        kind,
                         tags: new_tags,
                     });
                 }
@@ -464,7 +559,7 @@ pub(super) fn check_fatal_issues(issues: &[FsIssue]) -> Result<()> {
             | FsIssue::NotEnoughSpace(..)
             | FsIssue::ChainedMove(..)
             | FsIssue::NoLocation(..)
-            | FsIssue::NotANote(..)
+            | FsIssue::NotAnItem(..)
             | FsIssue::DirectoryNotEmpty(..)
             | FsIssue::DirectoryContainsUnindexed(..)
             | FsIssue::VillaAbsent(..) => {
@@ -987,7 +1082,7 @@ fn count_tag_modifications(
             | WriteAction::Delete { item, .. } => item.is_stored(),
         })
         .filter(|a| {
-            !matches!(a, WriteAction::Delete { item, tags }
+            !matches!(a, WriteAction::Delete { item, tags, .. }
                 if tags.iter().all(|t| matches!(t, DeleteTarget::Type(tt)
                     if replaced.contains(&(*item, tt.clone())))))
         })
@@ -1056,13 +1151,14 @@ fn sort_deletes_bottom_up(deletes: &mut [FsDelete]) {
 
 fn push_item_delete_action(actions: &mut Vec<WriteAction>, item: ItemId) {
     let exists = actions.iter().any(|a| {
-        matches!(a, WriteAction::Delete { item: id, tags } if *id == item
+        matches!(a, WriteAction::Delete { item: id, tags, .. } if *id == item
             && tags.iter().any(|t| matches!(t, DeleteTarget::Type(tt)
                 if *tt == TagType::Base(SType::ItemId))))
     });
     if !exists {
         actions.push(WriteAction::Delete {
             item,
+            kind: crate::types::ItemKind::File,
             tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemId))],
         });
     }
@@ -1070,7 +1166,7 @@ fn push_item_delete_action(actions: &mut Vec<WriteAction>, item: ItemId) {
 
 fn drop_item_delete_action(actions: &mut Vec<WriteAction>, item: ItemId) {
     actions.retain_mut(|a| {
-        let WriteAction::Delete { item: id, tags } = a else {
+        let WriteAction::Delete { item: id, tags, .. } = a else {
             return true;
         };
         if *id != item {
@@ -1266,7 +1362,7 @@ fn item_has_user_name(item: &Item) -> bool {
 
 fn action_sets_name(actions: &[WriteAction], item: &ItemId) -> bool {
     actions.iter().any(|a| match a {
-        WriteAction::Add { item: id, tags } if id == item => {
+        WriteAction::Add { item: id, tags, .. } if id == item => {
             tags.iter().any(|op| match op {
                 TagOp::Append(t) | TagOp::Replace(t) => {
                     t.tag_type() == TagType::Base(SType::Name)
@@ -1477,6 +1573,10 @@ pub(super) fn confirm_resolved(
     fs_plan
         .delete_itemfiles
         .retain(|d| !skipped.contains(&d.item));
+    fs_plan.itemdatas.retain(|d| !skipped.contains(&d.item));
+    fs_plan
+        .itemfile_types
+        .retain(|t| !skipped.contains(&t.item));
     fs_plan.new_villas.retain(|v| {
         fs_plan
             .houses
@@ -1541,6 +1641,8 @@ pub(super) fn confirm_resolved(
         let fs_ops = fs_plan.moves.len()
             + fs_plan.creates.len()
             + fs_plan.attrs.len()
+            + fs_plan.itemdatas.len()
+            + fs_plan.itemfile_types.len()
             + deleted_files
             + housed_files;
         let mut replaced_files: Vec<PathBuf> = fs_plan
@@ -1583,6 +1685,7 @@ pub(super) fn confirm_resolved(
 mod tests {
     use super::*;
     use crate::config::ConfirmMode;
+    use crate::ItemKind;
     use tempfile::tempdir;
 
     #[test]
@@ -1607,6 +1710,7 @@ mod tests {
         .unwrap();
         let folded = vec![WriteAction::Add {
             item: ItemId::Volatile(0),
+            kind: ItemKind::Tag,
             tags: vec![
                 TagOp::Append(TypedTag::new("name", "project:ttfm")),
                 TagOp::Append(TypedTag::new("rank", "100")),
@@ -1622,10 +1726,12 @@ mod tests {
             vec![
                 WriteAction::Delete {
                     item: ItemId::Stored(id),
+                    kind: ItemKind::File,
                     tags: vec![DeleteTarget::Type(TagType::from("status"))],
                 },
                 WriteAction::Add {
                     item: ItemId::Stored(id),
+                    kind: ItemKind::File,
                     tags: vec![TagOp::Replace(TypedTag::new("status", label))],
                 },
             ]
@@ -1639,6 +1745,7 @@ mod tests {
             0,
             WriteAction::Delete {
                 item: ItemId::Stored(1),
+                kind: ItemKind::File,
                 tags: vec![DeleteTarget::Type(TagType::from("status"))],
             },
         );
@@ -1646,6 +1753,7 @@ mod tests {
 
         let untag = vec![WriteAction::Delete {
             item: ItemId::Stored(1),
+            kind: ItemKind::File,
             tags: vec![DeleteTarget::Type(TagType::from("project"))],
         }];
         assert_eq!(count_tag_modifications(&untag, &[]), 1);
@@ -1737,6 +1845,7 @@ mod tests {
             slot: None,
             members: vec![],
             carried: vec![],
+            is_gztext: false,
             index_dir: dir.to_path_buf(),
         }
     }
@@ -1759,6 +1868,7 @@ mod tests {
             crossed: false,
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
+            clears_user_itemfile_type: false,
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
@@ -1844,6 +1954,7 @@ mod tests {
             let actions = [item, member]
                 .map(|item| WriteAction::Add {
                     item,
+                    kind: ItemKind::File,
                     tags: vec![TagOp::Append(TypedTag::new("memo", "x"))],
                 })
                 .to_vec();
@@ -1878,6 +1989,7 @@ mod tests {
             crossed: false,
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
+            clears_user_itemfile_type: false,
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
@@ -1913,6 +2025,7 @@ mod tests {
             crossed: false,
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
+            clears_user_itemfile_type: false,
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
@@ -1946,6 +2059,7 @@ mod tests {
             crossed: false,
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
+            clears_user_itemfile_type: false,
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
@@ -1975,6 +2089,7 @@ mod tests {
                 crossed: false,
                 index_dir: PathBuf::from("/b"),
                 is_itemfile_restore: false,
+                clears_user_itemfile_type: false,
                 needs_rebind: false,
                 replaced_notice: false,
                 rebind_target: None,
@@ -1986,6 +2101,7 @@ mod tests {
                 crossed: false,
                 index_dir: PathBuf::from("/b"),
                 is_itemfile_restore: false,
+                clears_user_itemfile_type: false,
                 needs_rebind: false,
                 replaced_notice: false,
                 rebind_target: None,
@@ -2037,10 +2153,12 @@ mod tests {
         let actions = vec![
             WriteAction::Add {
                 item: ItemId::Stored(1),
+                kind: ItemKind::File,
                 tags: Vec::new(),
             },
             WriteAction::Add {
                 item: ItemId::Stored(2),
+                kind: ItemKind::File,
                 tags: Vec::new(),
             },
         ];
@@ -2270,6 +2388,7 @@ mod tests {
             crossed: false,
             index_dir: new_dir.clone(),
             is_itemfile_restore: false,
+            clears_user_itemfile_type: false,
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
@@ -2404,6 +2523,7 @@ mod tests {
             crossed: false,
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
+            clears_user_itemfile_type: false,
             needs_rebind: false,
             replaced_notice: true,
             rebind_target: None,
@@ -2535,6 +2655,7 @@ mod tests {
         let conflict = || {
             vec![WriteAction::Add {
                 item: ItemId::Stored(1),
+                kind: ItemKind::File,
                 tags: vec![
                     TagOp::Replace(name("x")),
                     TagOp::Replace(name("y")),
@@ -2865,6 +2986,7 @@ mod tests {
                     crossed: false,
                     index_dir: dir.path().to_path_buf(),
                     is_itemfile_restore: false,
+                    clears_user_itemfile_type: false,
                     needs_rebind: false,
                     replaced_notice: false,
                     rebind_target: None,
@@ -2882,6 +3004,7 @@ mod tests {
             },
             vec![WriteAction::Delete {
                 item: ItemId::Stored(10),
+                kind: ItemKind::File,
                 tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemId))],
             }],
             &[],
@@ -2900,5 +3023,24 @@ mod tests {
         assert!(actions.is_empty());
         // L-5: skipped item's attrs dropped too
         assert!(plan.attrs.is_empty());
+    }
+
+    #[test]
+    fn choose_replace_label_error_avoids_capture_expansion_wording() {
+        let mut cache = HashMap::new();
+        let mut prompt = DummyPrompt;
+        let err = choose_replace_label(
+            &ItemId::Stored(1),
+            &TagType::from("status"),
+            &[Label::from("a"), Label::from("b")],
+            Some(ConflictPolicy::Abort),
+            false,
+            &mut prompt,
+            &mut cache,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("multiple distinct candidate values"), "{err}");
+        assert!(!err.contains("capture expansion"), "{err}");
     }
 }

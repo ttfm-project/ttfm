@@ -24,7 +24,7 @@ pub(super) fn blank(origin: Origin) -> Item {
     };
     Item {
         id,
-        item_kind: ItemKind::Note,
+        item_kind: ItemKind::Item,
         representative: vec![].into(),
         rank: Rank::default(),
         intrinsic: Intrinsic::default(),
@@ -112,11 +112,21 @@ pub(super) fn prepare(
     }
     fs_operate::check_location_tag(&static_tag_types(Some(&query)), registry)?;
     if label_of(&query.nodes, SType::Path).is_some() {
+        if query.nodes.iter().any(|n| {
+            fs_operate::is_itemfile_edit_type(&TagType::from(
+                n.tag_type.value().as_str(),
+            ))
+        }) {
+            bail!("cannot combine 'path:' and 'itemdata:' / 'itemfile_type:'");
+        }
         return Ok(((blank(Origin::File), Some(query)), FsPlan::default()));
     }
+    let has_itemdata = label_of(&query.nodes, SType::Itemdata).is_some();
+    let has_itemfile_type =
+        label_of(&query.nodes, SType::ItemfileType).is_some();
     let needs_path = |n: &&EditQueryNode| match strategy_of(registry, n) {
         Some(EditStrategy::Relocate) => true,
-        Some(EditStrategy::SetFileAttr) => !target.copies_file,
+        Some(EditStrategy::SetFileAttr) => !target.copies_file && !has_itemdata,
         _ => false,
     };
     if let Some(node) = query.nodes.iter().find(needs_path) {
@@ -125,26 +135,45 @@ pub(super) fn prepare(
             node.tag_type.value()
         );
     }
-    if !target.copies_file {
+    if has_itemfile_type && !target.copies_file && !has_itemdata {
+        bail!(
+            "'itemfile_type:' requires an itemfile; \
+             write `new:::` or include `itemdata:`"
+        );
+    }
+    if !target.copies_file && !has_itemdata {
         let nodes = with_provisional_name(query.nodes);
         return Ok((
             (blank(Origin::User), Some(EditQuery { nodes })),
             FsPlan::default(),
         ));
     }
-    let (attrs, nodes): (Vec<_>, Vec<_>) =
-        query.nodes.into_iter().partition(|n| {
-            strategy_of(registry, n) == Some(EditStrategy::SetFileAttr)
-        });
+    let mut attrs = Vec::new();
+    let mut itemdata_nodes = Vec::new();
+    let mut nodes = Vec::new();
+    for n in query.nodes {
+        let tt = TagType::from(n.tag_type.value().as_str());
+        if fs_operate::is_itemfile_edit_type(&tt) {
+            itemdata_nodes.push(n);
+            continue;
+        }
+        match strategy_of(registry, &n) {
+            Some(EditStrategy::SetFileAttr) => attrs.push(n),
+            _ => nodes.push(n),
+        }
+    }
+    let (source, is_gztext) =
+        extract_itemdata_source(registry, &itemdata_nodes)?;
     let item = blank(Origin::File);
     let filename = label_of(&nodes, SType::Name)
         .map_or(PROVISIONAL_NAME.to_string(), EditQueryLeaf::value);
     let request = CreateRequest {
         item: item.id,
-        source: CreateSource::Content(String::new()),
+        source,
         place: Place::Itemfile(filename),
         members: vec![],
         carried: vec![],
+        is_gztext,
     };
     let mut plan = fs_operate::plan_creates(store, registry, vec![request])?;
     for (created, node) in plan
@@ -155,4 +184,129 @@ pub(super) fn prepare(
         plan.attrs.push(created_attr(registry, created, node)?);
     }
     Ok(((item, Some(EditQuery { nodes })), plan))
+}
+
+fn extract_itemdata_source(
+    registry: &TagRegistry,
+    itemdata_nodes: &[EditQueryNode],
+) -> Result<(CreateSource, bool)> {
+    let mut itemdata_val: Option<String> = None;
+    let mut is_gztext: Option<bool> = None;
+    for n in itemdata_nodes {
+        let tag_type = TagType::from(n.tag_type.value());
+        let Some(leaf) = &n.label else {
+            bail!("'{tag_type}' needs a value");
+        };
+        let label = registry
+            .edit_of(&tag_type)?
+            .validate(&leaf.value(), leaf.quoted)?;
+        match tag_type {
+            TagType::Base(SType::Itemdata) => {
+                if itemdata_val.is_some() {
+                    bail!("tag type 'itemdata' is specified multiple times");
+                }
+                itemdata_val = Some(label.as_str());
+            }
+            TagType::Base(SType::ItemfileType) => {
+                if is_gztext.is_some() {
+                    bail!(
+                        "tag type 'itemfile_type' is specified multiple times"
+                    );
+                }
+                is_gztext = Some(label.as_str() == "gztext");
+            }
+            _ => bail!("unsupported itemdata tag type '{tag_type}'"),
+        }
+    }
+    let gz = is_gztext.unwrap_or(false);
+    let body = itemdata_val.unwrap_or_default();
+    let source = if gz {
+        CreateSource::Bytes(crate::itemdata::compress_gz(&body)?)
+    } else {
+        CreateSource::Content(body)
+    };
+    Ok((source, gz))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edit::parse::parse_edit_query;
+    use crate::edit::QueryType;
+    use crate::itemdata::{read_itemdata, MAX_ITEMDATA_BYTES};
+
+    fn parse_itemdata_nodes(reg: &TagRegistry, q: &str) -> Vec<EditQueryNode> {
+        let parsed = parse_edit_query(q, QueryType::Tag, reg).unwrap();
+        parsed
+            .nodes
+            .into_iter()
+            .filter(|n| {
+                fs_operate::is_itemfile_edit_type(&TagType::from(
+                    n.tag_type.value().as_str(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn extract_itemdata_source_routes_through_edit_validate() {
+        let reg = TagRegistry::with_standard();
+
+        let (src, gz) = extract_itemdata_source(
+            &reg,
+            &parse_itemdata_nodes(&reg, r#"itemdata:"hello""#),
+        )
+        .unwrap();
+        assert_eq!(src, CreateSource::Content("hello".into()));
+        assert!(!gz);
+
+        let (src, gz) = extract_itemdata_source(
+            &reg,
+            &parse_itemdata_nodes(
+                &reg,
+                r#"itemdata:"hello" itemfile_type:gztext"#,
+            ),
+        )
+        .unwrap();
+        assert!(gz);
+        let CreateSource::Bytes(bytes) = src else {
+            panic!("expected gzip bytes");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.txt.gz");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            read_itemdata(&path, true, MAX_ITEMDATA_BYTES).unwrap(),
+            "hello"
+        );
+
+        let err = extract_itemdata_source(
+            &reg,
+            &parse_itemdata_nodes(&reg, "itemfile_type:binary"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("itemfile_type:binary"), "{err}");
+
+        let err = extract_itemdata_source(
+            &reg,
+            &parse_itemdata_nodes(&reg, "itemfile_type:bogus"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid itemfile_type"), "{err}");
+
+        let err = extract_itemdata_source(
+            &reg,
+            &parse_itemdata_nodes(&reg, "itemdata:\"a\0b\""),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("NUL"), "{err}");
+
+        let mut dup_data = parse_itemdata_nodes(&reg, r#"itemdata:"a""#);
+        dup_data.extend(parse_itemdata_nodes(&reg, r#"itemdata:"b""#));
+        assert!(extract_itemdata_source(&reg, &dup_data).is_err());
+
+        let mut dup_type = parse_itemdata_nodes(&reg, "itemfile_type:text");
+        dup_type.extend(parse_itemdata_nodes(&reg, "itemfile_type:gztext"));
+        assert!(extract_itemdata_source(&reg, &dup_type).is_err());
+    }
 }

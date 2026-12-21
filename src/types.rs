@@ -140,7 +140,7 @@ pub type FileRef = Uuid;
 pub enum ItemKind {
     // --- Stored (DB) ---
     File,
-    Note,
+    Item,
     Type,
     Tag,
     // --- Volatile (Result) ---
@@ -149,7 +149,7 @@ pub enum ItemKind {
 
 impl ItemKind {
     pub fn is_stored(&self) -> bool {
-        matches!(self, Self::File | Self::Note | Self::Type | Self::Tag)
+        matches!(self, Self::File | Self::Item | Self::Type | Self::Tag)
     }
 
     pub fn is_volatile(&self) -> bool {
@@ -1759,7 +1759,7 @@ pub enum SType {
     Type,
     Label,
     ItemKind,
-    Content,
+    Definition,
     Rank,
     Origin,
     Name,
@@ -1794,6 +1794,8 @@ pub enum SType {
     RemovedFileMtime,
     RemovedFileIsDir,
     Itemfile,
+    ItemfileType,
+    Itemdata,
     Filelink,
 }
 
@@ -1822,7 +1824,7 @@ impl SType {
             Self::Type => "type",
             Self::Label => "label",
             Self::ItemKind => "item_kind",
-            Self::Content => "content",
+            Self::Definition => "definition",
             Self::Rank => "rank",
             Self::Origin => "origin",
             Self::Name => "name",
@@ -1851,6 +1853,8 @@ impl SType {
             Self::RemovedFileMtime => "removed_file_mtime",
             Self::RemovedFileIsDir => "removed_file_is_dir",
             Self::Itemfile => "itemfile",
+            Self::ItemfileType => "itemfile_type",
+            Self::Itemdata => "itemdata",
             Self::Filelink => "filelink",
         }
     }
@@ -1888,7 +1892,7 @@ impl std::str::FromStr for SType {
             "type" => Ok(Self::Type),
             "label" => Ok(Self::Label),
             "item_kind" => Ok(Self::ItemKind),
-            "content" => Ok(Self::Content),
+            "definition" => Ok(Self::Definition),
             "rank" => Ok(Self::Rank),
             "origin" => Ok(Self::Origin),
             "name" => Ok(Self::Name),
@@ -1917,6 +1921,8 @@ impl std::str::FromStr for SType {
             "removed_file_mtime" => Ok(Self::RemovedFileMtime),
             "removed_file_is_dir" => Ok(Self::RemovedFileIsDir),
             "itemfile" => Ok(Self::Itemfile),
+            "itemfile_type" => Ok(Self::ItemfileType),
+            "itemdata" => Ok(Self::Itemdata),
             "filelink" => Ok(Self::Filelink),
             _ => Err(format!("Unknown SType: {}", s)),
         }
@@ -2263,9 +2269,29 @@ mod tests_types {
     }
 
     #[test]
-    fn label_content_has_correct_tag_type_and_str() {
-        let label = TypedTag::new(SType::Content, "hello").label;
+    fn label_definition_has_correct_tag_type_and_str() {
+        let label = TypedTag::new(SType::Definition, "hello").label;
         assert_eq!(label.as_str(), "hello");
+    }
+
+    #[test]
+    fn test_item_kind_item_roundtrip() {
+        assert_eq!(ItemKind::Item.as_str(), "item");
+        assert!("item".parse::<ItemKind>().unwrap() == ItemKind::Item);
+        assert!(ItemKind::Item.is_stored());
+    }
+
+    #[test]
+    fn test_new_stypes_roundtrip() {
+        for (st, s) in [
+            (SType::Definition, "definition"),
+            (SType::ItemfileType, "itemfile_type"),
+            (SType::Itemdata, "itemdata"),
+            (SType::Query, "query"),
+        ] {
+            assert_eq!(st.as_str(), s);
+            assert_eq!(s.parse::<SType>().unwrap(), st);
+        }
     }
 
     #[test]

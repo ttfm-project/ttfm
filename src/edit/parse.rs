@@ -159,12 +159,13 @@ fn reject_static_multi_literal(
         let name = n.tag_type.value();
         let strategy =
             reg.get(&name).and_then(|f| f.edit()).map(|e| e.strategy());
-        if !matches!(strategy, Some(EditStrategy::Replace)) {
+        if strategy != Some(EditStrategy::Replace) {
             continue;
         }
         if !seen.insert(name.clone()) {
             bail!(
-                "tag type '{name}' is specified multiple times with static values (ambiguous Replace)"
+                "tag type '{name}' is specified multiple times with \
+                 static values (ambiguous Replace)"
             );
         }
     }

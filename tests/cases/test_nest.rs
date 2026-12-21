@@ -2316,7 +2316,13 @@ define_cases! {
         setup: |_dir| Ok(()),
         modify: Some(|store, registry, _dir| {
             let id = tagging::add_item(store, registry, "tag", "rank_projection_no_duplicate_items")?;
-            ttfm::rank::set_rank_by_id(store, registry, id, false, 50)
+            ttfm::rank::set_rank_by_id(
+                store,
+                registry,
+                id,
+                ttfm::types::ItemKind::Tag,
+                50,
+            )
         }),
         format_query: |q, _dir| format!("({}) & tag:\"rank_projection_no_duplicate_items\"", q),
         query: "rank:",

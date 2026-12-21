@@ -29,6 +29,7 @@ pub mod cli;
 pub mod config;
 pub mod db;
 pub mod indexing;
+pub mod itemdata;
 pub mod itemfile;
 pub mod macros;
 pub mod oneview;

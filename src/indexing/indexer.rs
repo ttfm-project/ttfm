@@ -293,8 +293,12 @@ impl<'a> Indexer<'a> {
             on_progress,
         )?;
         if !itemfile_scan.to_process.is_empty() {
+            let gztext_ids = triage::load_user_gztext_item_ids(&self.store)?;
             let triager = triage::ItemTriager::new(self.registry);
-            results.extend(triager.triage_itemfiles(itemfile_scan.to_process)?);
+            results.extend(
+                triager
+                    .triage_itemfiles(itemfile_scan.to_process, &gztext_ids)?,
+            );
         }
 
         // 4. Merge Phase
@@ -733,7 +737,7 @@ impl<'a> Indexer<'a> {
             ("rank", BiticalType::Integer),
             ("name", BiticalType::String),
             ("kind", BiticalType::String),
-            ("content", BiticalType::String),
+            ("definition", BiticalType::String),
             // 将来的にはここで標準タグも追加
             ("filename", BiticalType::String),
             ("extension", BiticalType::String),

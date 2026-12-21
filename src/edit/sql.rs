@@ -94,16 +94,39 @@ pub(crate) fn update_table_ranks(
 
 pub(crate) fn item_references_write(
     path: &str,
-    inserts: Vec<(i64, Option<i64>, Option<String>, String, String)>,
+    inserts: Vec<(i64, Option<i64>, String)>,
     cascade_ids: &[i64],
 ) -> SelectStatement {
     let mut q = Query::select();
     q.column(Col::ItemId)
         .column(Col::Rank)
-        .column(Col::Name)
-        .column(Col::ItemKind)
-        .column(Col::Content);
+        .column(Col::ItemKind);
     q.from_subquery(parquet_query(path), Tbl::ItemReferences);
+    if !cascade_ids.is_empty() {
+        q.and_where(Expr::col(Col::ItemId).is_not_in(cascade_ids.to_vec()));
+    }
+    if !inserts.is_empty() {
+        let values = Query::select()
+            .column(sea_query::Asterisk)
+            .from_values(inserts, crate::db::Pronoun::Sub)
+            .to_owned();
+        q.union(UnionType::All, values);
+    }
+    q.order_by(Col::ItemId, Order::Asc);
+    q
+}
+
+pub(crate) fn definitions_write(
+    path: &str,
+    inserts: Vec<(i64, Option<i64>, String, String)>,
+    cascade_ids: &[i64],
+) -> SelectStatement {
+    let mut q = Query::select();
+    q.column(Col::ItemId)
+        .column(Col::Rank)
+        .column(Col::ItemKind)
+        .column(Col::Definition);
+    q.from_subquery(parquet_query(path), Tbl::Definitions);
     if !cascade_ids.is_empty() {
         q.and_where(Expr::col(Col::ItemId).is_not_in(cascade_ids.to_vec()));
     }
@@ -237,9 +260,7 @@ mod tests {
                 "COPY (SELECT \
                     1::BIGINT AS item_id, \
                     1::BIGINT AS rank, \
-                    'x'::VARCHAR AS name, \
-                    'x'::VARCHAR AS item_kind, \
-                    'x'::VARCHAR AS content \
+                    'x'::VARCHAR AS item_kind \
                  WHERE FALSE) TO '{}' (FORMAT 'parquet')",
                 path.to_string_lossy()
             ),
@@ -257,9 +278,9 @@ mod tests {
         make_empty_item_references(&conn, &path);
 
         let inserts = vec![
-            (1i64, None, None, "note".to_string(), "a".to_string()),
-            (2i64, None, None, "note".to_string(), "b".to_string()),
-            (3i64, None, None, "note".to_string(), "c".to_string()),
+            (1i64, None, "item".to_string()),
+            (2i64, None, "item".to_string()),
+            (3i64, None, "item".to_string()),
         ];
         let q = item_references_write(&path.to_string_lossy(), inserts, &[]);
         save_parquet(&conn, &q, &path, None).unwrap();
@@ -283,14 +304,8 @@ mod tests {
     #[test]
     fn item_ref_union_all_branch_count_does_not_scale_with_insert_count() {
         fn union_all_count(n: usize) -> usize {
-            let inserts: Vec<(
-                i64,
-                Option<i64>,
-                Option<String>,
-                String,
-                String,
-            )> = (0..n as i64)
-                .map(|i| (i, None, None, "note".to_string(), format!("v{i}")))
+            let inserts: Vec<(i64, Option<i64>, String)> = (0..n as i64)
+                .map(|i| (i, None, "item".to_string()))
                 .collect();
             let q = item_references_write("dummy_path.parquet", inserts, &[]);
             let sql = q.to_string(sea_query::PostgresQueryBuilder);

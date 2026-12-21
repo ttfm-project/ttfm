@@ -81,8 +81,10 @@ static FILE_SOURCES: [IdSource; 4] = [
     },
 ];
 
-static REFERENCE_SOURCES: [IdSource; 1] =
-    [item_ids(TargetTable::ItemReferences, Tbl::ItemReferences)];
+static REFERENCE_SOURCES: [IdSource; 2] = [
+    item_ids(TargetTable::ItemReferences, Tbl::ItemReferences),
+    item_ids(TargetTable::Definitions, Tbl::Definitions),
+];
 
 /// origin の区画を採番ソースとして読む列の組。
 fn source_tables(origin: Origin) -> &'static [IdSource] {

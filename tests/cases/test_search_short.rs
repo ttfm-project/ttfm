@@ -139,6 +139,7 @@ fn test_search_short_name_with_fallback() -> Result<()> {
         &registry,
         vec![ttfm::edit::write::WriteAction::Add {
             item: item_id,
+            kind: ttfm::types::ItemKind::File,
             tags: vec![ttfm::edit::write::TagOp::Append(
                 ttfm::types::TypedTag::new("name", "custom_doc"),
             )],

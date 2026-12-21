@@ -128,7 +128,7 @@ fn prefer_match_expr(lens: &Lens, tt: &TypedTag) -> Option<SimpleExpr> {
     let pcol = match lens.look_up_or_default(&tt.tag_type()).storage {
         StorageMapping::Fixed(c) => c,
         StorageMapping::Basic { column, .. } => column,
-        StorageMapping::Composite => return None,
+        StorageMapping::Composite | StorageMapping::Itemfile => return None,
     };
     let (_, pval) = plabel.value().to_col_expr();
     Some(Expr::col(pcol).eq(pval))

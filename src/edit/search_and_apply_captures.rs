@@ -4,7 +4,6 @@ use crate::db::Store;
 use crate::query::error::WarningSink;
 use crate::query::parser::{self, PestQueryParser, Rule};
 use crate::response::Item;
-use crate::search::SearchOptions;
 use crate::tag::{self, TagRegistry};
 use crate::types::{TagType, TypedTag};
 use crate::util::escape_globs;
@@ -12,6 +11,15 @@ use anyhow::{anyhow, bail, Result};
 use pest::iterators::{Pair, Pairs};
 use pest::Parser as _;
 use std::collections::{HashMap, HashSet};
+
+fn edit_search_options() -> crate::search::SearchOptions {
+    crate::search::SearchOptions {
+        cache: false,
+        strict_external: true,
+        attach_external: true,
+        ..Default::default()
+    }
+}
 
 pub fn search_and_apply_captures(
     store: &Store,
@@ -28,7 +36,7 @@ pub fn search_and_apply_captures(
         store,
         registry,
         search_query,
-        SearchOptions::default(),
+        edit_search_options(),
         sink,
     )?;
     resp.query_into_tags();
@@ -500,7 +508,7 @@ pub(super) fn search_with_captures<'a>(
         store,
         registry,
         search_query,
-        SearchOptions::default(),
+        edit_search_options(),
         sink,
     )?;
     resp.query_into_tags();

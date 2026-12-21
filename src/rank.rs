@@ -30,7 +30,7 @@ impl SystemRank {
     pub const MTIME: Rank = 7;
     pub const PARENT_DIR: Rank = 6;
     pub const ITEM_KIND: Rank = 5;
-    pub const CONTENT: Rank = 4;
+    pub const DEFINITION: Rank = 4;
     pub const FILENAME: Rank = 2;
     pub const DEFAULT: Rank = 0;
     pub const PATH: Rank = -1;
@@ -72,10 +72,10 @@ pub fn set_rank_by_id(
     store: &crate::db::Store,
     registry: &TagRegistry,
     id: i64,
-    is_file: bool,
+    kind: crate::types::ItemKind,
     rank: i64,
 ) -> anyhow::Result<()> {
-    batch_update_rank(store, &[id], is_file, rank)?;
+    batch_update_rank(store, &[id], kind, rank)?;
     let all_columns = registry.get_all_columns();
     let reader = crate::query::lens_reader::Reader::build(
         registry,
@@ -100,17 +100,17 @@ pub fn get_type_ranks(
     use crate::util;
     use sea_query::{Expr, PostgresQueryBuilder, Query};
 
-    let path = store.path_for_target(crate::db::TargetTable::ItemReferences);
+    let path = store.path_for_target(crate::db::TargetTable::Definitions);
     if !path.exists() {
         return Ok(Default::default());
     }
 
     let query = Query::select()
-        .column(Col::Content)
+        .column(Col::Definition)
         .column(Col::Rank)
         .from_subquery(
             util::parquet_query(&path.to_string_lossy()),
-            Tbl::ItemReferences,
+            Tbl::Definitions,
         )
         .and_where(Expr::col(Col::ItemKind).eq("type"))
         .to_string(PostgresQueryBuilder);
@@ -130,14 +130,28 @@ pub fn get_type_ranks(
 pub(crate) fn batch_update_rank(
     store: &crate::db::Store,
     ids: &[i64],
-    is_file: bool,
+    kind: crate::types::ItemKind,
     rank: i64,
 ) -> anyhow::Result<()> {
-    let target = if is_file {
-        crate::db::TargetTable::FileReferences
-    } else {
-        crate::db::TargetTable::ItemReferences
+    use crate::db::TargetTable;
+    use crate::types::ItemKind;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let target = match kind {
+        ItemKind::File => TargetTable::FileReferences,
+        ItemKind::Type | ItemKind::Tag => TargetTable::Definitions,
+        ItemKind::Item | ItemKind::Volatile => TargetTable::ItemReferences,
     };
+    batch_update_rank_for_target(store, ids, target, rank)
+}
+
+pub(crate) fn batch_update_rank_for_target(
+    store: &crate::db::Store,
+    ids: &[i64],
+    target: crate::db::TargetTable,
+    rank: i64,
+) -> anyhow::Result<()> {
     let path = store.path_for_target(target);
     let tmp = crate::db::Tbl::Target;
     let staging = crate::db::Tbl::Item;
@@ -232,11 +246,11 @@ mod tests {
 
         // Build the expression
         // Guard: col("kind") = "type"
-        // Key: col("content")
+        // Key: col("definition")
         let expr = build_rank_expr(
             &reg,
             Condition::all().add(Expr::col(Kind).eq("type")),
-            Expr::col(Col::Content),
+            Expr::col(Col::Definition),
             0,
         );
 
@@ -248,14 +262,14 @@ mod tests {
         assert!(sql.contains(r#"CASE WHEN ("kind" = 'type') THEN"#));
 
         // Verify inner cases (Registry items)
-        assert!(sql.contains(r#"WHEN ("content" = 'high') THEN 100"#));
-        assert!(sql.contains(r#"WHEN ("content" = 'low') THEN 1"#));
+        assert!(sql.contains(r#"WHEN ("definition" = 'high') THEN 100"#));
+        assert!(sql.contains(r#"WHEN ("definition" = 'low') THEN 1"#));
 
         // "zero" (rank 0) should NOT be in the CASE statement (optimization)
-        assert!(!sql.contains(r#"WHEN ("content" = 'zero'"#));
+        assert!(!sql.contains(r#"WHEN ("definition" = 'zero'"#));
 
         // Verify system defaults
-        assert!(sql.contains(r#"WHEN ("content" = 'name') THEN 10"#));
+        assert!(sql.contains(r#"WHEN ("definition" = 'name') THEN 10"#));
     }
 
     #[test]
