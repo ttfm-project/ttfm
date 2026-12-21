@@ -1,6 +1,6 @@
-use super::glob_capture::glob_captures;
+use super::glob_capture::{glob_captures, lex, Atom};
 use super::parse::{build_leaf, EditParser, EditQueryLeaf, Rule};
-use crate::types::{SType, TypedTag};
+use crate::types::{SType, TagType, TypedTag};
 use anyhow::{anyhow, bail, Result};
 use pest::iterators::Pair;
 use pest::Parser;
@@ -17,6 +17,21 @@ pub enum TypeQuery {
 
 fn fits(pattern: &str, text: &str) -> bool {
     glob_captures(pattern, text).is_some()
+}
+
+fn literal_type_name(pattern: &str) -> Option<String> {
+    let mut name = String::new();
+    for atom in lex(pattern) {
+        let Atom::Ch(c) = atom else {
+            return None;
+        };
+        name.push(c);
+    }
+    Some(name)
+}
+
+fn is_explicit_only(tag: &TypedTag) -> bool {
+    tag.tag_type() == TagType::Base(SType::Name)
 }
 
 impl TypeQuery {
@@ -72,13 +87,29 @@ impl TypeQuery {
     }
 
     pub fn matches(&self, tag: &TypedTag) -> bool {
+        self.matches_mode(tag, is_explicit_only(tag))
+    }
+
+    fn matches_mode(&self, tag: &TypedTag, require_literal: bool) -> bool {
         match self {
             Self::Pattern { tag_type, label } => {
-                fits(tag_type, tag.tag_type().as_str())
-                    && label.as_ref().is_none_or(|l| fits(l, &tag.as_str()))
+                let ty = tag.tag_type();
+                let name = ty.as_str();
+                let type_ok = if require_literal {
+                    literal_type_name(tag_type).is_some_and(|n| n == name)
+                } else {
+                    fits(tag_type, name)
+                };
+                type_ok && label.as_ref().is_none_or(|l| fits(l, &tag.as_str()))
             }
-            Self::Union(a, b) => a.matches(tag) || b.matches(tag),
-            Self::Difference(a, b) => a.matches(tag) && !b.matches(tag),
+            Self::Union(a, b) => {
+                a.matches_mode(tag, require_literal)
+                    || b.matches_mode(tag, require_literal)
+            }
+            Self::Difference(a, b) => {
+                a.matches_mode(tag, require_literal)
+                    && !b.matches_mode(tag, false)
+            }
         }
     }
 
@@ -142,5 +173,36 @@ mod tests {
                 && !files("*: - path:")
                 && !files("*: - (path: | itemfile:)")
         );
+    }
+
+    #[test]
+    fn name_matches_only_when_specified_as_literal_type() {
+        let picks = |q: &str, t: &str, l: &str| {
+            TypeQuery::parse(q).unwrap().matches(&TypedTag::new(t, l))
+        };
+        for q in [
+            "*:",
+            "na*:",
+            "nam?:",
+            "[n]ame:",
+            "*: - name:",
+            "name: - *:",
+            "name: - na*:",
+        ] {
+            assert!(!picks(q, "name", "alias"), "{q}");
+        }
+        for q in [
+            "name:",
+            "\"name\":",
+            r"\name:",
+            "*: | name:",
+            "*: | name:al*",
+        ] {
+            assert!(picks(q, "name", "alias"), "{q}");
+        }
+        assert!(!picks("*: | name:al*", "name", "other"));
+        assert!(!picks("*: | name: - name:alias", "name", "alias"));
+        assert!(picks("*: | name: - name:alias", "name", "other"));
+        assert!(picks("*: | name:", "project", "A"));
     }
 }

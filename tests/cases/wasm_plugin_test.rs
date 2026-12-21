@@ -396,7 +396,7 @@ fn test_lens_iter_all_for_rank_includes_indexing_only_plugin_type() {
 #[test]
 fn test_wasm_plugin_type_edit_materializes_in_plugin_block() {
     use ttfm::db::Store;
-    use ttfm::edit::{edit, QueryType, WriteOptions};
+    use ttfm::edit::{edit, EditOp, WriteOptions};
     use ttfm::indexing::Indexer;
 
     let dir = tempdir().unwrap();
@@ -419,10 +419,10 @@ fn test_wasm_plugin_type_edit_materializes_in_plugin_block() {
     edit(
         &store,
         &registry,
-        &format!("type:\"{name}\""),
-        Some("rank:5"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: &format!("type:\"{name}\""),
+            edit_query: Some("rank:5"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )

@@ -26,7 +26,7 @@ use ttfm::cli::format::{
 use ttfm::cli::progress::MultiStageProgressView;
 use ttfm::config::Config;
 use ttfm::db::Store;
-use ttfm::edit::{decal, edit, replace, QueryType};
+use ttfm::edit::{edit, EditOp};
 use ttfm::safe_println;
 use ttfm::tag::TagRegistry;
 
@@ -360,10 +360,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let resp = edit(
                     &store,
                     &registry,
-                    search_query,
-                    edit_query_opt,
-                    QueryType::Tag,
-                    None,
+                    EditOp::Tag {
+                        search_query,
+                        edit_query: edit_query_opt,
+                    },
                     write_opts,
                     &mut ColorWarningSink {
                         writer: &mut stderr,
@@ -380,10 +380,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let resp = edit(
                     &store,
                     &registry,
-                    search_query,
-                    Some(tag_query.as_str()),
-                    QueryType::Untag,
-                    condition.as_deref(),
+                    EditOp::Untag {
+                        search_query,
+                        tag_query: tag_query.as_str(),
+                        tag_condition: condition.as_deref(),
+                    },
                     write_opts,
                     &mut ColorWarningSink {
                         writer: &mut stderr,
@@ -393,11 +394,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             Commands::Replace { old, new_tag } => {
                 let mut stderr = std::io::stderr();
-                let resp = replace(
+                let resp = edit(
                     &store,
                     &registry,
-                    old,
-                    new_tag,
+                    EditOp::Replace { old, new: new_tag },
                     write_opts,
                     &mut ColorWarningSink {
                         writer: &mut stderr,
@@ -411,12 +411,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 to,
             } => {
                 let mut stderr = std::io::stderr();
-                let resp = decal(
+                let resp = edit(
                     &store,
                     &registry,
-                    from,
-                    type_query,
-                    to,
+                    EditOp::Decal {
+                        from,
+                        type_query,
+                        to,
+                    },
                     write_opts,
                     &mut ColorWarningSink {
                         writer: &mut stderr,
@@ -433,10 +435,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let resp = edit(
                     &store,
                     &registry,
-                    "new:::",
-                    Some(edit_query.as_str()),
-                    QueryType::Tag,
-                    None,
+                    EditOp::Tag {
+                        search_query: "new:::",
+                        edit_query: Some(edit_query.as_str()),
+                    },
                     write_opts,
                     &mut ColorWarningSink {
                         writer: &mut stderr,

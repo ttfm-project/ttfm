@@ -624,10 +624,10 @@ fn test_interactive_untag_hint_skips_non_item_query() {
     ttfm::edit::edit(
         &store,
         &registry,
-        "filename:notes.md",
-        Some("project:cx2"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "filename:notes.md",
+            edit_query: Some("project:cx2"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -793,10 +793,10 @@ fn test_interactive_untag_path_reports_housed_and_refreshes_by_item_id() {
     ttfm::edit::edit(
         &store,
         &registry,
-        "filename:b.txt",
-        Some("project:keep"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "filename:b.txt",
+            edit_query: Some("project:keep"),
+        },
         opts.clone(),
         &mut sink,
     )

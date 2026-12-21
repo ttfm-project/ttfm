@@ -30,10 +30,7 @@ use crate::config::Config;
 use crate::db::Store;
 use crate::edit::new_target::NewTarget;
 use crate::edit::EditResponse;
-use crate::edit::{
-    decal_with_io, edit_with_io, refresh_query, replace_with_io, QueryType,
-    WriteOptions,
-};
+use crate::edit::{edit_with_io, refresh_query, EditOp, WriteOptions};
 use crate::indexing::Indexer;
 use crate::query::error::OrderKeyNotApplicable;
 use crate::response::SearchResponse;
@@ -255,7 +252,13 @@ fn last_argument(
     {
         let inner = &remaining[1..remaining.len() - 1];
         if !inner.contains('"') || inner.contains("\\\"") {
-            return Ok(inner.replace("\\\"", "\"").trim().to_string());
+            let value = inner.replace("\\\"", "\"").trim().to_string();
+            if value.is_empty() && matches!(cmd_name, "u" | "r" | "d") {
+                return Err(CommandParseError::MissingArgument(
+                    argument.to_string(),
+                ));
+            }
+            return Ok(value);
         }
     }
     Ok(remaining.to_string())
@@ -768,10 +771,10 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             let resp = match edit_with_io(
                 store,
                 registry,
-                &search_query,
-                edit_opt,
-                QueryType::Tag,
-                None,
+                EditOp::Tag {
+                    search_query: &search_query,
+                    edit_query: edit_opt,
+                },
                 write_options,
                 &mut sink,
                 input,
@@ -822,18 +825,14 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             search_query,
             edit_query,
         } => {
-            let edit_opt = if edit_query.is_empty() {
-                None
-            } else {
-                Some(edit_query.as_str())
-            };
             let resp = match edit_with_io(
                 store,
                 registry,
-                &search_query,
-                edit_opt,
-                QueryType::Untag,
-                None,
+                EditOp::Untag {
+                    search_query: &search_query,
+                    tag_query: edit_query.as_str(),
+                    tag_condition: None,
+                },
                 write_options,
                 &mut sink,
                 input,
@@ -871,11 +870,13 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             }
         }
         Command::Replace { old, new } => {
-            let resp = match replace_with_io(
+            let resp = match edit_with_io(
                 store,
                 registry,
-                &old,
-                &new,
+                EditOp::Replace {
+                    old: &old,
+                    new: &new,
+                },
                 write_options,
                 &mut sink,
                 input,
@@ -921,12 +922,14 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
             type_query,
             to,
         } => {
-            let resp = match decal_with_io(
+            let resp = match edit_with_io(
                 store,
                 registry,
-                &from,
-                &type_query,
-                &to,
+                EditOp::Decal {
+                    from: &from,
+                    type_query: &type_query,
+                    to: &to,
+                },
                 write_options,
                 &mut sink,
                 input,
@@ -1408,6 +1411,14 @@ mod tests {
         ));
         assert!(matches!(
             parse_command("s \"\"", true),
+            Err(CommandParseError::MissingArgument(_))
+        ));
+        assert!(matches!(
+            parse_command("u \"project:a\" \"\"", true),
+            Err(CommandParseError::MissingArgument(_))
+        ));
+        assert!(matches!(
+            parse_command("u \"project:a\" \"   \"", true),
             Err(CommandParseError::MissingArgument(_))
         ));
 
@@ -2575,10 +2586,10 @@ mod tests {
         crate::edit::edit(
             &store,
             &registry,
-            "filename:a.txt",
-            Some("project:keep"),
-            QueryType::Tag,
-            None,
+            EditOp::Tag {
+                search_query: "filename:a.txt",
+                edit_query: Some("project:keep"),
+            },
             opts.clone(),
             &mut sink,
         )

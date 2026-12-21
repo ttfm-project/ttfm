@@ -15,13 +15,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use super::confirm::IncludeDirChoice;
-use super::confirm::{
-    self, ConfirmPrompt, IoConfirmPrompt, StdinLines, SummaryNotes,
-};
+use super::confirm::{ConfirmPrompt, IncludeDirChoice, SummaryNotes};
 use super::fs_operate::{
     self, collect_dir_disk_entries, is_non_symlink, CreateRequest,
-    CreateSource, FsPlan, Place,
+    CreateSource, Place,
 };
 use super::modify::{self, ResolvedNode};
 use super::new_item::{blank, node_of};
@@ -32,20 +29,24 @@ use super::search_and_apply_captures::{
 };
 use super::to_query::ToQuery;
 use super::type_query::TypeQuery;
-use super::{EditResponse, IncludeDirPolicy, QueryType, WriteOptions};
+use super::{
+    EditResponse, IncludeDirPolicy, PlanOutcome, PreparedPlan, QueryType,
+    WriteOptions,
+};
 use crate::autocomplete::escape_in_quote_glob;
 use crate::db::Store;
 use crate::query::error::{Warning, WarningSink};
 use crate::response::Item;
 use crate::search::SearchOptions;
 use crate::tag::TagRegistry;
-use crate::types::{ItemId, Origin, SType, TagEntry, TagType, TypedTag};
+use crate::types::{
+    ItemId, ItemKind, Origin, SType, TagEntry, TagType, TypedTag,
+};
 use crate::util::{distinct, list_paths};
 use anyhow::{bail, Result};
 use indexmap::IndexMap;
 use path_slash::PathExt as _;
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 struct Picked {
@@ -59,17 +60,16 @@ impl Picked {
         let is_file = |t: &TypedTag| {
             matches!(t.tag_type(), TagType::Base(SType::Path | SType::Itemfile))
         };
-        let is_auto_name = |e: &TagEntry| {
+        let is_excluded_name = |e: &TagEntry| {
             let is_name = e.typed_tag.tag_type() == TagType::Base(SType::Name);
             is_name
-                && (e.origin != Origin::User
+                && (!matches!(e.origin, Origin::User | Origin::File)
                     || modify::is_automatic_name(&e.typed_tag))
         };
-        let chosen = item
-            .tags
-            .entries
-            .iter()
-            .filter(|e| types.matches(&e.typed_tag) && !is_auto_name(e));
+        let chosen =
+            item.tags.entries.iter().filter(|e| {
+                types.matches(&e.typed_tag) && !is_excluded_name(e)
+            });
         let (files, others): (Vec<&TagEntry>, Vec<&TagEntry>) =
             chosen.partition(|e| is_file(&e.typed_tag));
         let (tags, skipped): (Vec<&TagEntry>, Vec<&TagEntry>) =
@@ -85,8 +85,25 @@ impl Picked {
         {
             skipped_types.push(itemdata_tt);
         }
+        let mut tags: Vec<TypedTag> =
+            tags.into_iter().map(|e| e.typed_tag.clone()).collect();
+        let has_name_entry = item
+            .tags
+            .entries
+            .iter()
+            .any(|e| e.typed_tag.tag_type() == TagType::Base(SType::Name));
+        if !has_name_entry && item.item_kind == ItemKind::File {
+            let rep_names = item
+                .representative
+                .tags
+                .iter()
+                .filter(|t| t.tag_type() == TagType::Base(SType::Name))
+                .filter(|t| types.matches(t) && !modify::is_automatic_name(t))
+                .cloned();
+            tags.extend(rep_names);
+        }
         Self {
-            tags: tags.into_iter().map(|e| e.typed_tag.clone()).collect(),
+            tags,
             files: files
                 .iter()
                 .map(|e| PathBuf::from(e.typed_tag.as_str()))
@@ -300,7 +317,7 @@ struct Decal<'a> {
     store: &'a Store,
     registry: &'a TagRegistry,
     types: TypeQuery,
-    options: WriteOptions,
+    options: &'a WriteOptions,
     sink: &'a mut dyn WarningSink,
     prompt: &'a mut dyn ConfirmPrompt,
 }
@@ -646,8 +663,7 @@ impl Decal<'_> {
         }
     }
 
-    fn run(mut self, from: &str, to: &str) -> Result<EditResponse> {
-        self.registry.load_type_configs(self.store)?;
+    fn prepare(mut self, from: &str, to: &str) -> Result<PlanOutcome> {
         let target = Target::parse(to)?;
         let copies = matches!(&target, Target::New(t) if t.copies_file);
         if copies
@@ -660,7 +676,7 @@ impl Decal<'_> {
         }
         let sources = self.sources(from, &target)?;
         if sources.is_empty() {
-            return Ok(EditResponse::default());
+            return Ok(PlanOutcome::Done(EditResponse::default()));
         }
         let is_new_itemfile = matches!(
             &target,
@@ -680,7 +696,7 @@ impl Decal<'_> {
                 }),
         );
         let Some(draft) = self.draft(&target, sources)? else {
-            return Ok(EditResponse::default());
+            return Ok(PlanOutcome::Done(EditResponse::default()));
         };
         if draft.edits.is_empty() {
             let all_skipped =
@@ -693,10 +709,10 @@ impl Decal<'_> {
                     names.join(", ")
                 )));
             }
-            return Ok(EditResponse {
+            return Ok(PlanOutcome::Done(EditResponse {
                 has_skipped: draft.has_skipped || !all_skipped.is_empty(),
                 ..Default::default()
-            });
+            }));
         }
         let queries = draft.queries();
         let cast = super::plan_cast(self.store, self.registry, &queries)?;
@@ -713,74 +729,37 @@ impl Decal<'_> {
         let created =
             fs_operate::plan_creates(self.store, self.registry, draft.creates)?;
         let notes = SummaryNotes {
-            cast_info: cast.clone(),
+            cast_info: cast,
             skipped_types: distinct(
                 skipped_types.into_iter().chain(draft.skipped_types),
             ),
             ..Default::default()
         };
-        let Some((fs_plan, actions)) = confirm::confirm_with_notes(
-            fs_plan.merge(created),
+        Ok(PlanOutcome::Ready(PreparedPlan {
+            fs_plan: fs_plan.merge(created),
             actions,
-            &queries,
-            &self.options,
+            confirm_items: queries,
             notes,
-            self.prompt,
-        )?
-        else {
-            return Ok(EditResponse::default());
-        };
-        if !self.options.is_interactive() {
-            fs_plan.warn_villa_fallbacks(self.sink);
-        }
-        super::apply_confirmed(
-            self.store,
-            self.registry,
-            fs_plan,
-            actions,
-            FsPlan::default(),
-            cast,
-            queries.len(),
-            draft.has_skipped,
-        )
+            has_skipped: draft.has_skipped,
+            force_item_skip_scope: false,
+            split_late_fs: false,
+            pending_untag: None,
+        }))
     }
 }
 
-pub fn decal(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare(
     store: &Store,
     registry: &TagRegistry,
     from: &str,
     type_query: &str,
     to: &str,
-    options: WriteOptions,
+    options: &WriteOptions,
     sink: &mut dyn WarningSink,
-) -> Result<EditResponse> {
-    decal_with_io(
-        store,
-        registry,
-        from,
-        type_query,
-        to,
-        options,
-        sink,
-        &mut StdinLines::default(),
-        &mut std::io::stderr(),
-    )
-}
-
-pub fn decal_with_io<R: BufRead, W: Write>(
-    store: &Store,
-    registry: &TagRegistry,
-    from: &str,
-    type_query: &str,
-    to: &str,
-    options: WriteOptions,
-    sink: &mut dyn WarningSink,
-    input: &mut R,
-    output: &mut W,
-) -> Result<EditResponse> {
+    prompt: &mut dyn ConfirmPrompt,
+) -> Result<PlanOutcome> {
     let types = TypeQuery::parse(type_query)?;
-    let prompt = &mut IoConfirmPrompt { input, output };
     Decal {
         store,
         registry,
@@ -789,12 +768,13 @@ pub fn decal_with_io<R: BufRead, W: Write>(
         sink,
         prompt,
     }
-    .run(from, to)
+    .prepare(from, to)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edit::confirm;
     use crate::tag::{Edit, EditStrategy, TagFunction};
     use crate::types::{Intrinsic, ItemId, ItemKind, Rank, Tags};
 
@@ -866,14 +846,73 @@ mod tests {
                 vec!["genre".into(), "size".into()]
             )
         );
-        assert_eq!(picked(&[("name", "plan", Origin::User)]).0, ["plan"]);
-        assert!(picked(&[(
-            "name",
-            super::super::new_target::PROVISIONAL_NAME,
-            Origin::User
-        )])
-        .0
-        .is_empty());
+        let pick_with = |tq: &str, entries: &[(&str, &str, Origin)]| {
+            let picked = Picked::new(
+                &item_with(entries),
+                &TypeQuery::parse(tq).unwrap(),
+                &registry,
+            );
+            let tags: Vec<String> =
+                picked.tags.iter().map(|t| t.as_str()).collect();
+            (tags, strings(&picked.skipped))
+        };
+        let names = [
+            ("name", "plan", Origin::User),
+            ("name", "a.txt", Origin::File),
+            (
+                "name",
+                super::super::new_target::PROVISIONAL_NAME,
+                Origin::User,
+            ),
+            ("name", "def", Origin::Builtin),
+        ];
+        assert_eq!(pick_with("*:", &names), (vec![], vec![]));
+        assert_eq!(pick_with("na*:", &names), (vec![], vec![]));
+        for tq in ["name:", "*: | name:"] {
+            assert_eq!(
+                pick_with(tq, &names),
+                (vec!["plan".into(), "a.txt".into()], vec![]),
+                "{tq}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_name_reads_file_representative_when_no_name_entry_exists() {
+        let registry = TagRegistry::with_standard();
+        let pick_item = |tq: &str, kind: ItemKind, rep: &str| {
+            let mut item = item_with(&[]);
+            item.item_kind = kind;
+            item.representative = vec![TypedTag::new(SType::Name, rep)].into();
+            let picked =
+                Picked::new(&item, &TypeQuery::parse(tq).unwrap(), &registry);
+            let tags: Vec<String> =
+                picked.tags.iter().map(|t| t.as_str()).collect();
+            (tags, strings(&picked.skipped))
+        };
+        assert_eq!(
+            pick_item("*:", ItemKind::File, "plain.txt"),
+            (vec![], vec![])
+        );
+        for tq in ["name:", "*: | name:"] {
+            assert_eq!(
+                pick_item(tq, ItemKind::File, "plain.txt"),
+                (vec!["plain.txt".into()], vec![]),
+                "{tq}"
+            );
+        }
+        assert_eq!(
+            pick_item(
+                "name:",
+                ItemKind::File,
+                super::super::new_target::PROVISIONAL_NAME,
+            ),
+            (vec![], vec![])
+        );
+        assert_eq!(
+            pick_item("name:", ItemKind::Tag, "project:A"),
+            (vec![], vec![])
+        );
     }
 
     fn indexed_tree(
@@ -905,12 +944,14 @@ mod tests {
                 indexed_tree(&["from/a.txt", "from/d1/b.txt", "from/d2/c.txt"]);
             let from = format!("path:{}/*", root.join("from").display());
             let to = format!("new:::{}/{{1}}", root.join("to").display());
-            decal_with_io(
+            crate::edit::edit_with_io(
                 &store,
                 &registry,
-                &from,
-                "path:",
-                &to,
+                crate::edit::EditOp::Decal {
+                    from: &from,
+                    type_query: "path:",
+                    to: &to,
+                },
                 WriteOptions::interactive(),
                 &mut Vec::new(),
                 &mut input.as_bytes(),
@@ -924,5 +965,200 @@ mod tests {
             );
             assert_eq!(root.join("to/a.txt").exists(), file);
         }
+    }
+
+    struct StubPrompt {
+        answer: bool,
+        confirmations: usize,
+    }
+
+    impl ConfirmPrompt for StubPrompt {
+        fn ask_confirmation(
+            &mut self,
+            _summary: &confirm::ConfirmSummary,
+        ) -> Result<bool> {
+            self.confirmations += 1;
+            Ok(self.answer)
+        }
+
+        fn ask_replace_resolution(
+            &mut self,
+            _item: &ItemId,
+            _tag_type: &TagType,
+            _candidates: &[crate::types::Label],
+        ) -> Result<confirm::ReplaceChoice> {
+            unreachable!()
+        }
+
+        fn ask_conflict_resolution(
+            &mut self,
+            _item: &ItemId,
+            _target: &Path,
+            _conflict: confirm::TargetConflict,
+        ) -> Result<confirm::ConflictChoice> {
+            unreachable!()
+        }
+
+        fn ask_hardlink_resolution(
+            &mut self,
+            _item: &ItemId,
+            _candidate_moves: &[fs_operate::FsMove],
+        ) -> Result<confirm::HardlinkChoice> {
+            unreachable!()
+        }
+
+        fn ask_mkdir_confirmation(&mut self, _dir: &Path) -> Result<bool> {
+            unreachable!()
+        }
+
+        fn ask_index_confirmation(&mut self, _dir: &Path) -> Result<bool> {
+            unreachable!()
+        }
+
+        fn ask_villa_confirmation(
+            &mut self,
+            _villa: &crate::itemfile::PlannedVilla,
+        ) -> Result<bool> {
+            unreachable!()
+        }
+
+        fn ask_non_empty_dir_delete(
+            &mut self,
+            _item: &ItemId,
+            _dir: &Path,
+            _file_count: usize,
+        ) -> Result<confirm::NonEmptyDirChoice> {
+            unreachable!()
+        }
+
+        fn ask_include_dir(
+            &mut self,
+            _dirs: &[PathBuf],
+        ) -> Result<IncludeDirChoice> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn decal_with_prompt_delegates_confirmation_to_prompt() {
+        let (store, registry, _dir, _root) = indexed_tree(&["a.txt", "b.txt"]);
+        crate::edit::edit(
+            &store,
+            &registry,
+            crate::edit::EditOp::Tag {
+                search_query: "filename:a.txt",
+                edit_query: Some("project:alpha"),
+            },
+            WriteOptions::noconfirm(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let mut cancel_prompt = StubPrompt {
+            answer: false,
+            confirmations: 0,
+        };
+        let cancelled = crate::edit::edit_with_prompt(
+            &store,
+            &registry,
+            crate::edit::EditOp::Decal {
+                from: "filename:a.txt",
+                type_query: "project:",
+                to: "filename:b.txt",
+            },
+            WriteOptions::interactive(),
+            &mut Vec::new(),
+            &mut cancel_prompt,
+        )
+        .unwrap();
+        assert_eq!(cancel_prompt.confirmations, 1);
+        assert_eq!(cancelled.updated, 0);
+
+        let mut apply_prompt = StubPrompt {
+            answer: true,
+            confirmations: 0,
+        };
+        let applied = crate::edit::edit_with_prompt(
+            &store,
+            &registry,
+            crate::edit::EditOp::Decal {
+                from: "filename:a.txt",
+                type_query: "project:",
+                to: "filename:b.txt",
+            },
+            WriteOptions::interactive(),
+            &mut Vec::new(),
+            &mut apply_prompt,
+        )
+        .unwrap();
+        assert_eq!(apply_prompt.confirmations, 1);
+        assert_eq!(applied.updated, 1);
+    }
+
+    #[test]
+    fn prepare_returns_done_for_empty_sources_and_ready_for_transfer() {
+        let (store, registry, _dir, _root) = indexed_tree(&["a.txt", "b.txt"]);
+        let mut prompt = StubPrompt {
+            answer: true,
+            confirmations: 0,
+        };
+        let empty = prepare(
+            &store,
+            &registry,
+            "project:missing",
+            "project:",
+            "filename:b.txt",
+            &WriteOptions::noconfirm(),
+            &mut Vec::new(),
+            &mut prompt,
+        )
+        .unwrap();
+        assert!(matches!(empty, crate::edit::PlanOutcome::Done(_)));
+
+        crate::edit::edit(
+            &store,
+            &registry,
+            crate::edit::EditOp::Tag {
+                search_query: "filename:a.txt",
+                edit_query: Some("project:alpha"),
+            },
+            WriteOptions::noconfirm(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let no_edit = prepare(
+            &store,
+            &registry,
+            "filename:a.txt",
+            "size:",
+            "filename:b.txt",
+            &WriteOptions::noconfirm(),
+            &mut Vec::new(),
+            &mut prompt,
+        )
+        .unwrap();
+        match no_edit {
+            crate::edit::PlanOutcome::Done(resp) => assert!(resp.has_skipped),
+            crate::edit::PlanOutcome::Ready(_) => panic!("expected done"),
+        }
+
+        let ready = prepare(
+            &store,
+            &registry,
+            "filename:a.txt",
+            "project:",
+            "filename:b.txt",
+            &WriteOptions::noconfirm(),
+            &mut Vec::new(),
+            &mut prompt,
+        )
+        .unwrap();
+        let crate::edit::PlanOutcome::Ready(plan) = ready else {
+            panic!("expected ready plan");
+        };
+        assert!(!plan.force_item_skip_scope);
+        assert!(!plan.split_late_fs);
+        assert!(plan.pending_untag.is_none());
+        assert_eq!(plan.confirm_items.len(), 1);
     }
 }

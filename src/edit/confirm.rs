@@ -1110,21 +1110,6 @@ pub fn confirm_with_prompt(
     cast_info: Option<CastSummary>,
     prompt: &mut dyn ConfirmPrompt,
 ) -> Result<Option<(FsPlan, Vec<WriteAction>)>> {
-    let notes = SummaryNotes {
-        cast_info,
-        ..Default::default()
-    };
-    confirm_with_notes(fs_plan, actions, item_edits, options, notes, prompt)
-}
-
-pub(super) fn confirm_with_notes(
-    fs_plan: FsPlan,
-    actions: Vec<WriteAction>,
-    item_edits: &[(Item, Option<EditQuery>)],
-    options: &WriteOptions,
-    notes: SummaryNotes,
-    prompt: &mut dyn ConfirmPrompt,
-) -> Result<Option<(FsPlan, Vec<WriteAction>)>> {
     check_fatal_issues(&fs_plan.issues)?;
     let mut skipped = HashSet::new();
     let actions = resolve_replace_conflicts(
@@ -1134,6 +1119,10 @@ pub(super) fn confirm_with_notes(
         prompt,
         &mut skipped,
     )?;
+    let notes = SummaryNotes {
+        cast_info,
+        ..Default::default()
+    };
     confirm_resolved(
         fs_plan, actions, skipped, item_edits, options, notes, prompt,
     )

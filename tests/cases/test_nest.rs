@@ -3035,20 +3035,20 @@ fn test_label_grouping_on_user_defined_tag() -> anyhow::Result<()> {
     ttfm::edit::edit(
         &store,
         &registry,
-        "filename:a.txt",
-        Some("project:alpha_1"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("project:alpha_1"),
+        },
         ttfm::edit::WriteOptions::default(),
         &mut Vec::new(),
     )?;
     ttfm::edit::edit(
         &store,
         &registry,
-        "filename:b.txt",
-        Some("project:alpha_2"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "filename:b.txt",
+            edit_query: Some("project:alpha_2"),
+        },
         ttfm::edit::WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -3083,20 +3083,20 @@ fn test_label_grouping_boundary_wildcards() -> anyhow::Result<()> {
     ttfm::edit::edit(
         &store,
         &registry,
-        "filename:a.txt",
-        Some("project:alpha_1"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("project:alpha_1"),
+        },
         ttfm::edit::WriteOptions::default(),
         &mut Vec::new(),
     )?;
     ttfm::edit::edit(
         &store,
         &registry,
-        "filename:b.txt",
-        Some("project:alpha_2"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "filename:b.txt",
+            edit_query: Some("project:alpha_2"),
+        },
         ttfm::edit::WriteOptions::default(),
         &mut Vec::new(),
     )?;

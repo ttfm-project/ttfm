@@ -29,10 +29,10 @@ define_cases! {
             ttfm::edit::edit(
                 store,
                 registry,
-                "tag:\"project:core\"",
-                Some("milestone:m1"),
-                ttfm::edit::QueryType::Tag,
-                None,
+                ttfm::edit::EditOp::Tag {
+                    search_query: "tag:\"project:core\"",
+                    edit_query: Some("milestone:m1"),
+                },
                 ttfm::edit::WriteOptions::default(),
                 &mut Vec::new(),
             )?;
@@ -100,10 +100,10 @@ define_cases! {
             ttfm::edit::edit(
                 store,
                 registry,
-                "tag:\"project:core\"",
-                Some("milestone:m1"),
-                ttfm::edit::QueryType::Tag,
-                None,
+                ttfm::edit::EditOp::Tag {
+                    search_query: "tag:\"project:core\"",
+                    edit_query: Some("milestone:m1"),
+                },
                 ttfm::edit::WriteOptions::default(),
                 &mut Vec::new(),
             )?;
@@ -125,10 +125,10 @@ define_cases! {
             ttfm::edit::edit(
                 store,
                 registry,
-                "tag:\"pattern:*.rs\"",
-                Some("flag:test"),
-                ttfm::edit::QueryType::Tag,
-                None,
+                ttfm::edit::EditOp::Tag {
+                    search_query: "tag:\"pattern:*.rs\"",
+                    edit_query: Some("flag:test"),
+                },
                 ttfm::edit::WriteOptions::default(),
                 &mut Vec::new(),
             )?;
@@ -163,20 +163,20 @@ define_cases! {
             ttfm::edit::edit(
                 store,
                 registry,
-                "tag:\"project:ttfm\"",
-                Some("milestone:m1"),
-                ttfm::edit::QueryType::Tag,
-                None,
+                ttfm::edit::EditOp::Tag {
+                    search_query: "tag:\"project:ttfm\"",
+                    edit_query: Some("milestone:m1"),
+                },
                 ttfm::edit::WriteOptions::default(),
                 &mut Vec::new(),
             )?;
             ttfm::edit::edit(
                 store,
                 registry,
-                "tag:\"milestone:m1\"",
-                Some("category:core"),
-                ttfm::edit::QueryType::Tag,
-                None,
+                ttfm::edit::EditOp::Tag {
+                    search_query: "tag:\"milestone:m1\"",
+                    edit_query: Some("category:core"),
+                },
                 ttfm::edit::WriteOptions::default(),
                 &mut Vec::new(),
             )?;

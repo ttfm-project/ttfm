@@ -285,23 +285,27 @@ fn replace_rejects_cross_type_itemdata_and_decal_excludes_it() {
         "project:A name:a1.txt itemfile_type:gztext itemdata:\"body\"",
     )
     .unwrap();
-    assert!(ttfm::edit::replace(
+    assert!(ttfm::edit::edit(
         &store,
         &registry,
-        "itemdata:*body*",
-        "status:todo",
+        ttfm::edit::EditOp::Replace {
+            old: "itemdata:*body*",
+            new: "status:todo",
+        },
         ttfm::edit::WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
     .is_err());
 
     // decal *: new::: carries over gztext
-    ttfm::edit::decal(
+    ttfm::edit::edit(
         &store,
         &registry,
-        "project:A",
-        "*:",
-        "new:::",
+        ttfm::edit::EditOp::Decal {
+            from: "project:A",
+            type_query: "*:",
+            to: "new:::",
+        },
         ttfm::edit::WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -1233,10 +1237,10 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
     assert!(ttfm::edit::edit(
         &store,
         &registry,
-        "name:mv.txt & topic:*",
-        Some("itemdata:{1}"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "name:mv.txt & topic:*",
+            edit_query: Some("itemdata:{1}"),
+        },
         base_opts.clone(),
         &mut Vec::new(),
     )
@@ -1246,10 +1250,10 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
     assert!(ttfm::edit::edit(
         &store,
         &registry,
-        "name:mv.txt & topic:*",
-        Some("itemdata:{1}"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "name:mv.txt & topic:*",
+            edit_query: Some("itemdata:{1}"),
+        },
         base_opts
             .clone()
             .on_conflict(ttfm::config::ConflictPolicy::Serial),
@@ -1261,10 +1265,10 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
     let skip_resp = ttfm::edit::edit(
         &store,
         &registry,
-        "name:mv.txt & topic:*",
-        Some("itemdata:{1}"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "name:mv.txt & topic:*",
+            edit_query: Some("itemdata:{1}"),
+        },
         base_opts
             .clone()
             .on_conflict(ttfm::config::ConflictPolicy::Skip),
@@ -1282,10 +1286,10 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
     ttfm::edit::edit(
         &store,
         &registry,
-        "name:mv.txt & topic:*",
-        Some("itemdata:{1}"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "name:mv.txt & topic:*",
+            edit_query: Some("itemdata:{1}"),
+        },
         base_opts.on_conflict(ttfm::config::ConflictPolicy::First),
         &mut Vec::new(),
     )
@@ -1301,10 +1305,10 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
     ttfm::edit::edit_with_io(
         &store,
         &registry,
-        "name:mv.txt & topic:*",
-        Some("itemdata:{1}"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "name:mv.txt & topic:*",
+            edit_query: Some("itemdata:{1}"),
+        },
         ttfm::edit::WriteOptions::interactive(),
         &mut Vec::new(),
         &mut input,
@@ -1326,10 +1330,10 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
     ttfm::edit::edit_with_io(
         &store,
         &registry,
-        "name:mv.txt & (dup1:* | dup2:*)",
-        Some("itemdata:{1}"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "name:mv.txt & (dup1:* | dup2:*)",
+            edit_query: Some("itemdata:{1}"),
+        },
         ttfm::edit::WriteOptions::interactive(),
         &mut Vec::new(),
         &mut input_y,
@@ -1356,12 +1360,14 @@ fn decal_warns_and_marks_skipped_when_no_transferable_types() {
     .unwrap();
     for tq in ["itemdata:", "itemfile_type:"] {
         let mut warnings = Vec::new();
-        let resp = ttfm::edit::decal(
+        let resp = ttfm::edit::edit(
             &store,
             &registry,
-            "name:src.txt",
-            tq,
-            "filename:dst.txt",
+            ttfm::edit::EditOp::Decal {
+                from: "name:src.txt",
+                type_query: tq,
+                to: "filename:dst.txt",
+            },
             ttfm::edit::WriteOptions::noconfirm(),
             &mut warnings,
         )
@@ -1560,10 +1566,10 @@ fn itemfile_conflict_skip_respects_fs_only_and_sets_has_skipped() {
     let resp = ttfm::edit::edit(
         &store,
         &registry,
-        "name:sk.txt & topic:*",
-        Some("itemdata:{1} status:done"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "name:sk.txt & topic:*",
+            edit_query: Some("itemdata:{1} status:done"),
+        },
         opts,
         &mut Vec::new(),
     )
@@ -1621,12 +1627,14 @@ fn eval_and_decal_to_itemdata_abort_on_corrupt_gztext() {
     std::fs::write(&bad_path, b"corrupt gzip").unwrap();
 
     assert!(tag(&store, &registry, "q(itemdata:*)", "eval_hit:yes").is_err());
-    assert!(ttfm::edit::decal(
+    assert!(ttfm::edit::edit(
         &store,
         &registry,
-        "project:SRC",
-        "project:",
-        "itemdata:*target*",
+        ttfm::edit::EditOp::Decal {
+            from: "project:SRC",
+            type_query: "project:",
+            to: "itemdata:*target*",
+        },
         ttfm::edit::WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -1724,12 +1732,14 @@ fn decal_gztext_to_new_itemfile_does_not_list_itemfile_type_as_skipped() {
     .unwrap();
     let mut out = Vec::new();
     let mut warnings = Vec::new();
-    ttfm::edit::decal_with_io(
+    ttfm::edit::edit_with_io(
         &store,
         &registry,
-        "project:src",
-        "*:",
-        "new:::",
+        ttfm::edit::EditOp::Decal {
+            from: "project:src",
+            type_query: "*:",
+            to: "new:::",
+        },
         ttfm::edit::WriteOptions::interactive(),
         &mut warnings,
         &mut b"y\n".as_slice(),

@@ -6,7 +6,7 @@ use ttfm::{
         modify::{modify, resolve_nodes},
         parse::parse_edit_query,
         write::write_and_refresh,
-        QueryType, WriteOptions,
+        EditOp, QueryType, WriteOptions,
     },
     indexing::Indexer,
     tag::TagRegistry,
@@ -58,10 +58,10 @@ fn capture_binds_filename_fragment_into_tag() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:proj_*.txt",
-        Some("project:{1}"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:proj_*.txt",
+            edit_query: Some("project:{1}"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -84,10 +84,10 @@ fn capture_keeps_space_inside_bound_value() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:my*.txt",
-        Some("note:{1}"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:my*.txt",
+            edit_query: Some("note:{1}"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -111,20 +111,20 @@ fn product_replace_conflict_on_same_type_is_error() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:1"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:1"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:2"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:2"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -132,10 +132,10 @@ fn product_replace_conflict_on_same_type_is_error() -> anyhow::Result<()> {
     let result = edit(
         &store,
         &registry,
-        "project:*",
-        Some("rank:{1}"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "project:*",
+            edit_query: Some("rank:{1}"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     );
@@ -151,20 +151,20 @@ fn product_append_on_same_type_writes_every_value() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:1"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:1"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:2"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:2"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -172,10 +172,10 @@ fn product_append_on_same_type_writes_every_value() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "project:*",
-        Some("note:{1}"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "project:*",
+            edit_query: Some("note:{1}"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -206,10 +206,10 @@ fn glob_in_edit_query_errors_even_with_no_search_hits() -> anyhow::Result<()> {
     let result = edit(
         &store,
         &registry,
-        "project:nomatch*",
-        Some("cat:*"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "project:nomatch*",
+            edit_query: Some("cat:*"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     );
@@ -226,10 +226,10 @@ fn tag_definition_binds_two_numbers_from_one_match() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project_x:A"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project_x:A"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -237,10 +237,10 @@ fn tag_definition_binds_two_numbers_from_one_match() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "tag:\"project_*:*\"",
-        Some("ta:{1} tb:{2}"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "tag:\"project_*:*\"",
+            edit_query: Some("ta:{1} tb:{2}"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -275,10 +275,10 @@ fn tag_definition_reuses_same_number_across_nodes() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:B"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:B"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -286,10 +286,10 @@ fn tag_definition_reuses_same_number_across_nodes() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "tag:\"project:*\"",
-        Some("ta:{1} tb:{1}"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "tag:\"project:*\"",
+            edit_query: Some("ta:{1} tb:{1}"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -323,10 +323,10 @@ fn edit_tag_adds_user_tag() -> anyhow::Result<()> {
     let resp = edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:A"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:A"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -351,10 +351,10 @@ fn modify_volatile_tag_def_gets_registered_with_rank() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:A"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:A"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -444,10 +444,10 @@ fn modify_volatile_tag_def_no_edit_query_registers_only() -> anyhow::Result<()>
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:A"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:A"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -493,10 +493,10 @@ fn tag_exact_returns_definition_item() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:A"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:A"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -550,10 +550,10 @@ fn edit_calc_result_persists_query_tag() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        search_query,
-        Some("rank:5"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query,
+            edit_query: Some("rank:5"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -582,10 +582,10 @@ fn edit_no_edit_query_registers_definition() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:A"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:A"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -604,10 +604,10 @@ fn edit_no_edit_query_registers_definition() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "tag:\"project:A\"",
-        None,
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "tag:\"project:A\"",
+            edit_query: None,
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -635,10 +635,10 @@ fn registered_tag_def_name_shown_in_projection() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:A"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:A"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -697,10 +697,10 @@ fn renamed_file_shows_user_name() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("name:renamed_foo"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("name:renamed_foo"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -755,10 +755,10 @@ fn edit_untag_removes_user_tag() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:A"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:A"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -766,10 +766,11 @@ fn edit_untag_removes_user_tag() -> anyhow::Result<()> {
     let resp = edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:A"),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: "filename:foo.txt",
+            tag_query: "project:A",
+            tag_condition: None,
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -831,10 +832,10 @@ fn edit_tag_applies_to_all_over_100_files() -> anyhow::Result<()> {
     let resp = edit(
         &store,
         &registry,
-        "extension:txt",
-        Some("project:bulk"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "extension:txt",
+            edit_query: Some("project:bulk"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -916,13 +917,21 @@ fn edit_noconfirm(
     edit_query: &str,
     query_type: QueryType,
 ) -> anyhow::Result<ttfm::edit::EditResponse> {
+    let op = match query_type {
+        QueryType::Tag => EditOp::Tag {
+            search_query,
+            edit_query: Some(edit_query),
+        },
+        QueryType::Untag => EditOp::Untag {
+            search_query,
+            tag_query: edit_query,
+            tag_condition: None,
+        },
+    };
     edit(
         store,
         registry,
-        search_query,
-        Some(edit_query),
-        query_type,
-        None,
+        op,
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1038,10 +1047,10 @@ fn tag(
     edit(
         store,
         registry,
-        search_q,
-        Some(edit_q),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: search_q,
+            edit_query: Some(edit_q),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1056,10 +1065,11 @@ fn untag(
     edit(
         store,
         registry,
-        search_q,
-        Some(edit_q),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: search_q,
+            tag_query: edit_q,
+            tag_condition: None,
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1483,10 +1493,10 @@ fn tag_edit_leaves_no_temp_tags_dir() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:cx2"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:cx2"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;

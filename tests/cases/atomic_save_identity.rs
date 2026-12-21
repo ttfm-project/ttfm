@@ -23,7 +23,7 @@ use tempfile::{tempdir_in, TempDir};
 use ttfm::{
     config::ConfirmMode,
     db::{Store, TargetTable},
-    edit::{edit, edit_with_io, QueryType, WriteOptions},
+    edit::{edit, edit_with_io, EditOp, WriteOptions},
     indexing::Indexer,
     tag::TagRegistry,
     types::ItemId,
@@ -63,10 +63,10 @@ fn tag(store: &Store, registry: &TagRegistry, q: &str, e: &str) {
     edit(
         store,
         registry,
-        q,
-        Some(e),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: q,
+            edit_query: Some(e),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -77,10 +77,11 @@ fn untag(store: &Store, registry: &TagRegistry, q: &str, e: &str) {
     edit(
         store,
         registry,
-        q,
-        Some(e),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: q,
+            tag_query: e,
+            tag_condition: None,
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -387,10 +388,10 @@ fn relocate_after_atomic_save_shows_notice_and_rebinds_on_confirm() {
     let res_no = edit_with_io(
         &store,
         &registry,
-        &path_q(&a),
-        Some("filename:b.txt"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: &path_q(&a),
+            edit_query: Some("filename:b.txt"),
+        },
         opts.clone(),
         &mut Vec::new(),
         &mut in_no,
@@ -412,10 +413,10 @@ fn relocate_after_atomic_save_shows_notice_and_rebinds_on_confirm() {
     edit_with_io(
         &store,
         &registry,
-        &path_q(&a),
-        Some("filename:b.txt"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: &path_q(&a),
+            edit_query: Some("filename:b.txt"),
+        },
         opts,
         &mut Vec::new(),
         &mut in_yes,
@@ -434,10 +435,10 @@ fn relocate_after_atomic_save_shows_notice_and_rebinds_on_confirm() {
     edit(
         &store,
         &registry,
-        &path_q(&b),
-        Some("filename:c.txt"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: &path_q(&b),
+            edit_query: Some("filename:c.txt"),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -475,10 +476,10 @@ fn itemfile_restore_after_atomic_save_shows_notice_and_rebinds() {
     edit_with_io(
         &store,
         &registry,
-        &format!("item_id:{orig_id}"),
-        Some(&format!("path:{}", restored.to_string_lossy())),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: &format!("item_id:{orig_id}"),
+            edit_query: Some(&format!("path:{}", restored.to_string_lossy())),
+        },
         WriteOptions::interactive().on_confirm(ConfirmMode::Always),
         &mut Vec::new(),
         &mut input,
@@ -511,10 +512,10 @@ fn relocate_hardlink_with_one_side_replaced_does_not_corrupt_other_link() {
     let _ = edit_with_io(
         &store,
         &registry,
-        &path_q(&a),
-        Some(&format!("path:{}", a_moved.to_string_lossy())),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: &path_q(&a),
+            edit_query: Some(&format!("path:{}", a_moved.to_string_lossy())),
+        },
         WriteOptions::interactive().on_confirm(ConfirmMode::Always),
         &mut Vec::new(),
         &mut in_buf,
@@ -549,10 +550,11 @@ fn untag_path_does_not_delete_replaced_former_hardlink() {
     let res = edit(
         &store,
         &registry,
-        &format!("item_id:{orig_id}"),
-        Some("path:"),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: &format!("item_id:{orig_id}"),
+            tag_query: "path:",
+            tag_condition: None,
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     );
@@ -567,10 +569,11 @@ fn untag_path_does_not_delete_replaced_former_hardlink() {
     let res_one = edit(
         &store,
         &registry,
-        &path_q(&a),
-        Some(&path_q(&a)),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: &path_q(&a),
+            tag_query: &path_q(&a),
+            tag_condition: None,
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     );
@@ -594,10 +597,11 @@ fn untag_item_id_shows_notice_when_file_replaced_externally() {
     let res = edit_with_io(
         &store,
         &registry,
-        &path_q(&a),
-        Some("item_id:"),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: &path_q(&a),
+            tag_query: "item_id:",
+            tag_condition: None,
+        },
         WriteOptions::default().on_confirm(ConfirmMode::Always),
         &mut Vec::new(),
         &mut in_buf,

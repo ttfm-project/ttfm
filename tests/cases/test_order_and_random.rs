@@ -926,10 +926,10 @@ fn tag(store: &Store, registry: &TagRegistry, query: &str, edit_query: &str) {
     ttfm::edit::edit(
         store,
         registry,
-        query,
-        (!edit_query.is_empty()).then_some(edit_query),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: query,
+            edit_query: (!edit_query.is_empty()).then_some(edit_query),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )

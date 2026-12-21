@@ -552,10 +552,10 @@ mod tests {
         crate::edit::edit(
             &store,
             &registry,
-            &format!("item_id:{note_id}"),
-            Some("testtag:true"),
-            crate::edit::QueryType::Tag,
-            None,
+            crate::edit::EditOp::Tag {
+                search_query: &format!("item_id:{note_id}"),
+                edit_query: Some("testtag:true"),
+            },
             crate::edit::WriteOptions::noconfirm(),
             &mut Vec::new(),
         )

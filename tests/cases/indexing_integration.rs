@@ -22,7 +22,7 @@ use std::time::SystemTime;
 use tempfile::{tempdir, TempDir};
 use ttfm::{
     db::{Store, TargetTable},
-    edit::{edit, QueryType, WriteOptions},
+    edit::{edit, EditOp, WriteOptions},
     indexing::Indexer,
     tag::TagRegistry,
     types::ItemId,
@@ -53,10 +53,10 @@ fn tag(store: &Store, registry: &TagRegistry, q: &str, e: &str) {
     edit(
         store,
         registry,
-        q,
-        Some(e),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: q,
+            edit_query: Some(e),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -561,10 +561,11 @@ fn untagging_item_id_clears_the_removed_files_row() {
     edit(
         &store,
         &registry,
-        &format!("item_id:{}", id.as_i64()),
-        Some("item_id:"),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: &format!("item_id:{}", id.as_i64()),
+            tag_query: "item_id:",
+            tag_condition: None,
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )

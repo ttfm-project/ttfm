@@ -21,7 +21,7 @@ use ttfm::{
     edit::{
         edit,
         write::{write, TagOp, WriteAction},
-        QueryType, WriteOptions,
+        EditOp, WriteOptions,
     },
     indexing::Indexer,
     rank::SystemRank,
@@ -60,10 +60,10 @@ fn type_includes_builtin_and_user_defined_types() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -118,10 +118,10 @@ fn tag_includes_used_tag_definitions() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -225,10 +225,10 @@ fn type_stored_row_shows_user_attached_tags() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        &format!("item_id:{stored_id}"),
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: &format!("item_id:{stored_id}"),
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -267,10 +267,10 @@ fn type_volatile_items_get_type_instance_tag() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -305,10 +305,10 @@ fn tag_volatile_items_get_type_instance_tag() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -347,10 +347,10 @@ fn type_volatile_items_get_name_tag() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -386,10 +386,10 @@ fn tag_volatile_items_get_name_tag() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -626,10 +626,10 @@ fn used_type_remains_volatile() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -745,10 +745,10 @@ fn used_type_settles_into_user_block() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -851,10 +851,10 @@ fn builtin_type_edit_materializes_with_stable_sys_id() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "type:\"hash\"",
-        Some("rank:5"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:\"hash\"",
+            edit_query: Some("rank:5"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -898,10 +898,10 @@ fn builtin_type_item_kind_is_type_without_db_row() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -948,10 +948,10 @@ fn type_results_are_ordered_by_item_id_desc() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1004,20 +1004,20 @@ fn used_type_edit_materializes_in_user_block() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &registry,
-        "type:\"project\"",
-        Some("rank:5"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:\"project\"",
+            edit_query: Some("rank:5"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1060,10 +1060,10 @@ fn plugin_type_edit_materializes_in_plugin_block() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "type:\"qtest\"",
-        Some("rank:5"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:\"qtest\"",
+            edit_query: Some("rank:5"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1124,10 +1124,10 @@ fn test_origin_builtin_and_system_search_does_not_contain_user_or_plugin_types(
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1203,10 +1203,10 @@ fn origin_search_has_no_duplicate_registered_definition_names(
     edit(
         &store,
         &registry,
-        "type:\"qtest\"",
-        Some("rank:5"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:\"qtest\"",
+            edit_query: Some("rank:5"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1308,20 +1308,20 @@ fn custom_type_display_unit_formats_output() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some("quota:1048576"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("quota:1048576"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:quota",
-        Some("display_unit:binary"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:quota",
+            edit_query: Some("display_unit:binary"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1343,30 +1343,30 @@ fn custom_type_strategy_replaces_previous_tag() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "type:status",
-        Some("strategy:replace"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:status",
+            edit_query: Some("strategy:replace"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some("status:wip"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("status:wip"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some("status:done"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("status:done"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1389,20 +1389,20 @@ fn type_mismatch_produces_helpful_error_message() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some("score:100"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("score:100"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     let err = edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some(r#"score:"high""#),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some(r#"score:"high""#),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1418,10 +1418,10 @@ fn builtin_type_rejects_structural_metadata_override() -> anyhow::Result<()> {
     let err = edit(
         &store,
         &reg,
-        "type:path",
-        Some("strategy:append"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:path",
+            edit_query: Some("strategy:append"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1438,30 +1438,30 @@ fn cast_fails_atomically_reporting_invalid_labels() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some(r#"score:"100""#),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some(r#"score:"100""#),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "filename:b.txt",
-        Some(r#"score:"invalid""#),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:b.txt",
+            edit_query: Some(r#"score:"invalid""#),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     let err = edit(
         &store,
         &reg,
-        "type:score",
-        Some("bitical_type:integer"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("bitical_type:integer"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1498,20 +1498,20 @@ fn cast_migrates_column_storage_on_success() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some(r#"score:"100""#),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some(r#"score:"100""#),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:score",
-        Some("bitical_type:integer"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("bitical_type:integer"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1536,10 +1536,10 @@ fn multiple_type_cast_in_single_command_is_rejected() -> anyhow::Result<()> {
     let err = edit(
         &store,
         &reg,
-        "type:*",
-        Some("bitical_type:integer"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:*",
+            edit_query: Some("bitical_type:integer"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1556,40 +1556,40 @@ fn multiple_type_cast_error_lists_changing_types() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some("lvl:1 memo2:2"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("lvl:1 memo2:2"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:lvl",
-        Some("bitical_type:double"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:lvl",
+            edit_query: Some("bitical_type:double"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:memo2",
-        Some("bitical_type:integer"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:memo2",
+            edit_query: Some("bitical_type:integer"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     let err = edit(
         &store,
         &reg,
-        "type:lvl | type:memo2",
-        Some("bitical_type:string"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:lvl | type:memo2",
+            edit_query: Some("bitical_type:string"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1612,30 +1612,30 @@ fn single_changing_cast_with_unset_string_type_succeeds() -> anyhow::Result<()>
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some("score:10 status:open"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("score:10 status:open"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:score",
-        Some("bitical_type:double"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("bitical_type:double"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:score | type:status",
-        Some("bitical_type:string"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score | type:status",
+            edit_query: Some("bitical_type:string"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1649,10 +1649,10 @@ fn cast_to_uuid_is_rejected() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some(&format!(r#"my_id:"{}""#, valid_uuid)),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some(&format!(r#"my_id:"{}""#, valid_uuid)),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1660,10 +1660,10 @@ fn cast_to_uuid_is_rejected() -> anyhow::Result<()> {
     let res = edit(
         &store,
         &reg,
-        "type:my_id",
-        Some("bitical_type:uuid"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:my_id",
+            edit_query: Some("bitical_type:uuid"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     );
@@ -1678,10 +1678,10 @@ fn meta_tag_multiple_edits_replace_previous_value() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "type:quota",
-        Some("display_unit:binary"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:quota",
+            edit_query: Some("display_unit:binary"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1690,10 +1690,10 @@ fn meta_tag_multiple_edits_replace_previous_value() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "type:quota",
-        Some("display_unit:si"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:quota",
+            edit_query: Some("display_unit:si"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1729,10 +1729,10 @@ fn double_type_accepts_integer_literal_and_promotes() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "type:score",
-        Some("bitical_type:double"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("bitical_type:double"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1741,10 +1741,10 @@ fn double_type_accepts_integer_literal_and_promotes() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "filename:a.txt",
-        Some("score:100"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("score:100"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1769,10 +1769,10 @@ fn cast_builtin_type_fails_early_with_forbidden_error() -> anyhow::Result<()> {
     let err = edit(
         &store,
         &reg,
-        "type:size",
-        Some("bitical_type:integer"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:size",
+            edit_query: Some("bitical_type:integer"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1794,30 +1794,30 @@ fn double_type_projection_search_returns_item() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "type:score",
-        Some("strategy:replace"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("strategy:replace"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:score",
-        Some("bitical_type:double"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("bitical_type:double"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "filename:main.rs",
-        Some("score:20"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:main.rs",
+            edit_query: Some("score:20"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1839,10 +1839,10 @@ fn lens_resolves_double_storage_mapping() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "type:score",
-        Some("bitical_type:double"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("bitical_type:double"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1865,20 +1865,20 @@ fn double_type_display_unit_formats_correctly() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "type:size_mb",
-        Some("bitical_type:double"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:size_mb",
+            edit_query: Some("bitical_type:double"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:size_mb",
-        Some("display_unit:binary"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:size_mb",
+            edit_query: Some("display_unit:binary"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1894,10 +1894,10 @@ fn display_unit_invalid_value_rejected() -> anyhow::Result<()> {
     let err = edit(
         &store,
         &reg,
-        "type:score",
-        Some("display_unit:invalid_unit"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("display_unit:invalid_unit"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -1912,10 +1912,10 @@ fn lens_preserves_rank_fixed_storage_mapping() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "filename:main.rs",
-        Some("rank:10"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:main.rs",
+            edit_query: Some("rank:10"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1935,20 +1935,20 @@ fn cast_reloads_type_configs_before_oneview_recreate() -> anyhow::Result<()> {
     edit(
         &store,
         &reg,
-        "filename:main.rs",
-        Some("score:10"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:main.rs",
+            edit_query: Some("score:10"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:score",
-        Some("bitical_type:double"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("bitical_type:double"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -1970,30 +1970,30 @@ fn comparison_string_and_non_string_on_cast_types_is_error(
     edit(
         &store,
         &reg,
-        "filename:main.rs",
-        Some("score:10 lvl:2"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:main.rs",
+            edit_query: Some("score:10 lvl:2"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:score",
-        Some("bitical_type:string"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:score",
+            edit_query: Some("bitical_type:string"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "type:lvl",
-        Some("bitical_type:double"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:lvl",
+            edit_query: Some("bitical_type:double"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -2040,20 +2040,20 @@ fn regular_file_item_accepts_multiple_strategy_tags_as_append(
     edit(
         &store,
         &reg,
-        "filename:main.rs",
-        Some("strategy:draft"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:main.rs",
+            edit_query: Some("strategy:draft"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &reg,
-        "filename:main.rs",
-        Some("strategy:final"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:main.rs",
+            edit_query: Some("strategy:final"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -2084,10 +2084,10 @@ fn lens_protects_builtin_and_plugin_types_from_type_config_overwrite(
     edit(
         &store,
         &reg,
-        "type:size",
-        Some("display_unit:binary"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:size",
+            edit_query: Some("display_unit:binary"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -2114,10 +2114,10 @@ fn zero_affected_cast_skips_conversion() -> anyhow::Result<()> {
     let resp = edit(
         &store,
         &reg,
-        "type:unused_tag",
-        Some("bitical_type:double"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:unused_tag",
+            edit_query: Some("bitical_type:double"),
+        },
         WriteOptions::default(),
         &mut warnings,
     )?;
@@ -2139,10 +2139,10 @@ fn test_uuid_tag_assignment_and_validation() -> anyhow::Result<()> {
     let res = edit(
         &store,
         &reg,
-        "type:session_id",
-        Some("bitical_type:uuid"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "type:session_id",
+            edit_query: Some("bitical_type:uuid"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     );
@@ -2210,10 +2210,10 @@ fn test_definition_search_unindexed_and_indexed() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "filename:main.rs",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:main.rs",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -2307,10 +2307,10 @@ fn setup_name_overlap() -> (Store, TagRegistry, tempfile::TempDir) {
     edit(
         &store,
         &registry,
-        "filename:bar.txt",
-        Some("name:foo.txt"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:bar.txt",
+            edit_query: Some("name:foo.txt"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -2318,10 +2318,10 @@ fn setup_name_overlap() -> (Store, TagRegistry, tempfile::TempDir) {
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -2405,10 +2405,10 @@ fn test_unindexed_edit_creates_user_tags_dictionary() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        &format!("item_id:{id}"),
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: &format!("item_id:{id}"),
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -2427,20 +2427,20 @@ fn test_difference_mixed_definition_and_item_subtracts_items_and_keeps_definitio
     edit(
         &store,
         &registry,
-        "filename:foo.rs",
-        Some("project:x"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.rs",
+            edit_query: Some("project:x"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
     edit(
         &store,
         &registry,
-        "filename:bar.txt",
-        Some("project:y"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:bar.txt",
+            edit_query: Some("project:y"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -2528,10 +2528,10 @@ fn test_short_projection_excludes_unused_registered_definitions(
     edit(
         &store,
         &registry,
-        "filename:foo.txt",
-        Some("project:used"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:foo.txt",
+            edit_query: Some("project:used"),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -2631,10 +2631,10 @@ fn tag(
     edit(
         store,
         registry,
-        search_query,
-        Some(edit_query),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: search_query,
+            edit_query: Some(edit_query),
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -2650,10 +2650,11 @@ fn untag(
     edit(
         store,
         registry,
-        search_query,
-        Some(edit_query),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query,
+            tag_query: edit_query,
+            tag_condition: None,
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;
@@ -2790,10 +2791,10 @@ fn wildcard_query_lists_registered_definition_once() -> anyhow::Result<()> {
     edit(
         &store,
         &registry,
-        "tag:\"project:a\"",
-        None,
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "tag:\"project:a\"",
+            edit_query: None,
+        },
         WriteOptions::default(),
         &mut Vec::new(),
     )?;

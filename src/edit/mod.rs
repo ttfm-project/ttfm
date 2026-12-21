@@ -30,11 +30,46 @@ pub use crate::config::{
     ConfirmMode, ConflictPolicy, HardlinkPolicy, IncludeDirPolicy, SkipScope,
 };
 pub use crate::tag::{Edit, EditStrategy};
-pub use decal::{decal, decal_with_io};
 pub use fs_operate::FsMove;
-pub use replace::{
-    refresh_query, replace, replace_with_io, replace_with_prompt,
-};
+pub use replace::refresh_query;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditOp<'a> {
+    Tag {
+        search_query: &'a str,
+        edit_query: Option<&'a str>,
+    },
+    Untag {
+        search_query: &'a str,
+        tag_query: &'a str,
+        tag_condition: Option<&'a str>,
+    },
+    Replace {
+        old: &'a str,
+        new: &'a str,
+    },
+    Decal {
+        from: &'a str,
+        type_query: &'a str,
+        to: &'a str,
+    },
+}
+
+pub(in crate::edit) enum PlanOutcome {
+    Done(EditResponse),
+    Ready(PreparedPlan),
+}
+
+pub(in crate::edit) struct PreparedPlan {
+    pub(in crate::edit) fs_plan: fs_operate::FsPlan,
+    pub(in crate::edit) actions: Vec<write::WriteAction>,
+    pub(in crate::edit) confirm_items: Vec<(Item, Option<parse::EditQuery>)>,
+    pub(in crate::edit) notes: confirm::SummaryNotes,
+    pub(in crate::edit) has_skipped: bool,
+    pub(in crate::edit) force_item_skip_scope: bool,
+    pub(in crate::edit) split_late_fs: bool,
+    pub(in crate::edit) pending_untag: Option<replace::PendingUntag>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum QueryType {
@@ -268,10 +303,10 @@ pub fn create_note(
     let resp = edit(
         store,
         registry,
-        "new:::",
-        Some(&edit_q),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "new:::",
+            edit_query: Some(&edit_q),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )?;
@@ -284,53 +319,26 @@ pub fn create_note(
 pub fn edit(
     store: &Store,
     registry: &TagRegistry,
-    search_query: &str,
-    edit_query: Option<&str>,
-    query_type: QueryType,
-    tag_condition: Option<&str>,
+    op: EditOp<'_>,
     options: WriteOptions,
     sink: &mut dyn WarningSink,
 ) -> Result<EditResponse> {
     let mut input = confirm::StdinLines::default();
     let mut output = std::io::stderr();
-    edit_with_io(
-        store,
-        registry,
-        search_query,
-        edit_query,
-        query_type,
-        tag_condition,
-        options,
-        sink,
-        &mut input,
-        &mut output,
-    )
+    edit_with_io(store, registry, op, options, sink, &mut input, &mut output)
 }
 
 pub fn edit_with_io<R: std::io::BufRead, W: std::io::Write>(
     store: &Store,
     registry: &TagRegistry,
-    search_query: &str,
-    edit_query: Option<&str>,
-    query_type: QueryType,
-    tag_condition: Option<&str>,
+    op: EditOp<'_>,
     options: WriteOptions,
     sink: &mut dyn WarningSink,
     input: &mut R,
     output: &mut W,
 ) -> Result<EditResponse> {
     let mut prompt = confirm::IoConfirmPrompt { input, output };
-    edit_with_prompt(
-        store,
-        registry,
-        search_query,
-        edit_query,
-        query_type,
-        tag_condition,
-        options,
-        sink,
-        &mut prompt,
-    )
+    edit_with_prompt(store, registry, op, options, sink, &mut prompt)
 }
 
 fn retain_untaggable<T>(
@@ -359,18 +367,62 @@ fn retain_untaggable<T>(
         .collect())
 }
 
-pub fn edit_with_prompt(
+fn prepare_plan(
+    store: &Store,
+    registry: &TagRegistry,
+    op: EditOp<'_>,
+    options: &WriteOptions,
+    sink: &mut dyn WarningSink,
+    prompt: &mut dyn confirm::ConfirmPrompt,
+) -> Result<PlanOutcome> {
+    match op {
+        EditOp::Tag {
+            search_query,
+            edit_query,
+        } => prepare_tag_or_untag(
+            store,
+            registry,
+            search_query,
+            edit_query,
+            QueryType::Tag,
+            None,
+            sink,
+        ),
+        EditOp::Untag {
+            search_query,
+            tag_query,
+            tag_condition,
+        } => prepare_tag_or_untag(
+            store,
+            registry,
+            search_query,
+            Some(tag_query),
+            QueryType::Untag,
+            tag_condition,
+            sink,
+        ),
+        EditOp::Replace { old, new } => {
+            replace::prepare(store, registry, old, new, sink)
+        }
+        EditOp::Decal {
+            from,
+            type_query,
+            to,
+        } => decal::prepare(
+            store, registry, from, type_query, to, options, sink, prompt,
+        ),
+    }
+}
+
+fn prepare_tag_or_untag(
     store: &Store,
     registry: &TagRegistry,
     search_query: &str,
     edit_query: Option<&str>,
     query_type: QueryType,
     tag_condition: Option<&str>,
-    options: WriteOptions,
     sink: &mut dyn WarningSink,
-    prompt: &mut dyn confirm::ConfirmPrompt,
-) -> Result<EditResponse> {
-    registry.load_type_configs(store)?;
+) -> Result<PlanOutcome> {
     let new_target = match query_type {
         QueryType::Tag => new_target::NewTarget::parse(search_query)?,
         QueryType::Untag => None,
@@ -421,33 +473,101 @@ pub fn edit_with_prompt(
         item_edits
     };
     let confirm_items = item_edits.clone();
-    let (mut fs_plan, mut actions, cast_summary) =
+    let (fs_plan, actions, cast_summary) =
         plan(store, registry, item_edits, query_type, tag_condition)?;
-    let (fs_skipped, itemdata_skipped) = fs_plan.warn_unsupported_split(sink);
-    let has_skipped_unsupported = !fs_skipped.is_empty();
-    if !itemdata_skipped.is_empty() {
-        actions.retain(|a| !itemdata_skipped.contains(&a.item()));
+    let notes = confirm::SummaryNotes {
+        cast_info: cast_summary,
+        ..Default::default()
+    };
+    Ok(PlanOutcome::Ready(PreparedPlan {
+        fs_plan: fs_plan.merge(created),
+        actions,
+        confirm_items,
+        notes,
+        has_skipped: false,
+        force_item_skip_scope: false,
+        split_late_fs: false,
+        pending_untag: None,
+    }))
+}
+
+fn take_late_fs_plan(fs_plan: &mut fs_operate::FsPlan) -> fs_operate::FsPlan {
+    fs_operate::FsPlan {
+        deletes: std::mem::take(&mut fs_plan.deletes),
+        houses: std::mem::take(&mut fs_plan.houses),
+        new_villas: std::mem::take(&mut fs_plan.new_villas),
+        ..fs_operate::FsPlan::default()
     }
-    confirm::check_fatal_issues(&fs_plan.issues)?;
-    let mut itemfile_skipped = std::collections::HashSet::new();
+}
+
+pub fn edit_with_prompt(
+    store: &Store,
+    registry: &TagRegistry,
+    op: EditOp<'_>,
+    options: WriteOptions,
+    sink: &mut dyn WarningSink,
+    prompt: &mut dyn confirm::ConfirmPrompt,
+) -> Result<EditResponse> {
+    registry.load_type_configs(store)?;
+    let mut plan =
+        match prepare_plan(store, registry, op, &options, sink, prompt)? {
+            PlanOutcome::Done(resp) => return Ok(resp),
+            PlanOutcome::Ready(p) => p,
+        };
+    let options = if plan.force_item_skip_scope {
+        options.skip_scope(SkipScope::Item)
+    } else {
+        options
+    };
+    let (fs_skipped, itemdata_skipped) =
+        plan.fs_plan.warn_unsupported_split(sink);
+    if !itemdata_skipped.is_empty() {
+        plan.actions
+            .retain(|a| !itemdata_skipped.contains(&a.item()));
+    }
+    confirm::check_fatal_issues(&plan.fs_plan.issues)?;
+    let mut skipped = std::collections::HashSet::new();
     confirm::resolve_itemfile_conflicts(
         store,
-        &mut fs_plan,
+        &mut plan.fs_plan,
         options.on_conflict,
         options.is_interactive(),
         prompt,
-        &mut itemfile_skipped,
+        &mut skipped,
     )?;
-    if !itemfile_skipped.is_empty() && options.skip_scope == SkipScope::Item {
-        actions.retain(|a| !itemfile_skipped.contains(&a.item()));
+    let has_itemfile_skipped = !skipped.is_empty();
+    if has_itemfile_skipped && options.skip_scope == SkipScope::Item {
+        plan.actions.retain(|a| !skipped.contains(&a.item()));
     }
-    let has_skipped = has_skipped_unsupported || !itemfile_skipped.is_empty();
-    let Some((fs_plan, actions)) = confirm::confirm_with_prompt(
-        fs_plan.merge(created),
+    let mut actions = confirm::resolve_replace_conflicts(
+        plan.actions,
+        options.on_conflict,
+        options.is_interactive(),
+        prompt,
+        &mut skipped,
+    )?;
+    if let Some(pending) = plan.pending_untag {
+        let (untag_fs, untag_actions) = pending.into_plan(
+            store,
+            registry,
+            &actions,
+            &fs_skipped,
+            &skipped,
+        )?;
+        confirm::check_fatal_issues(&untag_fs.issues)?;
+        plan.fs_plan = plan.fs_plan.merge(untag_fs);
+        actions.extend(untag_actions);
+    }
+    let has_skipped =
+        plan.has_skipped || !fs_skipped.is_empty() || has_itemfile_skipped;
+    let cast_summary = plan.notes.cast_info.clone();
+    let Some((mut fs_plan, actions)) = confirm::confirm_resolved(
+        plan.fs_plan,
         actions,
-        &confirm_items,
+        skipped,
+        &plan.confirm_items,
         &options,
-        cast_summary.clone(),
+        plan.notes,
         prompt,
     )?
     else {
@@ -456,14 +576,19 @@ pub fn edit_with_prompt(
     if !options.is_interactive() {
         fs_plan.warn_villa_fallbacks(sink);
     }
+    let late_fs_plan = if plan.split_late_fs {
+        take_late_fs_plan(&mut fs_plan)
+    } else {
+        fs_operate::FsPlan::default()
+    };
     apply_confirmed(
         store,
         registry,
         fs_plan,
         actions,
-        fs_operate::FsPlan::default(),
+        late_fs_plan,
         cast_summary,
-        confirm_items.len(),
+        plan.confirm_items.len(),
         has_skipped,
     )
 }
@@ -1182,5 +1307,117 @@ mod tests {
         assert_eq!(out.len(), 1);
         let nodes = &out[0].1.as_ref().unwrap().nodes;
         assert_eq!(nodes.len(), 2);
+    }
+
+    #[test]
+    fn take_late_fs_plan_moves_only_deletes_houses_and_new_villas() {
+        let mut fs_plan = fs_operate::FsPlan::default();
+        fs_plan.deletes.push(dummy_delete(ItemId::Stored(1)));
+        fs_plan.houses.push(dummy_house(ItemId::Stored(2), 0));
+        fs_plan.new_villas.push(crate::itemfile::PlannedVilla {
+            path: std::path::PathBuf::from("/tmp/villa"),
+            drive_root: std::path::PathBuf::from("/tmp"),
+            fallback_from_root: false,
+        });
+        fs_plan.attrs.push(fs_operate::FsAttr {
+            item: ItemId::Stored(3),
+            from: std::path::PathBuf::from("/tmp/a.txt"),
+            attr: crate::tag::FileAttr::Mtime(crate::types::FileTimestamp(0)),
+            is_itemfile: false,
+        });
+
+        let late = take_late_fs_plan(&mut fs_plan);
+        assert_eq!(late.deletes.len(), 1);
+        assert_eq!(late.houses.len(), 1);
+        assert_eq!(late.new_villas.len(), 1);
+        assert!(late.attrs.is_empty());
+        assert!(fs_plan.deletes.is_empty());
+        assert!(fs_plan.houses.is_empty());
+        assert!(fs_plan.new_villas.is_empty());
+        assert_eq!(fs_plan.attrs.len(), 1);
+    }
+
+    #[test]
+    fn prepare_plan_dispatches_all_edit_op_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("files");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "a").unwrap();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        let store = Store::open(dir.path().join("home/db")).unwrap();
+        let reg = TagRegistry::with_standard();
+        let indexer = crate::indexing::indexer::Indexer::new(&store, &reg);
+        indexer.initialize_tables().unwrap();
+        indexer.run(&[&root], None, false).unwrap();
+
+        let opts = WriteOptions::noconfirm();
+        let mut input = std::io::empty();
+        let mut output = Vec::new();
+        let mut prompt = confirm::IoConfirmPrompt {
+            input: &mut input,
+            output: &mut output,
+        };
+        let tag_out = prepare_plan(
+            &store,
+            &reg,
+            EditOp::Tag {
+                search_query: "filename:a.txt",
+                edit_query: Some("project:alpha"),
+            },
+            &opts,
+            &mut Vec::new(),
+            &mut prompt,
+        )
+        .unwrap();
+        assert!(matches!(tag_out, PlanOutcome::Ready(_)));
+
+        let untag_out = prepare_plan(
+            &store,
+            &reg,
+            EditOp::Untag {
+                search_query: "filename:a.txt",
+                tag_query: "project:alpha",
+                tag_condition: None,
+            },
+            &opts,
+            &mut Vec::new(),
+            &mut prompt,
+        )
+        .unwrap();
+        assert!(matches!(untag_out, PlanOutcome::Ready(_)));
+
+        let replace_out = prepare_plan(
+            &store,
+            &reg,
+            EditOp::Replace {
+                old: "project:alpha",
+                new: "project:beta",
+            },
+            &opts,
+            &mut Vec::new(),
+            &mut prompt,
+        )
+        .unwrap();
+        match replace_out {
+            PlanOutcome::Ready(p) => {
+                assert!(p.force_item_skip_scope && p.split_late_fs);
+            }
+            PlanOutcome::Done(_) => panic!("expected ready"),
+        }
+
+        let decal_out = prepare_plan(
+            &store,
+            &reg,
+            EditOp::Decal {
+                from: "filename:a.txt",
+                type_query: "project:",
+                to: "filename:b.txt",
+            },
+            &opts,
+            &mut Vec::new(),
+            &mut prompt,
+        )
+        .unwrap();
+        assert!(matches!(decal_out, PlanOutcome::Done(_)));
     }
 }

@@ -2,7 +2,7 @@ use crate::cases::{apply_tags_batch, find, path_q, setup};
 use ttfm::{
     config::{ConflictPolicy, SkipScope},
     db::Store,
-    edit::{edit, replace, EditResponse, QueryType, WriteOptions},
+    edit::{edit, EditOp, EditResponse, WriteOptions},
     tag::TagRegistry,
 };
 
@@ -10,10 +10,10 @@ fn tag(store: &Store, registry: &TagRegistry, q: &str, e: &str) {
     edit(
         store,
         registry,
-        q,
-        Some(e),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: q,
+            edit_query: Some(e),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -26,11 +26,10 @@ fn run(
     old: &str,
     new: &str,
 ) -> anyhow::Result<EditResponse> {
-    replace(
+    edit(
         store,
         registry,
-        old,
-        new,
+        EditOp::Replace { old, new },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -311,11 +310,13 @@ fn replace_skipped_item_keeps_its_files_in_either_skip_scope() {
     std::fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
     crate::cases::reindex(&store, &registry, &root);
     for scope in [SkipScope::Item, SkipScope::FsOnly] {
-        let resp = replace(
+        let resp = edit(
             &store,
             &registry,
-            "filename:a.txt & path:*",
-            "name:{1}",
+            EditOp::Replace {
+                old: "filename:a.txt & path:*",
+                new: "name:{1}",
+            },
             WriteOptions::noconfirm()
                 .on_conflict(ConflictPolicy::Skip)
                 .skip_scope(scope),
@@ -332,11 +333,13 @@ fn replace_skipped_item_keeps_its_files_in_either_skip_scope() {
 fn replace_ignores_fs_only_skip_scope_on_a_rename_conflict() {
     let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
     tag(&store, &registry, "extension:txt", "project:A");
-    let resp = replace(
+    let resp = edit(
         &store,
         &registry,
-        "project:A",
-        "filename:same.txt",
+        EditOp::Replace {
+            old: "project:A",
+            new: "filename:same.txt",
+        },
         WriteOptions::noconfirm()
             .on_conflict(ConflictPolicy::Skip)
             .skip_scope(SkipScope::FsOnly),
@@ -375,9 +378,17 @@ fn replace_first_deletes_only_the_old_label_behind_the_adopted_new() {
     ] {
         let first =
             WriteOptions::noconfirm().on_conflict(ConflictPolicy::First);
-        let resp =
-            replace(&store, &registry, old, "name:{1}", first, &mut Vec::new())
-                .unwrap();
+        let resp = edit(
+            &store,
+            &registry,
+            EditOp::Replace {
+                old,
+                new: "name:{1}",
+            },
+            first,
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!((resp.updated, resp.deleted), (1, 1), "{old}");
         assert_eq!(names(&store, &registry, found), [name]);
         assert!(names(&store, &registry, gone).is_empty());

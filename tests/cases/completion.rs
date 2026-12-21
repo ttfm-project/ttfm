@@ -129,10 +129,10 @@ fn test_edit_query_completion_offers_allowed_types() {
     ttfm::edit::edit(
         &store,
         &registry,
-        "filename:test.txt",
-        Some("project:ttfm"),
-        ttfm::edit::QueryType::Tag,
-        None,
+        ttfm::edit::EditOp::Tag {
+            search_query: "filename:test.txt",
+            edit_query: Some("project:ttfm"),
+        },
         ttfm::edit::WriteOptions::default(),
         &mut Vec::new(),
     )

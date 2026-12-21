@@ -1,7 +1,4 @@
-use super::confirm::{
-    self, ConfirmPrompt, IoConfirmPrompt, ReplaceSummary, StdinLines,
-    SummaryNotes,
-};
+use super::confirm::{ReplaceSummary, SummaryNotes};
 use super::modify::{effective_strategy, resolve_nodes, ResolvedNode};
 use super::parse::{parse_edit_query, EditQuery};
 use super::search_and_apply_captures::{
@@ -10,8 +7,8 @@ use super::search_and_apply_captures::{
 };
 use super::write::WriteAction;
 use super::{
-    apply_confirmed, fs_operate, plan, plan_resolved, retain_untaggable,
-    EditResponse, EditStrategy, QueryType, SkipScope, WriteOptions,
+    fs_operate, plan, plan_resolved, retain_untaggable, EditStrategy,
+    PlanOutcome, PreparedPlan, QueryType,
 };
 use crate::db::Store;
 use crate::query::error::WarningSink;
@@ -28,58 +25,40 @@ use pest::Parser as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-pub fn replace(
-    store: &Store,
-    registry: &TagRegistry,
-    old: &str,
-    new: &str,
-    options: WriteOptions,
-    sink: &mut dyn WarningSink,
-) -> Result<EditResponse> {
-    replace_with_io(
-        store,
-        registry,
-        old,
-        new,
-        options,
-        sink,
-        &mut StdinLines::default(),
-        &mut std::io::stderr(),
-    )
+pub(super) struct PendingUntag {
+    removals: Vec<(Item, Vec<Removal>)>,
 }
 
-pub fn replace_with_io<R: std::io::BufRead, W: std::io::Write>(
-    store: &Store,
-    registry: &TagRegistry,
-    old: &str,
-    new: &str,
-    options: WriteOptions,
-    sink: &mut dyn WarningSink,
-    input: &mut R,
-    output: &mut W,
-) -> Result<EditResponse> {
-    replace_with_prompt(
-        store,
-        registry,
-        old,
-        new,
-        options,
-        sink,
-        &mut IoConfirmPrompt { input, output },
-    )
+impl PendingUntag {
+    pub(super) fn into_plan(
+        self,
+        store: &Store,
+        registry: &TagRegistry,
+        tag_actions: &[WriteAction],
+        fs_skipped: &HashSet<ItemId>,
+        skipped: &HashSet<ItemId>,
+    ) -> Result<(fs_operate::FsPlan, Vec<WriteAction>)> {
+        let adopted = adopted_replaces(tag_actions);
+        let untag = self.removals.into_iter().filter_map(|(item, removals)| {
+            let skipped_item =
+                fs_skipped.contains(&item.id) || skipped.contains(&item.id);
+            if skipped_item {
+                return None;
+            }
+            let nodes = replaced(item.id, removals, &adopted);
+            Some(Ok((item, nodes)))
+        });
+        plan_resolved(store, registry, untag, QueryType::Untag, None)
+    }
 }
 
-pub fn replace_with_prompt(
+pub(super) fn prepare(
     store: &Store,
     registry: &TagRegistry,
     old: &str,
     new: &str,
-    options: WriteOptions,
     sink: &mut dyn WarningSink,
-    prompt: &mut dyn ConfirmPrompt,
-) -> Result<EditResponse> {
-    registry.load_type_configs(store)?;
-    let options = options.skip_scope(SkipScope::Item);
+) -> Result<PlanOutcome> {
     let new_query = parse_edit_query(new, QueryType::Tag, registry)
         .map_err(|e| on("NEW", e))?;
     let [new_node] = new_query.nodes.as_slice() else {
@@ -120,85 +99,27 @@ pub fn replace_with_prompt(
         &new_query,
         &item_edits,
     )?;
-    let (mut tag_fs, tag_actions, cast) =
+    let (tag_fs, tag_actions, cast) =
         plan(store, registry, item_edits.clone(), QueryType::Tag, None)?;
-    let (fs_skipped, itemdata_skipped) = tag_fs.warn_unsupported_split(sink);
-    let mut tag_actions = tag_actions;
-    if !itemdata_skipped.is_empty() {
-        tag_actions.retain(|a| !itemdata_skipped.contains(&a.item()));
-    }
-    confirm::check_fatal_issues(&tag_fs.issues)?;
-    let mut skipped = HashSet::new();
-    confirm::resolve_itemfile_conflicts(
-        store,
-        &mut tag_fs,
-        options.on_conflict,
-        options.is_interactive(),
-        prompt,
-        &mut skipped,
-    )?;
-    if !skipped.is_empty() {
-        tag_actions.retain(|a| !skipped.contains(&a.item()));
-    }
-    let tag_actions = confirm::resolve_replace_conflicts(
-        tag_actions,
-        options.on_conflict,
-        options.is_interactive(),
-        prompt,
-        &mut skipped,
-    )?;
-    let adopted = adopted_replaces(&tag_actions);
-    let untag = removals
-        .into_iter()
-        .filter(|(item, _)| {
-            !fs_skipped.contains(&item.id) && !skipped.contains(&item.id)
-        })
-        .map(|(item, removals)| {
-            let nodes = replaced(item.id, removals, &adopted);
-            Ok((item, nodes))
-        });
-    let (untag_fs, untag_actions) =
-        plan_resolved(store, registry, untag, QueryType::Untag, None)?;
-    confirm::check_fatal_issues(&untag_fs.issues)?;
-    let Some((mut fs_plan, actions)) = confirm::confirm_resolved(
-        tag_fs.merge(untag_fs),
-        tag_actions.into_iter().chain(untag_actions).collect(),
-        skipped,
-        &item_edits,
-        &options,
-        SummaryNotes {
-            cast_info: cast.clone(),
-            replacing: Some(ReplaceSummary {
-                old: old.to_string(),
-                new: new.to_string(),
-                target: old[target.span.clone()].to_string(),
-            }),
-            ..Default::default()
-        },
-        prompt,
-    )?
-    else {
-        return Ok(EditResponse::default());
+    let notes = SummaryNotes {
+        cast_info: cast,
+        replacing: Some(ReplaceSummary {
+            old: old.to_string(),
+            new: new.to_string(),
+            target: old[target.span.clone()].to_string(),
+        }),
+        ..Default::default()
     };
-    if !options.is_interactive() {
-        fs_plan.warn_villa_fallbacks(sink);
-    }
-    let late_fs_plan = fs_operate::FsPlan {
-        deletes: std::mem::take(&mut fs_plan.deletes),
-        houses: std::mem::take(&mut fs_plan.houses),
-        new_villas: std::mem::take(&mut fs_plan.new_villas),
-        ..fs_operate::FsPlan::default()
-    };
-    apply_confirmed(
-        store,
-        registry,
-        fs_plan,
-        actions,
-        late_fs_plan,
-        cast,
-        item_edits.len(),
-        !fs_skipped.is_empty(),
-    )
+    Ok(PlanOutcome::Ready(PreparedPlan {
+        fs_plan: tag_fs,
+        actions: tag_actions,
+        confirm_items: item_edits,
+        notes,
+        has_skipped: false,
+        force_item_skip_scope: true,
+        split_late_fs: true,
+        pending_untag: Some(PendingUntag { removals }),
+    }))
 }
 
 pub fn refresh_query(old: &str, new: &str, registry: &TagRegistry) -> String {
@@ -1162,5 +1083,103 @@ mod tests {
         };
         assert!(untagged("memo:x*", &item, &[new.clone()]).is_err());
         assert!(untagged("*:x*", &item, &[new]).is_err());
+    }
+
+    #[test]
+    fn pending_untag_excludes_skipped_and_unadopted_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let reg = TagRegistry::with_standard();
+        let item1 = Item {
+            id: ItemId::Stored(1),
+            ..item_with(&[("project", "A", Origin::User)])
+        };
+        let item2 = Item {
+            id: ItemId::Stored(2),
+            ..item_with(&[("project", "B", Origin::User)])
+        };
+        let item3 = Item {
+            id: ItemId::Stored(3),
+            ..item_with(&[("project", "C", Origin::User)])
+        };
+        let pending = PendingUntag {
+            removals: vec![
+                (
+                    item1,
+                    vec![
+                        removal("A", &[TypedTag::new("name", "A")]),
+                        removal("B", &[TypedTag::new("name", "B")]),
+                    ],
+                ),
+                (item2, vec![removal("B", &[TypedTag::new("status", "B")])]),
+                (item3, vec![removal("C", &[TypedTag::new("status", "C")])]),
+            ],
+        };
+        let tag_actions = vec![WriteAction::Add {
+            item: ItemId::Stored(1),
+            kind: ItemKind::File,
+            tags: vec![crate::edit::write::TagOp::Replace(TypedTag::new(
+                "name", "A",
+            ))],
+        }];
+        let fs_skipped = HashSet::from([ItemId::Stored(2)]);
+        let skipped = HashSet::from([ItemId::Stored(3)]);
+        let (fs_plan, actions) = pending
+            .into_plan(&store, &reg, &tag_actions, &fs_skipped, &skipped)
+            .unwrap();
+        assert!(
+            fs_plan.moves.is_empty()
+                && fs_plan.deletes.is_empty()
+                && fs_plan.houses.is_empty()
+                && fs_plan.issues.is_empty()
+        );
+        assert_eq!(actions.len(), 1);
+        match &actions[0] {
+            WriteAction::Delete { item, tags, .. } => {
+                assert_eq!(*item, ItemId::Stored(1));
+                assert_eq!(tags.len(), 1);
+            }
+            _ => panic!("expected delete action"),
+        }
+    }
+
+    #[test]
+    fn prepare_marks_replace_plan_flags_and_pending_untag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("files");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "hello").unwrap();
+        let store = Store::open(dir.path().join("home/db")).unwrap();
+        let reg = TagRegistry::with_standard();
+        let indexer = crate::indexing::indexer::Indexer::new(&store, &reg);
+        indexer.initialize_tables().unwrap();
+        indexer.run(&[&root], None, false).unwrap();
+        crate::edit::edit(
+            &store,
+            &reg,
+            crate::edit::EditOp::Tag {
+                search_query: "filename:a.txt",
+                edit_query: Some("project:alpha"),
+            },
+            crate::edit::WriteOptions::noconfirm(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let outcome = prepare(
+            &store,
+            &reg,
+            "project:alpha",
+            "project:beta",
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let crate::edit::PlanOutcome::Ready(plan) = outcome else {
+            panic!("expected ready plan");
+        };
+        assert!(plan.force_item_skip_scope);
+        assert!(plan.split_late_fs);
+        assert!(plan.pending_untag.is_some());
+        assert!(plan.notes.replacing.is_some());
+        assert_eq!(plan.confirm_items.len(), 1);
     }
 }

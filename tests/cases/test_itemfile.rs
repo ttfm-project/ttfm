@@ -10,7 +10,7 @@ use ttfm::{
             ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
             IncludeDirChoice, NonEmptyDirChoice, ReplaceChoice, TargetConflict,
         },
-        edit, edit_with_prompt, replace, EditResponse, QueryType, WriteOptions,
+        edit, edit_with_prompt, EditOp, EditResponse, QueryType, WriteOptions,
     },
     indexing::Indexer,
     itemfile::PlannedVilla,
@@ -18,6 +18,20 @@ use ttfm::{
     tag::TagRegistry,
     types::{ItemId, Label, Origin, TagType},
 };
+
+fn op_of<'a>(q: &'a str, e: &'a str, qt: QueryType) -> EditOp<'a> {
+    match qt {
+        QueryType::Tag => EditOp::Tag {
+            search_query: q,
+            edit_query: Some(e),
+        },
+        QueryType::Untag => EditOp::Untag {
+            search_query: q,
+            tag_query: e,
+            tag_condition: None,
+        },
+    }
+}
 
 fn run_edit(
     store: &Store,
@@ -27,7 +41,7 @@ fn run_edit(
     qt: QueryType,
     opts: WriteOptions,
 ) -> anyhow::Result<EditResponse> {
-    edit(store, registry, q, Some(e), qt, None, opts, &mut Vec::new())
+    edit(store, registry, op_of(q, e, qt), opts, &mut Vec::new())
 }
 
 fn run_noconfirm(
@@ -190,17 +204,7 @@ fn ask(
     let opts = opts.on_confirm(ConfirmMode::Always);
     let untag = QueryType::Untag;
     let out = &mut Vec::new();
-    edit_with_prompt(
-        store,
-        registry,
-        q,
-        Some(e),
-        untag,
-        None,
-        opts,
-        out,
-        prompt,
-    )
+    edit_with_prompt(store, registry, op_of(q, e, untag), opts, out, prompt)
 }
 
 fn answering(dir_choice: NonEmptyDirChoice) -> ItemfileMockPrompt {
@@ -621,10 +625,11 @@ fn untag_item_id_deletes_files_itemfiles_and_empty_dirs_once_confirmed() {
         let resp = edit_with_prompt(
             &store,
             &registry,
-            "filename:a.txt",
-            Some("item_id:"),
-            QueryType::Untag,
-            None,
+            EditOp::Untag {
+                search_query: "filename:a.txt",
+                tag_query: "item_id:",
+                tag_condition: None,
+            },
             opts,
             &mut Vec::new(),
             &mut prompt,
@@ -767,10 +772,11 @@ fn villa_cross_device_housing_and_absent_villa_guards() {
     edit_with_prompt(
         &store,
         &registry,
-        "filename:v1.txt",
-        Some("path:"),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: "filename:v1.txt",
+            tag_query: "path:",
+            tag_condition: None,
+        },
         WriteOptions::interactive().on_confirm(ConfirmMode::Always),
         &mut Vec::new(),
         &mut prompt,
@@ -794,10 +800,11 @@ fn villa_cross_device_housing_and_absent_villa_guards() {
     edit_with_prompt(
         &store,
         &registry,
-        "filename:v2.txt",
-        Some("path:"),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: "filename:v2.txt",
+            tag_query: "path:",
+            tag_condition: None,
+        },
         WriteOptions::interactive().on_confirm(ConfirmMode::Always),
         &mut Vec::new(),
         &mut prompt2,
@@ -898,11 +905,13 @@ fn replace_with_itemfile_transitions_and_guards() {
     reindex(&store, &registry, &root);
 
     // 1. replace path:<p> project:A -> houses file and sets project:A + name:a.txt
-    let r1 = replace(
+    let r1 = edit(
         &store,
         &registry,
-        &path_q(&root.join("a.txt")),
-        "project:A",
+        EditOp::Replace {
+            old: &path_q(&root.join("a.txt")),
+            new: "project:A",
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -915,11 +924,13 @@ fn replace_with_itemfile_transitions_and_guards() {
     );
 
     // 2. replace path:<p> name:custom -> houses file and uses custom name
-    replace(
+    edit(
         &store,
         &registry,
-        &path_q(&root.join("b.txt")),
-        "name:custom",
+        EditOp::Replace {
+            old: &path_q(&root.join("b.txt")),
+            new: "name:custom",
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -929,11 +940,13 @@ fn replace_with_itemfile_transitions_and_guards() {
 
     // 3. replace 'itemfile:* & project:A' path:<full> -> restores file and removes project:A
     let restored_a = root.join("a_restored.txt");
-    replace(
+    edit(
         &store,
         &registry,
-        "itemfile:* & project:A",
-        &path_q(&restored_a),
+        EditOp::Replace {
+            old: "itemfile:* & project:A",
+            new: &path_q(&restored_a),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -943,31 +956,37 @@ fn replace_with_itemfile_transitions_and_guards() {
     assert_eq!(find(&store, &registry, &path_q(&restored_a)).len(), 1);
 
     // 4. RemoveOnly errors on itemfile
-    assert!(replace(
+    assert!(edit(
         &store,
         &registry,
-        "itemfile:*",
-        "project:Z",
+        EditOp::Replace {
+            old: "itemfile:*",
+            new: "project:Z",
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
     .is_err());
-    assert!(replace(
+    assert!(edit(
         &store,
         &registry,
-        "project:X",
-        "itemfile:/tmp/foo",
+        EditOp::Replace {
+            old: "project:X",
+            new: "itemfile:/tmp/foo",
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
     .is_err());
 
     // 5. Directory cannot be housed by replace
-    assert!(replace(
+    assert!(edit(
         &store,
         &registry,
-        &path_q(&root.join("dir")),
-        "project:DirTag",
+        EditOp::Replace {
+            old: &path_q(&root.join("dir")),
+            new: "project:DirTag",
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -975,11 +994,13 @@ fn replace_with_itemfile_transitions_and_guards() {
     assert!(find(&store, &registry, "project:DirTag").is_empty());
 
     // 6. Hardlink: partial replace unlinks only, all links replace houses
-    replace(
+    edit(
         &store,
         &registry,
-        &path_q(&root.join("c2.txt")),
-        "project:C1",
+        EditOp::Replace {
+            old: &path_q(&root.join("c2.txt")),
+            new: "project:C1",
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )

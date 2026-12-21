@@ -26,8 +26,8 @@ use ttfm::{
             ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
             IncludeDirChoice, NonEmptyDirChoice, ReplaceChoice, TargetConflict,
         },
-        edit, edit_with_io, edit_with_prompt, replace_with_prompt,
-        EditResponse, QueryType, WriteOptions,
+        edit, edit_with_io, edit_with_prompt, EditOp, EditResponse, QueryType,
+        WriteOptions,
     },
     itemfile::PlannedVilla,
     tag::TagRegistry,
@@ -43,10 +43,10 @@ fn tag_item(
     edit(
         store,
         registry,
-        search_q,
-        Some(edit_q),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: search_q,
+            edit_query: Some(edit_q),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -62,6 +62,8 @@ struct MockPrompt {
     recorded_summary: Option<ConfirmSummary>,
     index_answer: bool,
     index_asked: Vec<PathBuf>,
+    include_dir_answer: IncludeDirChoice,
+    include_dir_asked: Vec<Vec<PathBuf>>,
     confirmations: usize,
 }
 
@@ -76,6 +78,8 @@ impl Default for MockPrompt {
             recorded_summary: None,
             index_answer: true,
             index_asked: Vec::new(),
+            include_dir_answer: IncludeDirChoice::Cancel,
+            include_dir_asked: Vec::new(),
             confirmations: 0,
         }
     }
@@ -108,9 +112,10 @@ impl ConfirmPrompt for MockPrompt {
 
     fn ask_include_dir(
         &mut self,
-        _dirs: &[PathBuf],
+        dirs: &[PathBuf],
     ) -> anyhow::Result<IncludeDirChoice> {
-        Ok(IncludeDirChoice::Cancel)
+        self.include_dir_asked.push(dirs.to_vec());
+        Ok(self.include_dir_answer)
     }
 
     fn ask_conflict_resolution(
@@ -156,6 +161,20 @@ impl ConfirmPrompt for MockPrompt {
     }
 }
 
+fn op_of<'a>(q: &'a str, e: &'a str, t: QueryType) -> EditOp<'a> {
+    match t {
+        QueryType::Tag => EditOp::Tag {
+            search_query: q,
+            edit_query: Some(e),
+        },
+        QueryType::Untag => EditOp::Untag {
+            search_query: q,
+            tag_query: e,
+            tag_condition: None,
+        },
+    }
+}
+
 fn prompted(
     store: &Store,
     registry: &TagRegistry,
@@ -165,10 +184,7 @@ fn prompted(
     edit_with_prompt(
         store,
         registry,
-        q,
-        Some(e),
-        t,
-        None,
+        op_of(q, e, t),
         WriteOptions::interactive().on_confirm(ConfirmMode::Always),
         &mut Vec::new(),
         prompt,
@@ -194,10 +210,10 @@ fn prompt_yes_applies_changes_with_structured_summary() {
     let res = edit_with_prompt(
         &store,
         &registry,
-        "filename:a.txt",
-        Some("filename:renamed.txt"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("filename:renamed.txt"),
+        },
         opts,
         &mut Vec::new(),
         &mut prompt,
@@ -284,11 +300,10 @@ fn the_prompt_summarizes_what_the_edit_would_change() {
             answer: false,
             ..MockPrompt::default()
         };
-        replace_with_prompt(
+        edit_with_prompt(
             &store,
             &registry,
-            old,
-            new,
+            EditOp::Replace { old, new },
             WriteOptions::interactive().on_confirm(ConfirmMode::Always),
             &mut Vec::new(),
             &mut prompt,
@@ -319,10 +334,10 @@ fn a_declined_or_aborted_move_keeps_the_files() {
         let res = edit_with_io(
             &store,
             &registry,
-            q,
-            Some("filename:new.txt"),
-            QueryType::Tag,
-            None,
+            EditOp::Tag {
+                search_query: q,
+                edit_query: Some("filename:new.txt"),
+            },
             opts,
             &mut Vec::new(),
             &mut Cursor::new(answer),
@@ -340,7 +355,7 @@ fn a_declined_or_aborted_move_keeps_the_files() {
     let error = |q: &str, e: &str| {
         let opts = WriteOptions::noconfirm().on_conflict(ConflictPolicy::Abort);
         let (t, warnings) = (QueryType::Tag, &mut Vec::new());
-        edit(&store, &registry, q, Some(e), t, None, opts, warnings)
+        edit(&store, &registry, op_of(q, e, t), opts, warnings)
             .unwrap_err()
             .to_string()
     };
@@ -367,17 +382,8 @@ fn a_taken_filename_follows_the_conflict_policy() {
     assert_eq!(res.fs_ops, 1);
 
     let with = |q: &str, e: &str, opts: WriteOptions| {
-        edit(
-            &store,
-            &registry,
-            q,
-            Some(e),
-            tag,
-            None,
-            opts,
-            &mut Vec::new(),
-        )
-        .unwrap()
+        edit(&store, &registry, op_of(q, e, tag), opts, &mut Vec::new())
+            .unwrap()
     };
     let serial = WriteOptions::noconfirm().on_conflict(ConflictPolicy::Serial);
     let res = with("filename:c.txt", "filename:d.txt", serial);
@@ -427,25 +433,18 @@ fn several_values_of_a_single_value_type_follow_the_choice() {
         let q = format!("filename:{file} & project:*");
         let opts = WriteOptions::noconfirm().on_conflict(policy);
         let warnings = &mut Vec::new();
-        edit(
-            &store,
-            &registry,
-            &q,
-            Some(edit_q),
-            tag,
-            None,
-            opts,
-            warnings,
-        )
-        .unwrap();
+        edit(&store, &registry, op_of(&q, edit_q, tag), opts, warnings)
+            .unwrap();
         assert_eq!(count(&format!("filename:{file} & name:{name}")), 1);
     }
 
-    let res = replace_with_prompt(
+    let res = edit_with_prompt(
         &store,
         &registry,
-        "filename:d.txt & project:*",
-        edit_q,
+        EditOp::Replace {
+            old: "filename:d.txt & project:*",
+            new: edit_q,
+        },
         WriteOptions::interactive().on_confirm(ConfirmMode::Always),
         &mut Vec::new(),
         &mut choosing("B", false),
@@ -473,7 +472,7 @@ fn hardlinks_move_as_chosen() {
     let with = |policy, q: &str, e: &str| {
         let opts = WriteOptions::noconfirm().on_hardlink(policy);
         let (t, warnings) = (QueryType::Tag, &mut Vec::new());
-        edit(&store, &registry, q, Some(e), t, None, opts, warnings)
+        edit(&store, &registry, op_of(q, e, t), opts, warnings)
     };
     let into = |dir: &str| format!("parentdir:{}", root.join(dir).display());
 
@@ -619,21 +618,25 @@ fn an_edit_that_asks_nothing_does_not_wait_for_stdin() {
             .unwrap();
         let options = WriteOptions::noconfirm;
         crate::cases::tag(&store, &registry, "note:memo", "kind:a").unwrap();
-        ttfm::edit::replace(
+        ttfm::edit::edit(
             &store,
             &registry,
-            "kind:a",
-            "kind:b",
+            EditOp::Replace {
+                old: "kind:a",
+                new: "kind:b",
+            },
             options(),
             &mut Vec::new(),
         )
         .unwrap();
-        ttfm::edit::decal(
+        ttfm::edit::edit(
             &store,
             &registry,
-            "kind:b",
-            "kind:",
-            "new::",
+            EditOp::Decal {
+                from: "kind:b",
+                type_query: "kind:",
+                to: "new::",
+            },
             options(),
             &mut Vec::new(),
         )
@@ -643,4 +646,84 @@ fn an_edit_that_asks_nothing_does_not_wait_for_stdin() {
     let outcome = finished.recv_timeout(std::time::Duration::from_secs(60));
     drop(held);
     outcome.expect("the edit waited for stdin");
+}
+
+#[test]
+fn decal_with_prompt_uses_injected_prompt_for_cancel_and_apply() {
+    let (store, registry, _dir, _root) = setup(&["a.txt", "b.txt"]);
+    tag_item(&store, &registry, "filename:a.txt", "project:alpha");
+
+    let mut cancel_prompt = MockPrompt {
+        answer: false,
+        ..Default::default()
+    };
+    edit_with_prompt(
+        &store,
+        &registry,
+        EditOp::Decal {
+            from: "filename:a.txt",
+            type_query: "project:",
+            to: "filename:b.txt",
+        },
+        WriteOptions::interactive(),
+        &mut Vec::new(),
+        &mut cancel_prompt,
+    )
+    .unwrap();
+    assert_eq!(cancel_prompt.confirmations, 1);
+    assert!(cancel_prompt.recorded_summary.is_some());
+    assert!(
+        find(&store, &registry, "filename:b.txt & project:alpha").is_empty()
+    );
+
+    let mut apply_prompt = MockPrompt {
+        answer: true,
+        ..Default::default()
+    };
+    edit_with_prompt(
+        &store,
+        &registry,
+        EditOp::Decal {
+            from: "filename:a.txt",
+            type_query: "project:",
+            to: "filename:b.txt",
+        },
+        WriteOptions::interactive(),
+        &mut Vec::new(),
+        &mut apply_prompt,
+    )
+    .unwrap();
+    assert_eq!(apply_prompt.confirmations, 1);
+    assert_eq!(
+        find(&store, &registry, "filename:b.txt & project:alpha").len(),
+        1
+    );
+}
+
+#[test]
+fn decal_with_prompt_asks_include_dir_during_planning() {
+    let (store, registry, _dir, root) = setup(&["from/sub/a.txt"]);
+    let from = format!("path:{}/*", root.join("from").display());
+    let to = format!("new:::{}/{{1}}", root.join("to").display());
+    let mut prompt = MockPrompt {
+        include_dir_answer: IncludeDirChoice::Recursive,
+        answer: true,
+        ..Default::default()
+    };
+    edit_with_prompt(
+        &store,
+        &registry,
+        EditOp::Decal {
+            from: &from,
+            type_query: "path:",
+            to: &to,
+        },
+        WriteOptions::interactive(),
+        &mut Vec::new(),
+        &mut prompt,
+    )
+    .unwrap();
+    assert_eq!(prompt.include_dir_asked.len(), 1);
+    assert_eq!(prompt.confirmations, 1);
+    assert!(root.join("to/sub/a.txt").exists());
 }

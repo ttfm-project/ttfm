@@ -562,7 +562,11 @@ EditQuery は Projection (動的ラベル展開) を含められないため (§
 - 各タグは type の `EditStrategy` でディスパッチされる (第2章)。原則、Append / Replace 型のみ転写し、
   `Relocate` / `SetFileAttr` / Forbidden 型 (filename / extension 等の構造系) は**スキップ**する
   (スキップした型は確認プロンプトに表示する)。
-- `itemdata` / `itemfile_type` は `Replace` だが通常の転写対象から外す(`new:::` での `gztext` 継承は §1.4)。
+- `itemdata` / `itemfile_type` は `Replace` だが転写不可とする (`new:::` での `gztext` 継承は §1.4)。
+- `name` はワイルドカード指定 (`*:` 等) では転写せず、`TypeQuery` にリテラル `name:` を明示した場合のみ転写する。
+  - 明示時はファイル名由来の `name` (`origin:file`) も対象とする
+    - ただし、仮名である `_new_ttfm_item` は除外する。
+  - ワイルドカード指定で除外された場合、確認プロンプトのスキップ表示には含めない。
 - 確認プロンプトは tag と同様、対象アイテム数 × 転写タグ数を表示する (§1.1)。
 - `path`/`itemfile`は、既存のアイテムへ転写すると`filelink`(§1.4)になる。
 

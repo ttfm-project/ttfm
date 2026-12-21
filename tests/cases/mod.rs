@@ -16,7 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use std::path::Path;
-use ttfm::edit::{EditResponse, QueryType, WriteOptions};
+use ttfm::edit::{EditOp, EditResponse, WriteOptions};
 use ttfm::response::{Item, SearchResponse};
 use ttfm::tag::TagRegistry;
 use ttfm::Store;
@@ -369,10 +369,10 @@ pub(super) fn tag_item_id(
     ttfm::edit::edit(
         store,
         registry,
-        &format!("item_id:{item_id}"),
-        Some(tag_str),
-        ttfm::edit::QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: &format!("item_id:{item_id}"),
+            edit_query: Some(tag_str),
+        },
         ttfm::edit::WriteOptions::noconfirm(),
         &mut Vec::new(),
     )?;
@@ -577,10 +577,10 @@ pub(super) fn run_tag(
     ttfm::edit::edit(
         store,
         registry,
-        q,
-        Some(e),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: q,
+            edit_query: Some(e),
+        },
         options,
         &mut Vec::new(),
     )
@@ -604,10 +604,11 @@ pub(super) fn untag(
     ttfm::edit::edit(
         store,
         registry,
-        q,
-        Some(e),
-        QueryType::Untag,
-        None,
+        EditOp::Untag {
+            search_query: q,
+            tag_query: e,
+            tag_condition: None,
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )

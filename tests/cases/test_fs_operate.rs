@@ -6,11 +6,25 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use ttfm::{
     db::Store,
-    edit::{edit, EditResponse, QueryType, WriteOptions},
+    edit::{edit, EditOp, EditResponse, QueryType, WriteOptions},
     response::Item,
     tag::TagRegistry,
     types::ItemId,
 };
+
+fn op_of<'a>(q: &'a str, e: &'a str, t: QueryType) -> EditOp<'a> {
+    match t {
+        QueryType::Tag => EditOp::Tag {
+            search_query: q,
+            edit_query: Some(e),
+        },
+        QueryType::Untag => EditOp::Untag {
+            search_query: q,
+            tag_query: e,
+            tag_condition: None,
+        },
+    }
+}
 
 fn run(
     store: &Store,
@@ -22,10 +36,7 @@ fn run(
     edit(
         store,
         registry,
-        q,
-        Some(e),
-        t,
-        None,
+        op_of(q, e, t),
         WriteOptions::default(),
         &mut Vec::new(),
     )
@@ -242,10 +253,11 @@ fn path_untag_with_labels_deletes_only_those_links() {
         let resp = edit(
             &store,
             &registry,
-            q,
-            Some(&labels(&paths)),
-            QueryType::Untag,
-            None,
+            EditOp::Untag {
+                search_query: q,
+                tag_query: &labels(&paths),
+                tag_condition: None,
+            },
             WriteOptions::default(),
             &mut warnings,
         )

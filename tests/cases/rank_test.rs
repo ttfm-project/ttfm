@@ -17,7 +17,7 @@
 
 use std::fs;
 use tempfile::tempdir;
-use ttfm::edit::{edit, QueryType, WriteOptions};
+use ttfm::edit::{edit, EditOp, WriteOptions};
 use ttfm::types::ItemId;
 use ttfm::{search, tagging};
 
@@ -47,10 +47,10 @@ fn test_rank_sorting_files() {
     edit(
         &store,
         &registry,
-        "filename:high.txt",
-        Some("rank:100"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:high.txt",
+            edit_query: Some("rank:100"),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -60,10 +60,10 @@ fn test_rank_sorting_files() {
     edit(
         &store,
         &registry,
-        "filename:mid.txt",
-        Some("rank:50"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:mid.txt",
+            edit_query: Some("rank:50"),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -126,10 +126,10 @@ fn test_rank_batch_update() {
     edit(
         &store,
         &registry,
-        "extension:txt",
-        Some("rank:10"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "extension:txt",
+            edit_query: Some("rank:10"),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )
@@ -208,10 +208,10 @@ fn user_rank_survives_reindex() {
     edit(
         &store,
         &registry,
-        "filename:a.txt",
-        Some("rank:9"),
-        QueryType::Tag,
-        None,
+        EditOp::Tag {
+            search_query: "filename:a.txt",
+            edit_query: Some("rank:9"),
+        },
         WriteOptions::noconfirm(),
         &mut Vec::new(),
     )

@@ -46,10 +46,12 @@ define_cases! {
             ttfm::edit::edit(
                 store,
                 registry,
-                "new:::",
-                Some("itemdata:\"Meeting Memo\" category:meeting"),
-                ttfm::edit::QueryType::Tag,
-                None,
+                ttfm::edit::EditOp::Tag {
+                    search_query: "new:::",
+                    edit_query: Some(
+                        "itemdata:\"Meeting Memo\" category:meeting",
+                    ),
+                },
                 ttfm::edit::WriteOptions::noconfirm(),
                 &mut Vec::new(),
             )?;

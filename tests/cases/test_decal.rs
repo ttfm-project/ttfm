@@ -21,7 +21,8 @@ use crate::cases::{
 use std::path::PathBuf;
 use ttfm::edit::create_note;
 use ttfm::edit::{
-    decal, ConflictPolicy, EditResponse, IncludeDirPolicy, WriteOptions,
+    edit, edit_with_io, ConflictPolicy, EditOp, EditResponse, IncludeDirPolicy,
+    WriteOptions,
 };
 use ttfm::tag::TagRegistry;
 use ttfm::Store;
@@ -34,7 +35,17 @@ fn run(
     to: &str,
     options: WriteOptions,
 ) -> anyhow::Result<EditResponse> {
-    decal(store, registry, from, types, to, options, &mut Vec::new())
+    edit(
+        store,
+        registry,
+        EditOp::Decal {
+            from,
+            type_query: types,
+            to,
+        },
+        options,
+        &mut Vec::new(),
+    )
 }
 
 fn copy(
@@ -68,7 +79,7 @@ fn user_tags_are_copied_to_the_items_of_to() {
 
     let b = copied("filename:a.txt", "*:", "filename:b.txt");
     assert_eq!(values(&b, "project"), ["A", "B"]);
-    assert_eq!((values(&b, "name"), b.rank), (vec!["alias".into()], 5));
+    assert_eq!((values(&b, "name"), b.rank), (vec!["b.txt".into()], 5));
     let a = one(&store, &registry, "filename:a.txt").id;
     assert_eq!(values(&b, "filelink"), [a.to_string()]);
 
@@ -167,7 +178,7 @@ fn new_gathers_tags_and_links_into_new_items() {
     copy(&store, &registry, "extension:txt", "path:", &to).unwrap();
     assert_eq!(links(&path_q(&index)), [3]);
 
-    copy(&store, &registry, "extension:txt", "*: - name:", "new::").unwrap();
+    copy(&store, &registry, "extension:txt", "*:", "new::").unwrap();
     let note = one(&store, &registry, "item_kind:item & project:A");
     assert_eq!(note.raw_repr(), "_new_ttfm_item");
     assert_eq!(values(&note, "project"), ["A", "B"]);
@@ -180,7 +191,7 @@ fn new_gathers_tags_and_links_into_new_items() {
             WriteOptions::noconfirm().on_conflict(ConflictPolicy::First);
         run(&store, &registry, from, "name:", to, first).unwrap();
     }
-    assert_eq!(find(&store, &registry, "name:one").len(), 3);
+    assert_eq!(find(&store, &registry, "name:c.txt").len(), 3);
 }
 
 #[test]
@@ -355,4 +366,181 @@ fn directories_are_copied_only_as_declared() {
     assert!(with(Recursive, &from, "path:", &to).is_err() && !has("out"));
     with(Files, &from, "path:", &to).unwrap();
     assert!(has("out/foo/bar.txt") && !has("out/foo/x.txt"));
+}
+
+#[test]
+fn decal_replace_conflict_skip_sets_has_skipped() {
+    let (store, registry, _d, root) = setup(&["a.txt", "b.txt", "c.txt"]);
+    let specs = [("a.txt", "name:one"), ("b.txt", "name:two")]
+        .map(|(f, tags)| (root.join(f), tags));
+    apply_tags_batch(&store, &registry, &specs).unwrap();
+    let opts = WriteOptions::noconfirm().on_conflict(ConflictPolicy::Skip);
+    let resp = run(
+        &store,
+        &registry,
+        "filename:a.txt | filename:b.txt",
+        "name:",
+        "filename:c.txt",
+        opts,
+    )
+    .unwrap();
+    assert!(resp.has_skipped);
+    let c = one(&store, &registry, "filename:c.txt");
+    assert_eq!(c.raw_repr(), "c.txt");
+}
+
+#[test]
+fn name_is_transferred_only_when_explicitly_named() {
+    let (store, registry, _d, root) = setup(&[
+        "src.txt",
+        "plain.txt",
+        "t1.txt",
+        "t2.txt",
+        "t3.txt",
+        "t4.txt",
+        "t5.txt",
+        "t6.txt",
+        "t7.txt",
+    ]);
+    tag(
+        &store,
+        &registry,
+        "filename:src.txt",
+        "project:A name:alias",
+    )
+    .unwrap();
+    tag(&store, &registry, "new::", "project:prov").unwrap();
+
+    // `*: | name:` transfers both regular tags and user-defined name.
+    copy(
+        &store,
+        &registry,
+        "filename:src.txt",
+        "*: | name:",
+        "filename:t1.txt",
+    )
+    .unwrap();
+    let t1 = one(&store, &registry, "filename:t1.txt");
+    assert_eq!(values(&t1, "project"), ["A"]);
+    assert_eq!(values(&t1, "name"), ["alias"]);
+
+    // Explicit `name:` and `*: | name:` transfer origin:file name too.
+    copy(
+        &store,
+        &registry,
+        "filename:plain.txt",
+        "name:",
+        "filename:t2.txt",
+    )
+    .unwrap();
+    assert_eq!(
+        values(&one(&store, &registry, "filename:t2.txt"), "name"),
+        ["plain.txt"]
+    );
+    copy(
+        &store,
+        &registry,
+        "filename:plain.txt",
+        "*: | name:",
+        "new::",
+    )
+    .unwrap();
+    assert_eq!(
+        find(&store, &registry, "item_kind:item & name:plain.txt").len(),
+        1
+    );
+
+    // Wildcard type `na*:` does not transfer `name`.
+    copy(
+        &store,
+        &registry,
+        "filename:src.txt",
+        "na*:",
+        "filename:t3.txt",
+    )
+    .unwrap();
+    assert_eq!(
+        values(&one(&store, &registry, "filename:t3.txt"), "name"),
+        ["t3.txt"]
+    );
+
+    // Label filter on explicit `name:` transfers only matching labels.
+    copy(
+        &store,
+        &registry,
+        "filename:src.txt",
+        "*: | name:al*",
+        "filename:t4.txt",
+    )
+    .unwrap();
+    assert_eq!(
+        values(&one(&store, &registry, "filename:t4.txt"), "name"),
+        ["alias"]
+    );
+    copy(
+        &store,
+        &registry,
+        "filename:src.txt",
+        "*: | name:oth*",
+        "filename:t5.txt",
+    )
+    .unwrap();
+    let t5 = one(&store, &registry, "filename:t5.txt");
+    assert_eq!(values(&t5, "project"), ["A"]);
+    assert_eq!(values(&t5, "name"), ["t5.txt"]);
+
+    // Difference excludes matching `name` while keeping other tags.
+    copy(
+        &store,
+        &registry,
+        "filename:src.txt",
+        "*: | name: - name:alias",
+        "filename:t6.txt",
+    )
+    .unwrap();
+    let t6 = one(&store, &registry, "filename:t6.txt");
+    assert_eq!(values(&t6, "project"), ["A"]);
+    assert_eq!(values(&t6, "name"), ["t6.txt"]);
+
+    // Provisional `_new_ttfm_item` is never transferred even on explicit `name:`.
+    copy(
+        &store,
+        &registry,
+        "project:prov",
+        "name:",
+        "filename:t7.txt",
+    )
+    .unwrap();
+    assert_eq!(
+        values(&one(&store, &registry, "filename:t7.txt"), "name"),
+        ["t7.txt"]
+    );
+
+    // `*:` does not list `name` as skipped in the confirmation prompt.
+    let mut out = Vec::new();
+    let _ = root;
+    edit_with_io(
+        &store,
+        &registry,
+        EditOp::Decal {
+            from: "filename:src.txt",
+            type_query: "*:",
+            to: "filename:t7.txt",
+        },
+        WriteOptions::interactive(),
+        &mut Vec::new(),
+        &mut b"n\n".as_slice(),
+        &mut out,
+    )
+    .unwrap();
+    let prompt = String::from_utf8(out).unwrap();
+    let skipped = prompt
+        .split_once("Skipped non-transferable types: ")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(list, _)| list.split(", ").collect::<Vec<_>>())
+        .unwrap_or_default();
+    assert!(
+        !skipped.contains(&"name"),
+        "prompt must not list name: {prompt}"
+    );
 }
