@@ -337,8 +337,8 @@ impl InteractiveHinter {
         let (query, lead) = match trimmed {
             "t" => (self.searched_query.as_deref(), " "),
             "t " => (self.searched_query.as_deref(), ""),
-            "u" | "r" => (self.untag_query.as_deref(), " "),
-            "u " | "r " => (self.untag_query.as_deref(), ""),
+            "u" | "r" | "d" => (self.untag_query.as_deref(), " "),
+            "u " | "r " | "d " => (self.untag_query.as_deref(), ""),
             _ => return None,
         };
         let query = query?;
@@ -369,6 +369,7 @@ impl InteractiveHinter {
                 || trimmed == "t "
                 || trimmed == "u "
                 || trimmed == "r "
+                || trimmed == "d "
                 || trimmed == "o "
             {
                 self.with_state_mut(|s| {

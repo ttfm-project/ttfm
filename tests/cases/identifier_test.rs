@@ -37,12 +37,15 @@ fn store_with(rows: &[(TargetTable, &[i64])]) -> (Store, tempfile::TempDir) {
         let path = store.path_for_target(*target);
         store
             .conn
-            .execute("CREATE TABLE tmp_ids (item_id BIGINT)", [])
+            .execute("CREATE TABLE tmp_ids (item_id BIGINT, type VARCHAR, label_int BIGINT)", [])
             .unwrap();
         for id in *ids {
             store
                 .conn
-                .execute(&format!("INSERT INTO tmp_ids VALUES ({id})"), [])
+                .execute(
+                    &format!("INSERT INTO tmp_ids VALUES ({id}, 'memo', NULL)"),
+                    [],
+                )
                 .unwrap();
         }
         store
@@ -107,4 +110,30 @@ fn next_file_reads_only_file_block_rows_in_user_tags() {
         (TargetTable::UserTags, &[7, 8 * B + 5]),
     ]);
     assert_eq!(next(&store, Origin::File, 1).unwrap(), vec![8 * B + 6]);
+}
+
+fn write_parquet(store: &Store, target: TargetTable, select: &str) {
+    let path = store.path_for_target(target);
+    store
+        .conn
+        .execute(
+            &format!(
+                "COPY ({select}) TO '{}' (FORMAT PARQUET)",
+                path.to_string_lossy()
+            ),
+            [],
+        )
+        .unwrap();
+}
+
+#[test]
+fn next_file_skips_the_number_a_filelink_points_to() {
+    let (store, _dir) = store_with(&[]);
+    let link = format!(
+        "SELECT 0::BIGINT AS item_id, 'filelink' AS type, {}::BIGINT AS label_int",
+        8 * B + 5
+    );
+    write_parquet(&store, TargetTable::UserTags, &link);
+    assert_eq!(next(&store, Origin::File, 1).unwrap(), vec![8 * B + 6]);
+    assert_eq!(next(&store, Origin::User, 1).unwrap(), vec![0]);
 }

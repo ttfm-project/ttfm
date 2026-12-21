@@ -667,10 +667,14 @@ fn test_interactive_untag_hint_skips_non_item_query() {
 }
 
 #[test]
-fn test_interactive_replace_moves_the_tag_and_refreshes() {
+fn test_interactive_replace_moves_the_tag_and_explains_wrong_input() {
     let (store, registry, _dir, _root) = setup_env(&["sample.txt"]);
     let input = Cursor::new(
-        b"s extension:txt\n\
+        b"r \"project:a\" status:a\n\
+          s extension:txt\n\
+          r project:A status:A\n\
+          r \"project:A\"\n\
+          t unquoted project:alpha\n\
           t \"extension:txt\" project:alpha\n\
           r \"project:alpha\" status:alpha\n\
           q\nq\n",
@@ -688,64 +692,33 @@ fn test_interactive_replace_moves_the_tag_and_refreshes() {
         true,
     )
     .unwrap();
-    assert!(String::from_utf8(output)
-        .unwrap()
-        .contains("deleted tags: 1"));
-    let hits = |q| {
-        ttfm::search::search_nowarn(
-            &store,
-            &registry,
-            q,
-            ttfm::SearchOptions::default(),
-        )
-        .unwrap()
-        .results
-        .len()
-    };
-    assert_eq!(hits("status:alpha"), 1);
-    assert_eq!(hits("project:alpha"), 0);
+    let out = String::from_utf8(output).unwrap();
+    let err = String::from_utf8(err_out).unwrap();
+    assert!(out.contains("deleted tags: 1"), "{out}");
+    let unavailable = "'r' is unavailable before searching";
+    assert!(format!("{out}{err}").contains(unavailable), "{out}{err}");
+    for text in [
+        "double quotes: r \"<old>\" <new>",
+        "Missing required argument: new",
+        "double quotes: t \"<search_query>\" <edit_query>",
+    ] {
+        assert!(err.contains(text), "{text}: {err}");
+    }
+    let hits = |q| crate::cases::find(&store, &registry, q).len();
+    assert_eq!((hits("status:alpha"), hits("project:alpha")), (1, 0));
 }
 
 #[test]
-fn test_interactive_replace_is_unavailable_before_searching() {
-    let (store, registry, _dir, _root) = setup_env(&["sample.txt"]);
-    let input = Cursor::new(b"r \"project:a\" status:a\nq\n");
-    let (mut output, mut err_out) = (Vec::new(), Vec::new());
-    run_interactive_stream(
-        &store,
-        &registry,
-        &Config::default(),
-        WriteOptions::default(),
-        None,
-        input,
-        &mut output,
-        &mut err_out,
-        true,
-    )
-    .unwrap();
-    let all = String::from_utf8(output).unwrap()
-        + &String::from_utf8(err_out).unwrap();
-    assert!(all.contains("'r' is unavailable before searching"));
-}
-
-fn query_after_replace(tags: &str, old: &str, new: &str) -> Option<String> {
+fn test_interactive_replace_searches_again_for_the_replaced_items() {
     use ttfm::cli::interactive::command::{dispatch_command, parse_command};
     use ttfm::cli::interactive::state::State;
     let (store, registry, _dir, _root) = setup_env(&["a.txt"]);
-    ttfm::edit::edit(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some(tags),
-        ttfm::edit::QueryType::Tag,
-        None,
-        WriteOptions::noconfirm(),
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let tags = "project:A status:wip memo:A globbed:A area:A \
+                kind:A rank:5 level:1 stage:wip";
+    crate::cases::tag(&store, &registry, "filename:a.txt", tags).unwrap();
     let mut state = State::new();
-    for line in ["s filename:a.txt".to_string(), format!("r \"{old}\" {new}")] {
-        let cmd = parse_command(&line, state.last_query().is_some()).unwrap();
+    let mut dispatch = |line: &str| {
+        let cmd = parse_command(line, state.last_query().is_some()).unwrap();
         dispatch_command(
             cmd,
             &mut state,
@@ -759,95 +732,32 @@ fn query_after_replace(tags: &str, old: &str, new: &str) -> Option<String> {
             &mut Vec::new(),
         )
         .unwrap();
-    }
-    state.last_query().map(str::to_string)
-}
-
-#[test]
-fn test_interactive_replace_researches_old_with_the_target_replaced() {
-    assert_eq!(
-        query_after_replace(
-            "project:A status:wip",
+        state.last_query().map(str::to_string)
+    };
+    dispatch("s filename:a.txt");
+    for (old, new, query) in [
+        (
             "project:A & status:wip",
-            "status:done"
-        )
-        .as_deref(),
-        Some("project:A & status:done")
-    );
-    assert_eq!(
-        query_after_replace("project:A", "project:A", r"memo:\{1\}").as_deref(),
-        Some(r"memo:\{1\}")
-    );
-}
-
-#[test]
-fn test_interactive_replace_researches_a_glob_target_replaced() {
-    assert_eq!(
-        query_after_replace("project:A", "proj*:A", "project:B").as_deref(),
-        Some("project:B")
-    );
-}
-
-#[test]
-fn test_interactive_replace_researches_old_when_new_has_a_capture() {
-    assert_eq!(
-        query_after_replace("project:A", "project:*", "proj:{1}").as_deref(),
-        Some("project:*")
-    );
-}
-
-#[test]
-fn test_interactive_replace_researches_old_when_the_target_is_subtracted() {
-    assert_eq!(
-        query_after_replace(
-            "project:A",
-            "project:A - archived:yes",
-            "archived:no"
-        )
-        .as_deref(),
-        Some("project:A - archived:yes")
-    );
-    assert_eq!(
-        query_after_replace(
-            "project:A status:wip",
-            "project:A - archived:yes & status:wip",
-            "status:done"
-        )
-        .as_deref(),
-        Some("project:A - archived:yes & status:wip")
-    );
-}
-
-#[test]
-fn test_interactive_replace_parse_errors_use_old_and_new() {
-    let (store, registry, _dir, _root) = setup_env(&["sample.txt"]);
-    let input = Cursor::new(
-        b"s extension:txt\n\
-          r project:A status:A\n\
-          r \"project:A\"\n\
-          t unquoted project:alpha\n\
-          q\nq\n",
-    );
-    let (mut output, mut err_out) = (Vec::new(), Vec::new());
-    run_interactive_stream(
-        &store,
-        &registry,
-        &Config::default(),
-        WriteOptions::default(),
-        None,
-        input,
-        &mut output,
-        &mut err_out,
-        true,
-    )
-    .unwrap();
-    let err = String::from_utf8(err_out).unwrap();
-    assert!(err.contains("double quotes: r \"<old>\" <new>"), "{err}");
-    assert!(err.contains("Missing required argument: new"), "{err}");
-    assert!(
-        err.contains("double quotes: t \"<search_query>\" <edit_query>"),
-        "{err}"
-    );
+            "status:done",
+            "project:A & status:done",
+        ),
+        ("memo:A", r"memo:\{1\}", r"memo:\{1\}"),
+        ("glob*:A", "globbed:B", "globbed:B"),
+        ("area:*", "zone:{1}", "area:*"),
+        (
+            "kind:A - archived:yes",
+            "archived:no",
+            "kind:A - archived:yes",
+        ),
+        (
+            "level:1 - hidden:yes & stage:wip",
+            "stage:done",
+            "level:1 - hidden:yes & stage:wip",
+        ),
+    ] {
+        let searched = dispatch(&format!("r \"{old}\" {new}"));
+        assert_eq!(searched.as_deref(), Some(query), "{old} -> {new}");
+    }
 }
 
 #[test]
@@ -915,4 +825,29 @@ fn test_interactive_untag_path_reports_housed_and_refreshes_by_item_id() {
     assert!(!text2.contains("No items found."), "{text2}");
     assert!(text2.contains("keep"), "{text2}");
     assert!(text2.contains("/itemfile/"), "{text2}");
+}
+
+#[test]
+fn d_and_t_new_show_the_created_item() {
+    let (store, registry, _dir, _root) = setup_env(&["a.txt"]);
+    let input = Cursor::new(
+        b"s filename:a.txt\nt \"new::\" project:A\ns filename:a.txt\nd \"filename:a.txt\" \"path:\" new::\nq\nq\n"
+            .to_vec(),
+    );
+    let (mut output, mut err_out) = (Vec::new(), Vec::new());
+    run_interactive_stream(
+        &store,
+        &registry,
+        &Config::default(),
+        WriteOptions::noconfirm(),
+        None,
+        input,
+        &mut output,
+        &mut err_out,
+        true,
+    )
+    .unwrap();
+    let out = String::from_utf8(output).unwrap();
+    let err = String::from_utf8(err_out).unwrap();
+    assert_eq!(out.matches("_new_ttfm_item").count(), 2, "{out}\n{err}");
 }

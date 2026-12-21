@@ -181,6 +181,7 @@ const GLOBAL_VALUE_OPTS: &[&str] = &[
     "--confirm",
     "--on-conflict",
     "--on-hardlink",
+    "--on-include-dir",
     "--skip-scope",
     "-i",
 ];
@@ -225,7 +226,9 @@ pub fn query_arg_role(args: &[String]) -> Option<TtqlRole> {
     let sub_pos = args.iter().position(|a| a == subcommand)?;
     let rest = positionals(&args[sub_pos + 1..], &value_options(subcommand))?;
     match (subcommand, rest.len()) {
-        ("search" | "tag" | "untag" | "replace", 0) => Some(TtqlRole::Search),
+        ("search" | "tag" | "untag" | "replace" | "decal", 0)
+        | ("decal", 2) => Some(TtqlRole::Search),
+        ("decal", 1) => Some(TtqlRole::TypeQuery),
         ("tag" | "replace", 1) => Some(TtqlRole::Edit { is_untag: false }),
         ("untag", 1) => Some(TtqlRole::Edit { is_untag: true }),
         _ => None,
@@ -652,6 +655,22 @@ mod tests {
         );
         assert!(quote_for_shell("a\nb", ShellQuote::Single).is_none());
         assert!(quote_for_shell("a\tb", ShellQuote::None).is_none());
+    }
+
+    #[test]
+    fn decal_arguments_are_from_type_query_and_to() {
+        let owned =
+            |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (args, role) in [
+            (vec!["ttfm", "decal"], TtqlRole::Search),
+            (
+                vec!["ttfm", "--on-include-dir", "files", "decal", "a:b"],
+                TtqlRole::TypeQuery,
+            ),
+            (vec!["ttfm", "decal", "a:b", "*:"], TtqlRole::Search),
+        ] {
+            assert_eq!(query_arg_role(&owned(&args)), Some(role));
+        }
     }
 
     #[test]

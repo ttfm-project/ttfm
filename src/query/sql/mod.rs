@@ -32,7 +32,8 @@ use agg_pieces::{
     build_agg_calc_subquery, build_agg_calc_subquery_nest, build_agg_nest,
     build_agg_operand_eav_expr, build_nest_pivot_cte,
     build_nest_pivot_cte_no_agg, build_nvalue_cte, build_nvalue_cte_nest,
-    build_nvalue_standalone_subquery, resolve_count_target,
+    build_nvalue_standalone_subquery, group_nvalue_expr, nest_key_alias,
+    resolve_count_target, NestPivot,
 };
 #[cfg(test)]
 use agg_pieces::{
@@ -61,11 +62,11 @@ pub use precompute::{
     needs_nest_context,
 };
 use scalar::{
-    build_column_match_in_sql, build_column_match_sql,
-    build_resolved_date_time_match_sql, build_resolved_match_in_sql,
-    build_resolved_match_sql, build_resolved_scalar_sql,
-    build_resolved_tag_tag_match_sql, build_scalar_match_sql,
-    date_time_condition_expr,
+    build_column_match_in_sql, build_column_match_not_in_sql,
+    build_column_match_sql, build_resolved_date_time_match_sql,
+    build_resolved_match_in_sql, build_resolved_match_sql,
+    build_resolved_scalar_sql, build_resolved_tag_tag_match_sql,
+    build_scalar_match_sql, date_time_condition_expr,
 };
 use util::*;
 pub(crate) use util::{
@@ -88,22 +89,6 @@ fn build_fetch_items_sql(
     offset: Option<usize>,
     orders: &[crate::query::lens_resolver::ItemOrder],
 ) -> SelectStatement {
-    build_fetch_items_sql_impl(src, pick, limit, offset, false, orders)
-}
-
-/// `with_definition_schema` が true の場合、定義枝と束ねられるよう
-/// fetch 行スキーマを定義アイテムの SQL の列順に揃える（align_schema_with_definitions）。
-/// `orders` は明示的な並び順。ページング用の id サブクエリと外側の両方に
-/// 同じ ORDER BY を適用し（先頭に置き、既定の並びはタイブレーカーに残す）、
-/// ページ境界と表示順を一致させる。
-fn build_fetch_items_sql_impl(
-    src: &Src,
-    pick: &PickNode<'_>,
-    limit: Option<usize>,
-    offset: Option<usize>,
-    with_definition_schema: bool,
-    orders: &[crate::query::lens_resolver::ItemOrder],
-) -> SelectStatement {
     let node = pick.node();
     // 集約クエリ (e.g. count(path:) や sum(size:) > 100) の場合は、
     // oneview との結合を行わず、集約計算結果だけをそのまま返す。
@@ -112,11 +97,7 @@ fn build_fetch_items_sql_impl(
     match node {
         ResolvedNode::Aggregation(_)
         | ResolvedNode::AggregationMatch { .. } => {
-            let mut sql = pick.build_pick();
-            if with_definition_schema {
-                align_schema_with_definitions(&mut sql, None);
-            }
-            return sql;
+            return pick.build_pick();
         }
         _ => {}
     }
@@ -174,32 +155,46 @@ fn build_fetch_items_sql_impl(
     q.order_by(Col::Rank, sea_query::Order::Desc)
         .order_by(Col::ItemId, sea_query::Order::Desc);
 
-    if with_definition_schema {
-        let name_expr = CustomFunc::any_value(
-            Expr::case(
-                Expr::col(Col::Type).eq("name"),
-                Expr::col(Col::LabelStr),
-            )
-            .finally(Expr::val(None::<String>)),
-        );
-        align_schema_with_definitions(&mut q, Some(name_expr));
-    }
-
     q
 }
 
-/// fetch 行スキーマを定義アイテムの SQL（build_definition_fetch_sql）の列順に
-/// 揃える: 末尾に NULL の representative 列と並び替え専用の name 列
-/// （name タグの値。デコードには使わない）を追加する。
-fn align_schema_with_definitions(
-    q: &mut SelectStatement,
-    name_expr: Option<sea_query::SimpleExpr>,
-) {
-    q.expr_as(Expr::val(None::<String>), Representative)
+/// 定義枝と UNION する通常アイテムの軽量キー行（7列: item_id, rank,
+/// item_kind, representative, name, kind, val）。
+fn build_fetch_items_keys_sql(
+    src: &Src,
+    pick: &PickNode<'_>,
+) -> SelectStatement {
+    let pick_sql = pick.build_pick();
+    let name_sub = Query::select()
+        .column(Col::ItemId)
+        .expr_as(CustomFunc::any_value(Expr::col(Col::LabelStr)), Col::Name)
+        .from(src)
+        .and_where(Expr::col(Col::Type).eq(Col::Name.as_str()))
+        .group_by_col(Col::ItemId)
+        .to_owned();
+    Query::select()
+        .column((Pk, Col::ItemId))
+        .expr_as(Expr::col((Pk, Col::Rank)).max(), Col::Rank)
         .expr_as(
-            name_expr.unwrap_or_else(|| Expr::val(None::<String>).into()),
+            CustomFunc::any_value(Expr::col((Pk, Col::ItemKind))),
+            Col::ItemKind,
+        )
+        .expr_as(Expr::val(None::<String>), Representative)
+        .expr_as(
+            CustomFunc::any_value(Expr::col((Sub, Col::Name))),
             Col::Name,
-        );
+        )
+        .expr_as(Expr::val(None::<String>), Kind)
+        .expr_as(Expr::val(None::<String>), Val)
+        .from_subquery(pick_sql, Pk)
+        .join_subquery(
+            sea_query::JoinType::LeftJoin,
+            name_sub,
+            Sub,
+            Expr::col((Pk, Col::ItemId)).equals((Sub, Col::ItemId)),
+        )
+        .group_by_col((Pk, Col::ItemId))
+        .to_owned()
 }
 
 pub fn build_flat_table_sql(
@@ -277,26 +272,22 @@ pub fn build_fetch_sql(
     }
     let branches = query.definition_branches(true);
     if !branches.is_empty() {
-        let items_fetch = (storage.item_references.is_some()
+        let items_keys = (storage.definitions.is_some()
             || storage.tags_dir.is_some())
         .then(|| {
-            build_fetch_items_sql_impl(
+            build_fetch_items_keys_sql(
                 src,
                 &PickNode::new(
                     src,
                     &query.without_unregistered_definitions(),
                     storage,
                 ),
-                None,
-                None,
-                true,
-                &[],
             )
         });
         return Ok(crate::query::lens_builder::add_definitions(
             src,
             &branches,
-            items_fetch,
+            items_keys,
             n,
             offset,
             orders,
@@ -605,9 +596,9 @@ mod tests {
 
         // サブクエリ形式: SUM("val")
         assert!(sql_str.contains("SUM(\"val\")"));
-        // サブクエリ内での抽出
-        assert!(sql_str.contains("any_value(\"label_int\") AS \"val\""));
-        assert!(sql_str.contains("\"type\" IN ('size')"));
+        assert!(sql_str
+            .contains("SELECT DISTINCT \"item_id\", \"label_int\" AS \"val\""));
+        assert!(sql_str.contains("\"type\" = 'size'"));
     }
 
     #[test]
@@ -655,12 +646,12 @@ mod tests {
 
         // サブクエリ形式: SUM("val")
         assert!(sql_str.contains("SUM(\"val\")"));
-        assert!(sql_str.contains("any_value(\"size\") AS \"val\""));
+        assert!(sql_str
+            .contains("SELECT DISTINCT \"item_id\", \"size\" AS \"val\""));
 
         // project フィルタ
         assert!(sql_str
             .contains("WHERE \"type\" = 'project' AND \"label_str\" = 'ttfm'"));
-        assert!(sql_str.contains("GROUP BY \"item_id\""));
     }
 
     #[test]

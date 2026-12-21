@@ -251,6 +251,10 @@ pub(super) fn build_resolved_date_time_match_sql(
             .add(crate::query::lens_schema::check_tag_match(tag_type))
             .add(date_time_condition(*column, op, range)),
         StorageMapping::Composite => Condition::any(),
+        StorageMapping::Itemfile => unreachable!(
+            "StorageMapping::Itemfile must be handled by Fetcher, \
+             not SQL builders"
+        ),
     };
     q.cond_where(cond);
     q
@@ -281,6 +285,21 @@ pub(super) fn build_column_match_in_sql(
     let exprs: Vec<SimpleExpr> =
         labels.iter().map(|l| label_to_simple_expr(l)).collect();
     q.and_where(Expr::col(target_col).is_in(exprs));
+    q
+}
+
+pub(super) fn build_column_match_not_in_sql(
+    src: &Src,
+    target_col: Col,
+    labels: &[Label],
+) -> SelectStatement {
+    let mut q = Query::select();
+    q.columns([Col::ItemId, Col::Rank, Col::ItemKind])
+        .distinct()
+        .from(src);
+    let exprs: Vec<SimpleExpr> =
+        labels.iter().map(|l| label_to_simple_expr(l)).collect();
+    q.and_where(Expr::col(target_col).is_not_in(exprs));
     q
 }
 

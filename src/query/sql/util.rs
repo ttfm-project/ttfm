@@ -169,6 +169,10 @@ pub(super) fn build_storage_column_expr_for_row(
         StorageMapping::Composite => {
             coalesce_label_columns_as_string_for_row(row_type)
         }
+        StorageMapping::Itemfile => unreachable!(
+            "StorageMapping::Itemfile must be handled by Fetcher, \
+             not SQL builders"
+        ),
     }
 }
 
@@ -298,6 +302,10 @@ pub(super) fn build_tag_value_agg_expr(
             Func::max(case_expr).into()
         }
         StorageMapping::Composite => CustomFunc::any_value(Expr::val(0)).into(),
+        StorageMapping::Itemfile => unreachable!(
+            "StorageMapping::Itemfile must be handled by Fetcher, \
+             not SQL builders"
+        ),
     }
 }
 
@@ -314,7 +322,7 @@ pub fn to_tag_condition(node: &QueryNode) -> sea_query::Condition {
         "mtime",
         "rank",
         "item_kind",
-        "content",
+        "definition",
         "value",
         "tag",
         "filename",

@@ -55,7 +55,20 @@ impl Representative {
     }
 
     pub fn display_short(&self, registry: &TagRegistry) -> String {
-        let keys = self.display_keys(registry);
+        let keys = self
+            .tags
+            .iter()
+            .map(|l| {
+                let formatted =
+                    registry.format_display(l.tag_type().as_str(), &l.as_str());
+                if l.tag_type() == TagType::Base(SType::Itemdata) {
+                    crate::itemdata::escape_short_value(&formatted)
+                } else {
+                    formatted
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" &: ");
         match self.display_nvalue() {
             Some(nv) => format!("{}\t{}", keys, nv),
             None => keys,
@@ -315,6 +328,7 @@ impl SearchResponse {
             let total = offset + results.len();
             (Some(total), Some(total))
         };
+        let is_done = !has_more || cid.is_none();
         Self {
             results,
             cid,
@@ -323,7 +337,7 @@ impl SearchResponse {
             progress: crate::types::Progress {
                 current: total_count.unwrap_or(n),
                 total: progress_total,
-                is_done: !has_more,
+                is_done,
             },
             query: query.into(),
             seed: None,
@@ -453,7 +467,7 @@ impl Item {
         self.get_all_labels(&SType::Path.into())
             .first()
             .map(|t| t.as_str())
-            .or_else(|| self.get_tag_value("content"))
+            .or_else(|| self.get_tag_value("definition"))
             .or_else(|| self.get_tag_value("value"))
             .or_else(|| self.get_tag_value("filename"))
             .or_else(|| self.get_tag_value("itemfile"))
@@ -856,7 +870,7 @@ mod tests {
         use crate::types::{Bitical, ItemKind, Origin};
 
         let item_tag = |origin| {
-            let mut it = Item::new_empty(ItemId::Stored(1), ItemKind::Note);
+            let mut it = Item::new_empty(ItemId::Stored(1), ItemKind::Item);
             it.tags.push(
                 TypedTag::new(
                     "item",
@@ -1011,5 +1025,36 @@ mod tests {
             item.primary_value().as_deref(),
             Some("/home/.ttfm/itemfile/1/a.txt")
         );
+    }
+
+    #[test]
+    fn test_representative_display_short_escapes_itemdata_only() {
+        use crate::types::{SType, TypedTag};
+        let registry = TagRegistry::default();
+        let itemdata_repr = Representative {
+            tags: vec![TypedTag::new(SType::Itemdata, "a\nb\\c\td\re")],
+            nvalue: None,
+        };
+        assert_eq!(itemdata_repr.display_short(&registry), r#"a\nb\\c\td\re"#);
+
+        let path_repr = Representative {
+            tags: vec![TypedTag::new(SType::Path, r#"C:\dir\file.txt"#)],
+            nvalue: None,
+        };
+        assert_eq!(path_repr.display_short(&registry), r#"C:\dir\file.txt"#);
+    }
+
+    #[test]
+    fn test_from_results_without_cid_marks_progress_done() {
+        let resp = SearchResponse::from_results(
+            vec![],
+            None,
+            true,
+            2,
+            0,
+            "itemdata:*",
+        );
+        assert!(resp.has_more);
+        assert!(resp.progress.is_finished());
     }
 }

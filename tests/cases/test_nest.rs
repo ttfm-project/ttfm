@@ -2316,7 +2316,13 @@ define_cases! {
         setup: |_dir| Ok(()),
         modify: Some(|store, registry, _dir| {
             let id = tagging::add_item(store, registry, "tag", "rank_projection_no_duplicate_items")?;
-            ttfm::rank::set_rank_by_id(store, registry, id, false, 50)
+            ttfm::rank::set_rank_by_id(
+                store,
+                registry,
+                id,
+                ttfm::types::ItemKind::Tag,
+                50,
+            )
         }),
         format_query: |q, _dir| format!("({}) & tag:\"rank_projection_no_duplicate_items\"", q),
         query: "rank:",
@@ -3160,4 +3166,219 @@ fn test_nest_rightmost_mtime_comparison_sieves_per_item() -> anyhow::Result<()>
         ["old.rs"]
     );
     Ok(())
+}
+
+fn nest_rows(
+    store: &ttfm::db::Store,
+    registry: &TagRegistry,
+    query: &str,
+) -> anyhow::Result<Vec<String>> {
+    let res = search::search_nowarn(
+        store,
+        registry,
+        query,
+        ttfm::SearchOptions::default(),
+    )?;
+    let mut rows: Vec<String> = res
+        .results
+        .iter()
+        .map(|r| match get_nvalue(r) {
+            Some(nv) => format!("{} = {nv}", r.raw_repr()),
+            None => r.raw_repr(),
+        })
+        .collect();
+    rows.sort();
+    Ok(rows)
+}
+
+fn items_holding_several_values() -> &'static super::SharedFixture {
+    static FIXTURE: std::sync::OnceLock<super::SharedFixture> =
+        std::sync::OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let root = tempdir().unwrap();
+        let file = |name: &str| root.path().join(name);
+        let registry = TagRegistry::with_standard();
+        let store = ttfm::db::Store::open(&file(".ttfm/db")).unwrap();
+        ttfm::indexing::Indexer::new(&store, &registry)
+            .initialize_tables()
+            .unwrap();
+        std::fs::write(file("one.md"), "1").unwrap();
+        std::fs::write(file("two.md"), "22").unwrap();
+        std::fs::write(file("three.rs"), "333").unwrap();
+        std::fs::write(file("linked.log"), "4444").unwrap();
+        std::fs::hard_link(file("linked.log"), file("twin.log")).unwrap();
+        ttfm::indexing::Indexer::new(&store, &registry)
+            .run_single(root.path(), None, false)
+            .unwrap();
+        for (name, tags) in [
+            (
+                "one.md",
+                "p:A p:B q:1 q:2 g:\"u/1\" g:\"u/2\" g:\"v/1\" s:3 r:10",
+            ),
+            ("two.md", "p:A q:1 s:4 r:20"),
+            ("three.rs", "p:B p:C"),
+        ] {
+            super::tag(&store, &registry, &format!("filename:{name}"), tags)
+                .unwrap();
+        }
+        super::SharedFixture {
+            root,
+            store: std::sync::Mutex::new(store),
+            registry,
+        }
+    })
+}
+
+fn assert_nest_rows(cases: &[(&str, &[&str])]) {
+    let (store, registry) = items_holding_several_values().connect();
+    let failures: Vec<String> = cases
+        .iter()
+        .filter_map(|(query, expected)| {
+            match nest_rows(&store, registry, query) {
+                Ok(rows) if rows == *expected => None,
+                Ok(rows) => Some(format!(
+                    "{query}\n   got  {rows:?}\n   want {expected:?}"
+                )),
+                Err(e) => Some(format!("{query}\n   error {e:#}")),
+            }
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn nest_puts_an_item_into_the_group_of_each_of_its_values() {
+    assert_nest_rows(&[
+        ("p: &: q:", &["A &: 1", "A &: 2", "B &: 1", "B &: 2"]),
+        (
+            "p: &: q: &: count()",
+            &["A &: 1 = 2", "A &: 2 = 1", "B &: 1 = 1", "B &: 2 = 1"],
+        ),
+        (
+            "extension: &: p: &: count()",
+            &["md &: A = 2", "md &: B = 1", "rs &: B = 1", "rs &: C = 1"],
+        ),
+        (
+            "p: &: extension: &: sum(size:)",
+            &["A &: md = 3", "B &: md = 1", "B &: rs = 3", "C &: rs = 3"],
+        ),
+        (
+            "p: &: q: &: extension:",
+            &[
+                "A &: 1 &: md",
+                "A &: 2 &: md",
+                "B &: 1 &: md",
+                "B &: 2 &: md",
+            ],
+        ),
+        (
+            "(p: & q:1) &: extension: &: count()",
+            &["A &: md = 2", "B &: md = 1"],
+        ),
+        (
+            "(p: &: extension:) & (p:A | p:C)",
+            &["A &: md", "B &: md", "B &: rs", "C &: rs"],
+        ),
+        (
+            "g:^*/: &: extension: &: count()",
+            &["u/ &: md = 1", "v/ &: md = 1"],
+        ),
+        (
+            "(p: &: extension: &: count() :> 1) & (p: &: extension: &: sum(size:) :> 2)",
+            &["one.md", "two.md"],
+        ),
+        ("count(p: &: extension:)", &["A = 1", "B = 2", "C = 1"]),
+    ]);
+}
+
+#[test]
+fn aggregation_uses_every_value_of_every_item() {
+    assert_nest_rows(&[
+        ("sum(q:)", &["4"]),
+        ("max(q:)", &["2"]),
+        ("avg(q:) > 1.33", &["TRUE"]),
+        ("count(q:)", &["2"]),
+        ("sum(p:B & q:)", &["3"]),
+        ("sum(is_dir:false & size:)", &["10B"]),
+        ("sum(q: * 2)", &["8"]),
+        ("sum(s: * r:)", &["110"]),
+        ("p: &: sum(s: * r:)", &["A = 110", "B = 30"]),
+        ("sum((p: &: sum(q:) :> 3) & q:)", &["4"]),
+        ("sum(q:) == 4", &["TRUE"]),
+        ("q: :> max(q:)", &["FALSE"]),
+        ("sum(p: &: q:)", &["A = 4", "B = 3"]),
+        ("sum(sum(p: &: q:))", &["7"]),
+        ("p: &: avg(q:)", &["A = 1.3333333333333333", "B = 1.5"]),
+        ("p: &: sum(q:2 & q:)", &["A = 3", "B = 3"]),
+        ("p: &: (sum(q:) + 1)", &["A = 5", "B = 4"]),
+        ("p: &: avg(q:) :> 1.4", &["one.md", "three.rs"]),
+        ("p: &: (sum(q:) > 3)", &["one.md", "two.md"]),
+        (
+            "(p: &: sum(q:)) :> (p: &: max(q:))",
+            &["one.md", "three.rs", "two.md"],
+        ),
+        (
+            "(p: &: sum(q:) :> 3) & (p: &: sum(size:) :> 2)",
+            &["one.md", "two.md"],
+        ),
+        (
+            "(p: &: avg(q:) :> 1.4) & (p: &: sum(size:) :> 3)",
+            &["one.md", "three.rs"],
+        ),
+    ]);
+}
+
+#[test]
+fn nested_groups_aggregate_every_value_of_every_item() {
+    assert_nest_rows(&[
+        (
+            "p: &: extension: &: avg(q:)",
+            &[
+                "A &: md = 1.3333333333333333",
+                "B &: md = 1.5",
+                "B &: rs = NULL",
+                "C &: rs = NULL",
+            ],
+        ),
+        (
+            "p: &: extension: &: max(q:)",
+            &["A &: md = 2", "B &: md = 2", "B &: rs = NULL", "C &: rs = NULL"],
+        ),
+        ("p: &: extension: &: avg(q:) :> 1.4", &["one.md"]),
+        (
+            "(p: &: extension: &: avg(q:) :> 1.4) & (p: &: extension: &: sum(size:) :< 2)",
+            &["one.md"],
+        ),
+        (
+            "(p: &: extension: &: sum(q:) :> 3) & (p: &: extension: &: sum(size:) :> 2)",
+            &["one.md", "two.md"],
+        ),
+        ("sum(sum(p: &: extension: &: q:))", &["7"]),
+        ("g:^*/: &: sum(q:)", &["u/ = 3", "v/ = 3"]),
+        ("g:^*/: &: sum(size:)", &["u/ = 1", "v/ = 1"]),
+        ("g:^*/: &: sum(q:) :> 3", &[]),
+        ("(g:^*/: &: sum(q:) :> 2) & (g:^*/: &: count() :> 0)", &["one.md"]),
+        ("extension: &: sum(size:)", &["log = 4", "md = 3", "rs = 3"]),
+        ("extension: &: sum(size:) :> 4", &[]),
+        ("extension: &: item_kind: &: sum(size:) :> 4", &[]),
+        ("item_kind: &: avg(is_dir:false & size:)", &["file = 2.5"]),
+    ]);
+}
+
+#[test]
+fn comparing_a_nest_uses_each_label_of_the_rightmost_projection() {
+    assert_nest_rows(&[
+        ("p: &: q: :> 1", &["one.md"]),
+        ("p: &: q: :< 2", &["one.md", "two.md"]),
+        ("p: &: q: := 1", &["one.md", "two.md"]),
+        ("p: &: q: := 2", &["one.md"]),
+        ("p: &: q: :^ 1", &["one.md"]),
+        ("extension: &: q: :> 1", &["one.md"]),
+        ("p: &: s: &: q: :> 1", &["one.md"]),
+        ("p: &: q: &: s: :> 3", &["two.md"]),
+        ("p: &: size: :> 2", &["three.rs"]),
+        ("(p: &: q: :> 1) & (p: &: q: :< 2)", &["one.md"]),
+        ("(p: &: q: :> 1) | (p: &: q: :< 1)", &["one.md"]),
+        ("p: &: extension: := md", &["one.md", "two.md"]),
+    ]);
 }

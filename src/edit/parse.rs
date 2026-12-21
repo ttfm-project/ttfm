@@ -12,7 +12,7 @@ use std::fmt;
 #[derive(Parser)]
 #[grammar = "query/lexical.pest"]
 #[grammar = "edit/edit_query.pest"]
-struct EditParser;
+pub(super) struct EditParser;
 
 // Text はメタ文字前の `\` を保持したまま持つ（クォート内外を問わない。
 // `*` はクォートを貫通するので、リテラルかどうかは `\` の有無でしか判らない）。
@@ -48,6 +48,13 @@ impl EditQueryLeaf {
     pub fn has_braced(&self) -> bool {
         self.parts.iter().any(|p| matches!(p, LeafPart::Braced(_)))
     }
+
+    pub fn braced(&self) -> impl Iterator<Item = &str> {
+        self.parts.iter().filter_map(|p| match p {
+            LeafPart::Braced(s) => Some(s.as_str()),
+            LeafPart::Text(_) => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,13 +78,14 @@ impl fmt::Display for EditQueryNode {
     }
 }
 
-fn strip_braces(s: &str) -> String {
+pub(super) fn strip_braces(s: &str) -> String {
     s[1..s.len() - 1].to_string()
 }
 
 fn build_unquoted_part(pair: Pair<Rule>) -> Result<LeafPart> {
     match pair.as_rule() {
         Rule::braced => Ok(LeafPart::Braced(strip_braces(pair.as_str()))),
+        Rule::item_id_literal => Ok(LeafPart::Text(pair.as_str().to_string())),
         Rule::identifier | Rule::unquoted_tag_string => {
             Ok(LeafPart::Text(unescape_glob_string(pair.as_str())?))
         }
@@ -98,7 +106,7 @@ fn build_quoted_part(pair: Pair<Rule>) -> Result<LeafPart> {
 }
 
 // pair: type_tpl | label_tpl
-fn build_leaf(pair: Pair<Rule>) -> Result<EditQueryLeaf> {
+pub(super) fn build_leaf(pair: Pair<Rule>) -> Result<EditQueryLeaf> {
     let mut inner = pair.into_inner();
     let Some(first) = inner.next() else {
         return Ok(EditQueryLeaf {
@@ -151,12 +159,13 @@ fn reject_static_multi_literal(
         let name = n.tag_type.value();
         let strategy =
             reg.get(&name).and_then(|f| f.edit()).map(|e| e.strategy());
-        if !matches!(strategy, Some(EditStrategy::Replace)) {
+        if strategy != Some(EditStrategy::Replace) {
             continue;
         }
         if !seen.insert(name.clone()) {
             bail!(
-                "tag type '{name}' is specified multiple times with static values (ambiguous Replace)"
+                "tag type '{name}' is specified multiple times with \
+                 static values (ambiguous Replace)"
             );
         }
     }
@@ -221,6 +230,12 @@ mod tests {
             .into_iter()
             .next()
             .unwrap()
+    }
+
+    #[test]
+    fn an_item_id_needs_no_quotes() {
+        let leaf = node("filelink:File(2) project:A").label.unwrap();
+        assert_eq!((leaf.value(), leaf.quoted), ("File(2)".to_string(), false));
     }
 
     #[test]

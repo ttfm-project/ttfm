@@ -8,7 +8,7 @@ use ttfm::{
     edit::{
         confirm::{
             ConfirmPrompt, ConfirmSummary, ConflictChoice, HardlinkChoice,
-            NonEmptyDirChoice, ReplaceChoice, TargetConflict,
+            IncludeDirChoice, NonEmptyDirChoice, ReplaceChoice, TargetConflict,
         },
         edit, edit_with_prompt, replace, EditResponse, QueryType, WriteOptions,
     },
@@ -38,15 +38,6 @@ fn run_noconfirm(
     qt: QueryType,
 ) -> anyhow::Result<EditResponse> {
     run_edit(store, registry, q, e, qt, WriteOptions::noconfirm())
-}
-
-fn names(store: &Store, registry: &TagRegistry, q: &str) -> Vec<String> {
-    let mut v: Vec<String> = find(store, registry, q)
-        .iter()
-        .map(|i| i.raw_repr())
-        .collect();
-    v.sort();
-    v
 }
 
 fn user_names_of(item: &Item) -> Vec<String> {
@@ -137,6 +128,13 @@ impl ConfirmPrompt for ItemfileMockPrompt {
             }))
     }
 
+    fn ask_include_dir(
+        &mut self,
+        _dirs: &[PathBuf],
+    ) -> anyhow::Result<IncludeDirChoice> {
+        Ok(IncludeDirChoice::Cancel)
+    }
+
     fn ask_conflict_resolution(
         &mut self,
         _item: &ItemId,
@@ -181,6 +179,43 @@ impl ConfirmPrompt for ItemfileMockPrompt {
     }
 }
 
+fn ask(
+    store: &Store,
+    registry: &TagRegistry,
+    q: &str,
+    e: &str,
+    opts: WriteOptions,
+    prompt: &mut ItemfileMockPrompt,
+) -> anyhow::Result<EditResponse> {
+    let opts = opts.on_confirm(ConfirmMode::Always);
+    let untag = QueryType::Untag;
+    let out = &mut Vec::new();
+    edit_with_prompt(
+        store,
+        registry,
+        q,
+        Some(e),
+        untag,
+        None,
+        opts,
+        out,
+        prompt,
+    )
+}
+
+fn answering(dir_choice: NonEmptyDirChoice) -> ItemfileMockPrompt {
+    ItemfileMockPrompt {
+        dir_choice,
+        ..Default::default()
+    }
+}
+
+fn only(store: &Store, registry: &TagRegistry, q: &str) -> Item {
+    let mut items = find(store, registry, q);
+    assert_eq!(items.len(), 1, "{q}");
+    items.remove(0)
+}
+
 #[test]
 fn untag_path_houses_file_in_itemfile_and_keeps_item_and_tags() {
     let (store, registry, _d, root) = setup(&["a.txt"]);
@@ -192,9 +227,9 @@ fn untag_path_houses_file_in_itemfile_and_keeps_item_and_tags() {
         QueryType::Tag,
     )
     .unwrap();
-    let orig = &find(&store, &registry, "filename:a.txt")[0];
-    let id = orig.id;
+    let id = only(&store, &registry, "filename:a.txt").id;
     let orig_inode = std::fs::metadata(root.join("a.txt")).unwrap().ino();
+    std::fs::write(root.join("new.md"), "n").unwrap();
 
     let resp = run_noconfirm(
         &store,
@@ -210,116 +245,85 @@ fn untag_path_houses_file_in_itemfile_and_keeps_item_and_tags() {
 
     let expected_path =
         store.itemfile_dir().join(format!("{}/a.txt", id.as_i64()));
-    assert!(expected_path.exists());
     assert_eq!(std::fs::metadata(&expected_path).unwrap().ino(), orig_inode);
-
     assert!(find(
         &store,
         &registry,
-        "itemfile:* & (path:* | filename:* | parentdir:* | extension:* | stem:*)"
+        "filename:a.txt | extension:txt | stem:a | (itemfile:* & \
+         (path:* | filename:* | parentdir:* | extension:* | stem:*))"
     )
     .is_empty());
-    assert!(find(&store, &registry, "filename:a.txt").is_empty());
-    assert!(find(&store, &registry, "extension:txt").is_empty());
-    assert!(find(&store, &registry, "stem:a").is_empty());
 
-    let housed = find(&store, &registry, "itemfile:*");
-    assert_eq!(housed.len(), 1);
-    assert_eq!(housed[0].id, id);
-    assert_eq!(itemfile_path_of(&housed[0]), Some(expected_path));
-    assert!(user_names_of(&housed[0]).is_empty());
-    assert_eq!(housed[0].raw_repr(), "a.txt");
-    assert_eq!(find(&store, &registry, "project:A").len(), 1);
-    assert_eq!(names(&store, &registry, "name:a.txt"), ["a.txt"]);
+    let housed = only(&store, &registry, "itemfile:*");
+    assert_eq!(housed.id, id);
+    assert_eq!(itemfile_path_of(&housed), Some(expected_path));
+    assert!(user_names_of(&housed).is_empty());
+    assert_eq!(housed.raw_repr(), "a.txt");
+    assert_eq!(only(&store, &registry, "project:A & name:a.txt").id, id);
+    assert_eq!(find(&store, &registry, "filename:new.md").len(), 1);
 }
 
 #[test]
-fn untag_path_preserves_existing_user_defined_name() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
+fn untag_path_of_a_linked_file_houses_it_once_under_one_name() {
+    let (store, registry, _d, root) = setup(&[
+        "d1/same.txt",
+        "d2/x.txt",
+        "a.txt",
+        "c.txt",
+        "e.txt",
+        "t/target.txt",
+        "t/real.txt",
+    ]);
+    for (file, link) in [
+        ("d1/same.txt", "d2/same.txt"),
+        ("a.txt", "b.txt"),
+        ("c.txt", "d.txt"),
+        ("e.txt", "f.txt"),
+    ] {
+        std::fs::hard_link(root.join(file), root.join(link)).unwrap();
+    }
+    for (file, link) in [
+        ("t/target.txt", "link.txt"),
+        ("t/real.txt", "real_link.txt"),
+    ] {
+        std::os::unix::fs::symlink(root.join(file), root.join(link)).unwrap();
+    }
+    reindex(&store, &registry, &root);
     run_noconfirm(
         &store,
         &registry,
-        "filename:a.txt",
-        "name:custom",
+        "filename:e.txt",
+        "name:keep",
         QueryType::Tag,
     )
     .unwrap();
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:a.txt",
-        "path:",
-        QueryType::Untag,
-    )
-    .unwrap();
-    assert!(!root.join("a.txt").exists());
-    let housed = &find(&store, &registry, "itemfile:*")[0];
-    assert_eq!(user_names_of(housed), vec!["custom"]);
-}
 
-#[test]
-fn untag_path_partial_hardlink_unlinks_without_housing() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    std::fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
-    reindex(&store, &registry, &root);
+    let untag = |q: &str, e: &str, opts| {
+        run_edit(&store, &registry, q, e, QueryType::Untag, opts)
+    };
+    let check =
+        |resp: EditResponse, id: ItemId, name: &str, gone: [&str; 2]| {
+            assert_eq!(resp.fs_ops, 1, "{name}");
+            for file in gone {
+                assert!(root.join(file).symlink_metadata().is_err(), "{file}");
+            }
+            let housed =
+                only(&store, &registry, &format!("itemfile:* & name:{name}"));
+            assert_eq!((housed.id, housed.raw_repr()), (id, name.to_string()));
+            assert!(itemfile_path_of(&housed).unwrap().exists());
+            user_names_of(&housed)
+        };
+    let id_of = |q: &str| only(&store, &registry, q).id;
 
-    let resp = run_noconfirm(
-        &store,
-        &registry,
-        "filename:a.txt",
-        &path_q(&root.join("b.txt")),
-        QueryType::Untag,
-    )
-    .unwrap();
-    assert_eq!(resp.fs_ops, 1);
-    assert!(root.join("a.txt").exists() && !root.join("b.txt").exists());
-    assert!(find(&store, &registry, "itemfile:*").is_empty());
-    assert_eq!(find(&store, &registry, "filename:a.txt").len(), 1);
-}
+    let noconfirm = WriteOptions::noconfirm;
+    let id = id_of("filename:same.txt");
+    let resp = untag("filename:same.txt", "path:", noconfirm()).unwrap();
+    let gone = ["d1/same.txt", "d2/same.txt"];
+    assert!(check(resp, id, "same.txt", gone).is_empty());
 
-#[test]
-fn untag_path_all_same_name_hardlinks_auto_inherits_name() {
-    let (store, registry, _d, root) = setup(&["d1/same.txt"]);
-    std::fs::create_dir_all(root.join("d2")).unwrap();
-    std::fs::hard_link(root.join("d1/same.txt"), root.join("d2/same.txt"))
-        .unwrap();
-    reindex(&store, &registry, &root);
-
-    let resp = run_noconfirm(
-        &store,
-        &registry,
-        "filename:same.txt",
-        "path:",
-        QueryType::Untag,
-    )
-    .unwrap();
-    assert_eq!(resp.fs_ops, 1);
-    assert!(!root.join("d1/same.txt").exists());
-    assert!(!root.join("d2/same.txt").exists());
-    let housed = &find(&store, &registry, "itemfile:*")[0];
-    assert!(user_names_of(housed).is_empty());
-    assert_eq!(housed.raw_repr(), "same.txt");
-    assert!(itemfile_path_of(housed).unwrap().ends_with("same.txt"));
-}
-
-#[test]
-fn untag_path_all_different_name_hardlinks_handles_name_resolution() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    std::fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
-    reindex(&store, &registry, &root);
-
-    // Non-interactive abort leaves files untouched
-    assert!(run_noconfirm(
-        &store,
-        &registry,
-        "filename:a.txt",
-        "path:",
-        QueryType::Untag,
-    )
-    .is_err());
+    assert!(untag("filename:a.txt", "path:", noconfirm()).is_err());
     assert!(root.join("a.txt").exists() && root.join("b.txt").exists());
-
-    // Interactive prompt selects candidate name
+    let id = id_of("filename:a.txt");
     let mut prompt = ItemfileMockPrompt {
         replace_answer: Some(ReplaceChoice {
             label: Label::from("b.txt"),
@@ -327,129 +331,52 @@ fn untag_path_all_different_name_hardlinks_handles_name_resolution() {
         }),
         ..Default::default()
     };
-    let resp = edit_with_prompt(
+    let interactive = WriteOptions::interactive;
+    let resp = ask(
         &store,
         &registry,
         "filename:a.txt",
-        Some("path:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
+        "path:",
+        interactive(),
         &mut prompt,
     )
     .unwrap();
-    assert_eq!(resp.fs_ops, 1);
+    assert!(check(resp, id, "b.txt", ["a.txt", "b.txt"]).is_empty());
     assert_eq!(prompt.replace_asked, 1);
-    assert!(prompt.recorded_summary.unwrap().housed_files == 1);
-    assert!(!root.join("a.txt").exists() && !root.join("b.txt").exists());
-    let housed = &find(&store, &registry, "itemfile:*")[0];
-    assert!(user_names_of(housed).is_empty());
-    assert_eq!(housed.raw_repr(), "b.txt");
-    assert!(itemfile_path_of(housed).unwrap().ends_with("b.txt"));
-}
+    assert_eq!(prompt.recorded_summary.unwrap().housed_files, 1);
 
-#[test]
-fn untag_path_all_different_name_hardlinks_first_and_preset_name() {
-    let (store, registry, _d, root) = setup(&["a.txt", "c.txt"]);
-    std::fs::hard_link(root.join("a.txt"), root.join("b.txt")).unwrap();
-    std::fs::hard_link(root.join("c.txt"), root.join("d.txt")).unwrap();
-    reindex(&store, &registry, &root);
+    let id = id_of("filename:c.txt");
+    let first = noconfirm().on_conflict(ConflictPolicy::First);
+    let resp = untag("filename:c.txt", "path:", first).unwrap();
+    assert!(check(resp, id, "c.txt", ["c.txt", "d.txt"]).is_empty());
 
-    // --on-conflict first picks sorted first filename ("a.txt")
-    run_edit(
-        &store,
-        &registry,
-        "filename:a.txt",
-        "path:",
-        QueryType::Untag,
-        WriteOptions::noconfirm().on_conflict(ConflictPolicy::First),
-    )
-    .unwrap();
-    let housed_a = &find(&store, &registry, "name:a.txt & itemfile:*")[0];
-    assert!(user_names_of(housed_a).is_empty());
-    assert_eq!(housed_a.raw_repr(), "a.txt");
-
-    // Preset user name skips prompt
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:c.txt",
-        "name:keep",
-        QueryType::Tag,
-    )
-    .unwrap();
+    let id = id_of("filename:e.txt");
     let mut prompt = ItemfileMockPrompt::default();
-    edit_with_prompt(
+    let resp = ask(
         &store,
         &registry,
-        "filename:c.txt",
-        Some("path:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
+        "filename:e.txt",
+        "path:",
+        interactive(),
         &mut prompt,
     )
     .unwrap();
+    assert_eq!(check(resp, id, "keep", ["e.txt", "f.txt"]), ["keep"]);
     assert_eq!(prompt.replace_asked, 0);
-    let housed_c = &find(&store, &registry, "name:keep & itemfile:*")[0];
-    assert_eq!(user_names_of(housed_c), vec!["keep"]);
+
+    let id = id_of("filename:target.txt");
+    let resp = untag("filename:link.txt", "path:", noconfirm()).unwrap();
+    check(resp, id, "target.txt", ["t/target.txt", "link.txt"]);
+
+    let id = id_of("filename:real.txt");
+    let real = path_q(&root.join("t/real.txt"));
+    let resp = untag("filename:real.txt", &real, noconfirm()).unwrap();
+    check(resp, id, "real.txt", ["t/real.txt", "real_link.txt"]);
 }
 
 #[test]
-fn untag_path_with_symlink_unlinks_symlink_and_houses_target() {
-    let (store, registry, _d, root) = setup(&["t/target.txt"]);
-    std::os::unix::fs::symlink(
-        root.join("t/target.txt"),
-        root.join("link.txt"),
-    )
-    .unwrap();
-    reindex(&store, &registry, &root);
-
-    let resp = run_noconfirm(
-        &store,
-        &registry,
-        "filename:target.txt",
-        "path:",
-        QueryType::Untag,
-    )
-    .unwrap();
-    assert_eq!(resp.fs_ops, 1);
-    assert!(root.join("link.txt").symlink_metadata().is_err());
-    assert!(!root.join("t/target.txt").exists());
-    assert_eq!(find(&store, &registry, "itemfile:*").len(), 1);
-}
-
-#[test]
-fn untag_path_on_directory_errors_without_changes() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    std::fs::create_dir(root.join("empty_dir")).unwrap();
-    reindex(&store, &registry, &root);
-
-    assert!(run_noconfirm(
-        &store,
-        &registry,
-        &path_q(&root.join("empty_dir")),
-        "path:",
-        QueryType::Untag,
-    )
-    .is_err());
-    assert!(root.join("empty_dir").exists());
-}
-
-#[test]
-fn itemfile_restore_and_attribute_rules() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:a.txt",
-        "memo:hi",
-        QueryType::Tag,
-    )
-    .unwrap();
-    let id = find(&store, &registry, "filename:a.txt")[0].id;
+fn an_itemfile_takes_mtime_but_no_partial_or_managed_location() {
+    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
     run_noconfirm(
         &store,
         &registry,
@@ -458,24 +385,34 @@ fn itemfile_restore_and_attribute_rules() {
         QueryType::Untag,
     )
     .unwrap();
-
-    // Partial location edits & itemfile tag addition are rejected
-    for bad in [
+    let managed = [
+        store.itemfile_dir().join("999/a.txt"),
+        store.db_dir.join("x.txt"),
+        root.join(store.villa_dir_name()).join("x.txt"),
+    ]
+    .map(|p| path_q(&p));
+    let partial = [
         "filename:b.txt",
         "parentdir:/tmp",
         "extension:md",
         "stem:b",
         "itemfile:/tmp/x",
-    ] {
+        "path:rel.txt",
+    ];
+    let managed = managed.iter().map(String::as_str);
+    let on_itemfile = partial.into_iter().chain(managed.clone());
+    for (q, edit) in on_itemfile
+        .map(|e| ("itemfile:*", e))
+        .chain(managed.map(|e| ("filename:b.txt", e)))
+    {
         assert!(
-            run_noconfirm(&store, &registry, "itemfile:*", bad, QueryType::Tag)
-                .is_err(),
-            "{bad}"
+            run_noconfirm(&store, &registry, q, edit, QueryType::Tag).is_err(),
+            "{q} {edit}"
         );
     }
+    assert!(root.join("b.txt").exists());
 
-    // mtime edit works on itemfile
-    let mtime_resp = run_noconfirm(
+    let resp = run_noconfirm(
         &store,
         &registry,
         "itemfile:*",
@@ -483,66 +420,149 @@ fn itemfile_restore_and_attribute_rules() {
         QueryType::Tag,
     )
     .unwrap();
-    assert_eq!(mtime_resp.fs_ops, 1);
+    assert_eq!(resp.fs_ops, 1);
     assert_eq!(find(&store, &registry, "itemfile:* & mtime:2020").len(), 1);
-
-    // Restore via tag path:<fullpath>
-    let restored = root.join("restored/b.md");
-    let restore_resp = run_noconfirm(
-        &store,
-        &registry,
-        "itemfile:*",
-        &path_q(&restored),
-        QueryType::Tag,
-    )
-    .unwrap();
-    assert_eq!(restore_resp.fs_ops, 1);
-    assert!(restored.exists());
-    assert!(find(&store, &registry, "itemfile:*").is_empty());
-
-    let found = find(&store, &registry, &path_q(&restored));
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].id, id);
-    assert_eq!(
-        find(&store, &registry, "filename:b.md & extension:md").len(),
-        1
-    );
-    assert_eq!(find(&store, &registry, "memo:hi").len(), 1);
 }
 
 #[test]
-fn untag_itemfile_deletes_real_file_and_moves_to_removed_files() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
+fn itemfile_restore_updates_auto_name_and_preserves_user_name() {
+    let (store, registry, _d, root) = setup(&["a.txt", "u.txt", "r.txt"]);
     run_noconfirm(
         &store,
         &registry,
-        "filename:a.txt",
-        "memo:keep",
+        "filename:u.txt",
+        "name:custom_name",
         QueryType::Tag,
     )
     .unwrap();
-    let id = find(&store, &registry, "filename:a.txt")[0].id;
     run_noconfirm(
         &store,
         &registry,
-        "filename:a.txt",
+        "filename:a.txt | filename:r.txt",
+        "project:X",
+        QueryType::Tag,
+    )
+    .unwrap();
+    let id_a = find(&store, &registry, "filename:a.txt")[0].id;
+    let id_u = find(&store, &registry, "filename:u.txt")[0].id;
+    let id_r = find(&store, &registry, "filename:r.txt")[0].id;
+
+    run_noconfirm(
+        &store,
+        &registry,
+        "filename:a.txt | filename:u.txt | filename:r.txt",
         "path:",
         QueryType::Untag,
     )
     .unwrap();
-    let if_path = store.itemfile_dir().join(format!("{}/a.txt", id.as_i64()));
-    assert!(if_path.exists());
 
-    let mut prompt = ItemfileMockPrompt::default();
-    let resp = edit_with_prompt(
+    let if_dir = store.itemfile_dir();
+    let slot_a = if_dir.join(id_a.as_i64().to_string());
+    let slot_u = if_dir.join(id_u.as_i64().to_string());
+    assert!(slot_a.join("a.txt").exists());
+    assert!(slot_u.join("u.txt").exists());
+
+    let housed_a = &find(&store, &registry, "name:a.txt")[0];
+    assert_eq!(housed_a.id, id_a);
+    assert!(user_names_of(housed_a).is_empty());
+    assert_eq!(housed_a.raw_repr(), "a.txt");
+
+    let housed_u = &find(&store, &registry, "name:custom_name")[0];
+    assert_eq!(housed_u.id, id_u);
+    assert_eq!(user_names_of(housed_u), vec!["custom_name"]);
+
+    // Restore a.txt as restored/b.md -> name becomes b.md
+    let b_md = root.join("restored/b.md");
+    let resp = run_noconfirm(
         &store,
         &registry,
-        "itemfile:*",
-        Some("itemfile:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
+        "name:a.txt",
+        &path_q(&b_md),
+        QueryType::Tag,
+    )
+    .unwrap();
+    assert_eq!(resp.fs_ops, 1);
+    assert!(!slot_a.exists() && b_md.exists());
+    let restored_a = &find(
+        &store,
+        &registry,
+        "name:b.md & filename:b.md & extension:md & project:X",
+    )[0];
+    assert_eq!(restored_a.id, id_a);
+    assert!(user_names_of(restored_a).is_empty());
+    assert_eq!(restored_a.raw_repr(), "b.md");
+    assert!(find(&store, &registry, "name:a.txt").is_empty());
+
+    // Renaming restored/b.md -> restored/c.md updates name to c.md
+    let c_md = root.join("restored/c.md");
+    run_noconfirm(
+        &store,
+        &registry,
+        &path_q(&b_md),
+        &path_q(&c_md),
+        QueryType::Tag,
+    )
+    .unwrap();
+    assert_eq!(find(&store, &registry, "name:c.md")[0].id, id_a);
+    assert!(find(&store, &registry, "name:b.md").is_empty());
+
+    // Restore u.txt as restored/v.md -> user name custom_name stays
+    let v_md = root.join("restored/v.md");
+    run_noconfirm(
+        &store,
+        &registry,
+        "name:custom_name",
+        &path_q(&v_md),
+        QueryType::Tag,
+    )
+    .unwrap();
+    assert!(!slot_u.exists());
+    let restored_u = &find(&store, &registry, "filename:v.md")[0];
+    assert_eq!(restored_u.id, id_u);
+    assert_eq!(user_names_of(restored_u), vec!["custom_name"]);
+
+    let home = store.db_dir.parent().unwrap();
+    reindex(&store, &registry, home);
+    let housed_path = format!("path:*{}*", id_r.as_i64());
+    assert!(find(&store, &registry, &housed_path).is_empty());
+    assert_eq!(find(&store, &registry, "itemfile:*").len(), 1);
+
+    store.clear_index().unwrap();
+    Indexer::new(&store, &registry).initialize_tables().unwrap();
+    Indexer::new(&store, &registry)
+        .run(&[&root], None, false)
+        .unwrap();
+    let rebuilt_r =
+        &find(&store, &registry, "name:r.txt & itemfile:* & project:X")[0];
+    assert_eq!(rebuilt_r.id, id_r);
+    assert!(user_names_of(rebuilt_r).is_empty());
+    assert_eq!(rebuilt_r.raw_repr(), "r.txt");
+}
+
+#[test]
+fn untag_itemfile_deletes_only_the_matching_files() {
+    let (store, registry, _d, root) =
+        setup(&["a.txt", "if1.txt", "if2.txt", "reg1.txt", "reg2.txt"]);
+    let edit = |q: &str, e: &str, t| {
+        run_noconfirm(&store, &registry, q, e, t).unwrap()
+    };
+    edit("filename:a.txt", "memo:keep", QueryType::Tag);
+    let id = only(&store, &registry, "filename:a.txt").id;
+    edit("filename:a.txt | filename:if*", "path:", QueryType::Untag);
+    let housed = |name: &str| {
+        let item =
+            only(&store, &registry, &format!("itemfile:* & name:{name}"));
+        itemfile_path_of(&item).unwrap()
+    };
+    let [a, if1, if2] = ["a.txt", "if1.txt", "if2.txt"].map(housed);
+
+    let mut prompt = ItemfileMockPrompt::default();
+    let resp = ask(
+        &store,
+        &registry,
+        "name:a.txt",
+        "itemfile:",
+        WriteOptions::interactive(),
         &mut prompt,
     )
     .unwrap();
@@ -550,24 +570,72 @@ fn untag_itemfile_deletes_real_file_and_moves_to_removed_files() {
     let summary = prompt.recorded_summary.unwrap();
     assert_eq!(summary.deleted_files, 1);
     assert!(summary.to_string().contains("files will be deleted"));
-    assert!(!if_path.exists());
-    assert!(!if_path.parent().unwrap().exists());
-    assert!(!root.join("a.txt").exists());
-    assert!(find(&store, &registry, "itemfile:*").is_empty());
-    let rem = find(&store, &registry, "removed_file:true");
-    assert_eq!(rem.len(), 1);
-    assert_eq!(rem[0].id, id);
-    assert_eq!(find(&store, &registry, "memo:keep").len(), 1);
+    assert!(!a.parent().unwrap().exists());
+    for q in ["removed_file:true", "memo:keep"] {
+        assert_eq!(only(&store, &registry, q).id, id, "{q}");
+    }
+
+    let label = format!("itemfile:{}", if1.display());
+    edit("*:*", &label, QueryType::Untag);
+    assert!(!if1.exists() && if2.exists());
+    assert!(root.join("reg1.txt").exists() && root.join("reg2.txt").exists());
+
+    let reg1 = only(&store, &registry, "filename:reg1.txt").id;
+    edit("*:*", &format!("item_id:\"{reg1}\""), QueryType::Untag);
+    assert!(!root.join("reg1.txt").exists());
+    assert!(if2.exists() && root.join("reg2.txt").exists());
+    assert!(find(&store, &registry, "filename:reg1.txt").is_empty());
+
+    edit(
+        "filename:reg2.txt | itemfile:*",
+        "itemfile: path:",
+        QueryType::Untag,
+    );
+    assert!(!if2.exists() && !root.join("reg2.txt").exists());
+    let left = only(&store, &registry, "itemfile:*");
+    assert!(user_names_of(&left).is_empty());
+    assert_eq!(left.raw_repr(), "reg2.txt");
 }
 
 #[test]
-fn untag_item_id_deletes_files_itemfiles_and_empty_dirs() {
-    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
-    std::fs::hard_link(root.join("a.txt"), root.join("a_link.txt")).unwrap();
-    std::fs::create_dir(root.join("empty")).unwrap();
+fn untag_item_id_deletes_files_itemfiles_and_empty_dirs_once_confirmed() {
+    let (store, registry, _d, root) = setup(&["d/a.txt", "b.txt"]);
+    let (parent, empty) = (root.join("d"), root.join("empty"));
+    std::fs::hard_link(parent.join("a.txt"), root.join("a_link.txt")).unwrap();
+    std::fs::create_dir(&empty).unwrap();
     reindex(&store, &registry, &root);
 
-    // House b.txt first
+    let fixed = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+    filetime::set_file_mtime(&parent, fixed).unwrap();
+    let mtime = || std::fs::metadata(&parent).unwrap().modified().unwrap();
+    let before = mtime();
+    let interactive = WriteOptions::interactive;
+    for opts in [
+        interactive().on_confirm(ConfirmMode::Always),
+        interactive().on_conflict(ConflictPolicy::Serial),
+    ] {
+        let mut prompt = ItemfileMockPrompt {
+            answer: false,
+            ..Default::default()
+        };
+        let resp = edit_with_prompt(
+            &store,
+            &registry,
+            "filename:a.txt",
+            Some("item_id:"),
+            QueryType::Untag,
+            None,
+            opts,
+            &mut Vec::new(),
+            &mut prompt,
+        )
+        .unwrap();
+        assert_eq!(resp, EditResponse::default());
+        assert!(prompt.recorded_summary.is_some());
+        assert!(parent.join("a.txt").exists());
+        assert_eq!(mtime(), before);
+    }
+
     run_noconfirm(
         &store,
         &registry,
@@ -576,177 +644,98 @@ fn untag_item_id_deletes_files_itemfiles_and_empty_dirs() {
         QueryType::Untag,
     )
     .unwrap();
-    let b_itemfile =
-        itemfile_path_of(&find(&store, &registry, "itemfile:*")[0]).unwrap();
-
-    // Delete a.txt (both links), b.txt (itemfile), and empty dir
-    let empty_q = path_q(&root.join("empty"));
-    let q = format!("filename:a.txt | itemfile:* | {empty_q}");
+    let housed =
+        itemfile_path_of(&only(&store, &registry, "itemfile:*")).unwrap();
+    let q = format!("filename:a.txt | itemfile:* | {}", path_q(&empty));
     run_noconfirm(&store, &registry, &q, "item_id:", QueryType::Untag).unwrap();
-    assert!(!root.join("a.txt").exists());
+    assert!(!parent.join("a.txt").exists());
     assert!(!root.join("a_link.txt").exists());
-    assert!(!b_itemfile.exists());
-    assert!(!root.join("empty").exists());
+    assert!(!housed.exists() && !empty.exists());
     assert!(find(&store, &registry, &q).is_empty());
 }
 
 #[test]
-fn untag_item_id_on_non_empty_dir_supports_3_choices_and_guards() {
-    let (store, registry, _d, root) = setup(&["d/c.txt", "d/sub/e.txt"]);
+fn untag_item_id_on_a_non_empty_dir_follows_the_answer() {
+    let (store, registry, _d, root) = setup(&[
+        "skip/a.txt",
+        "house/in.txt",
+        "house/sub/x.txt",
+        "delete/c.txt",
+        "delete/sub/e.txt",
+        "outside.txt",
+        "outside_dir/sub.txt",
+    ]);
+    std::fs::hard_link(root.join("skip/a.txt"), root.join("skip/b.txt"))
+        .unwrap();
+    for (target, link) in [
+        ("outside.txt", "house/link_to_outside"),
+        ("outside_dir", "house/link_to_outside_dir"),
+        ("outside.txt", "delete/link_to_outside"),
+        ("outside_dir", "delete/link_to_outside_dir"),
+        ("house/in.txt", "ext_link"),
+    ] {
+        std::os::unix::fs::symlink(root.join(target), root.join(link)).unwrap();
+    }
+    reindex(&store, &registry, &root);
     run_noconfirm(
         &store,
         &registry,
-        "filename:c.txt",
+        "filename:in.txt",
         "memo:x",
         QueryType::Tag,
     )
     .unwrap();
+    let in_id = only(&store, &registry, "filename:in.txt").id;
+    let dir_q = |d: &str| path_q(&root.join(d));
+    let untag = |q: &str, opts: WriteOptions, prompt: &mut _| {
+        ask(&store, &registry, q, "item_id:", opts, prompt)
+    };
+    let interactive = WriteOptions::interactive;
 
-    // Non-interactive aborts
     assert!(run_noconfirm(
         &store,
         &registry,
-        &path_q(&root.join("d")),
+        &dir_q("house"),
         "item_id:",
         QueryType::Untag,
     )
     .is_err());
-    assert!(root.join("d/c.txt").exists());
+    let unindexed = root.join("house/unindexed.txt");
+    std::fs::write(&unindexed, "u").unwrap();
+    let mut delete = answering(NonEmptyDirChoice::DeleteAll);
+    assert!(untag(&dir_q("house"), interactive(), &mut delete).is_err());
+    std::fs::remove_file(&unindexed).unwrap();
+    assert!(root.join("house/in.txt").exists());
 
-    // Unindexed file inside directory aborts even interactively
-    std::fs::write(root.join("d/unindexed.txt"), "u").unwrap();
-    let mut prompt = ItemfileMockPrompt {
-        dir_choice: NonEmptyDirChoice::DeleteAll,
-        ..Default::default()
-    };
-    assert!(edit_with_prompt(
-        &store,
-        &registry,
-        &path_q(&root.join("d")),
-        Some("item_id:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .is_err());
-    std::fs::remove_file(root.join("d/unindexed.txt")).unwrap();
+    let mut house = answering(NonEmptyDirChoice::HouseFilesAndDeleteDir);
+    let skip = interactive().on_conflict(ConflictPolicy::Skip);
+    let resp = untag(&dir_q("skip"), skip, &mut house).unwrap();
+    assert!(resp.has_skipped && root.join("skip/a.txt").exists());
+    assert!(find(&store, &registry, "itemfile:*").is_empty());
 
-    // Choice 2: HouseFilesAndDeleteDir
-    let mut house_prompt = ItemfileMockPrompt {
-        dir_choice: NonEmptyDirChoice::HouseFilesAndDeleteDir,
-        ..Default::default()
-    };
-    edit_with_prompt(
-        &store,
-        &registry,
-        &path_q(&root.join("d")),
-        Some("item_id:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut house_prompt,
-    )
-    .unwrap();
-    assert!(!root.join("d").exists());
-    assert_eq!(find(&store, &registry, "itemfile:*").len(), 2);
-    assert_eq!(find(&store, &registry, "memo:x").len(), 1);
-    assert!(find(&store, &registry, &path_q(&root.join("d"))).is_empty());
-}
+    let mut house = answering(NonEmptyDirChoice::HouseFilesAndDeleteDir);
+    let nested = format!("{} | {}", dir_q("house"), dir_q("house/sub"));
+    untag(&nested, interactive(), &mut house).unwrap();
+    assert_eq!(house.dir_asked, 1);
+    assert!(!root.join("house").exists());
+    assert!(find(&store, &registry, &nested).is_empty());
+    let housed = find(&store, &registry, "itemfile:*");
+    assert_eq!(housed.len(), 2);
+    assert!(housed.iter().all(|i| itemfile_path_of(i).unwrap().exists()));
+    assert_eq!(only(&store, &registry, "itemfile:* & memo:x").id, in_id);
 
-#[test]
-fn untag_item_id_on_non_empty_dir_delete_all_deletes_everything() {
-    let (store, registry, _d, root) = setup(&["d/c.txt", "d/sub/e.txt"]);
-    let mut prompt = ItemfileMockPrompt {
-        dir_choice: NonEmptyDirChoice::DeleteAll,
-        ..Default::default()
-    };
-    edit_with_prompt(
-        &store,
-        &registry,
-        &path_q(&root.join("d")),
-        Some("item_id:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert!(!root.join("d").exists());
-    assert!(find(
-        &store,
-        &registry,
-        "itemfile:* | filename:c.txt | filename:e.txt"
-    )
-    .is_empty());
-}
+    untag(&dir_q("delete"), interactive(), &mut delete).unwrap();
+    assert!(!root.join("delete").exists());
+    let deleted = "filename:c.txt | filename:e.txt | name:c.txt | name:e.txt";
+    assert!(find(&store, &registry, deleted).is_empty());
 
-#[test]
-fn index_excludes_itemfile_dir_and_clear_rebuild_preserves_item_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
-    let ttfm_home = base.join(".ttfm");
-    let files = base.join("files");
-    std::fs::create_dir_all(&files).unwrap();
-    std::fs::write(files.join("a.txt"), "hello").unwrap();
-
-    let registry = TagRegistry::with_standard();
-    let store = Store::open(ttfm_home.join("db")).unwrap();
-    Indexer::new(&store, &registry).initialize_tables().unwrap();
-    Indexer::new(&store, &registry)
-        .run(&[&files], None, false)
-        .unwrap();
-
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:a.txt",
-        "project:X",
-        QueryType::Tag,
-    )
-    .unwrap();
-    let orig_id = find(&store, &registry, "filename:a.txt")[0].id;
-
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:a.txt",
-        "path:",
-        QueryType::Untag,
-    )
-    .unwrap();
-    let if_path = store
-        .itemfile_dir()
-        .join(format!("{}/a.txt", orig_id.as_i64()));
-    assert!(if_path.exists());
-
-    // Indexing home directly does not double-index itemfile/ as normal path
-    Indexer::new(&store, &registry)
-        .run(&[&ttfm_home], None, false)
-        .unwrap();
-    assert!(
-        find(&store, &registry, &format!("path:*{}*", orig_id.as_i64()))
-            .is_empty()
-    );
-    assert_eq!(find(&store, &registry, "itemfile:*").len(), 1);
-
-    // Clear keeps itemfile, and reindex restores exact same item_id & user_tags
-    store.clear_index().unwrap();
-    assert!(if_path.exists());
-    Indexer::new(&store, &registry).initialize_tables().unwrap();
-    Indexer::new(&store, &registry)
-        .run(&[&files], None, false)
-        .unwrap();
-
-    let rebuilt = find(&store, &registry, "itemfile:*");
-    assert_eq!(rebuilt.len(), 1);
-    assert_eq!(rebuilt[0].id, orig_id);
-    assert_eq!(find(&store, &registry, "project:X").len(), 1);
-    assert!(user_names_of(&rebuilt[0]).is_empty());
-    assert_eq!(rebuilt[0].raw_repr(), "a.txt");
+    for (file, name) in [
+        ("outside.txt", "outside.txt"),
+        ("outside_dir/sub.txt", "sub.txt"),
+    ] {
+        assert!(root.join(file).exists(), "{file}");
+        only(&store, &registry, &format!("filename:{name}"));
+    }
 }
 
 #[test]
@@ -1003,269 +992,6 @@ fn replace_with_itemfile_transitions_and_guards() {
 }
 
 #[test]
-fn untag_specific_itemfile_or_item_id_label_only_deletes_matching_item() {
-    let (store, registry, _d, root) =
-        setup(&["if1.txt", "if2.txt", "reg1.txt", "reg2.txt"]);
-    run_noconfirm(&store, &registry, "filename:if*", "path:", QueryType::Untag)
-        .unwrap();
-
-    let if1_item = find(&store, &registry, "name:if1.txt")[0].clone();
-    let if1_path = itemfile_path_of(&if1_item).unwrap();
-    let if2_path =
-        itemfile_path_of(&find(&store, &registry, "name:if2.txt")[0]).unwrap();
-    let reg1_id = find(&store, &registry, "filename:reg1.txt")[0].id;
-
-    // C-1: untag '*:*' itemfile:<if1_path> only deletes if1
-    let if1_q = format!("itemfile:{}", if1_path.to_string_lossy());
-    run_noconfirm(&store, &registry, "*:*", &if1_q, QueryType::Untag).unwrap();
-    assert!(!if1_path.exists());
-    assert!(if2_path.exists());
-    assert!(root.join("reg1.txt").exists());
-    assert!(root.join("reg2.txt").exists());
-
-    // C-1: untag '*:*' item_id:"File(n)" only deletes reg1 (both FS and DB)
-    let reg1_q = format!("item_id:\"{}\"", reg1_id);
-    run_noconfirm(&store, &registry, "*:*", &reg1_q, QueryType::Untag).unwrap();
-    assert!(!root.join("reg1.txt").exists());
-    assert!(find(&store, &registry, "filename:reg1.txt").is_empty());
-    assert!(if2_path.exists());
-    assert!(root.join("reg2.txt").exists());
-    assert_eq!(find(&store, &registry, "filename:reg2.txt").len(), 1);
-}
-
-#[cfg(unix)]
-#[test]
-fn untag_real_path_when_only_symlink_remains_houses_instead_of_deleting() {
-    let (store, registry, _d, root) = setup(&["target.txt"]);
-    std::os::unix::fs::symlink(root.join("target.txt"), root.join("link.txt"))
-        .unwrap();
-    reindex(&store, &registry, &root);
-
-    let orig_id = find(&store, &registry, "filename:target.txt")[0].id;
-    let resp = run_noconfirm(
-        &store,
-        &registry,
-        "filename:target.txt",
-        &path_q(&root.join("target.txt")),
-        QueryType::Untag,
-    )
-    .unwrap();
-    assert_eq!(resp.fs_ops, 1);
-    assert!(!root.join("target.txt").exists());
-    assert!(root.join("link.txt").symlink_metadata().is_err());
-
-    let housed = find(&store, &registry, "itemfile:*");
-    assert_eq!(housed.len(), 1);
-    assert_eq!(housed[0].id, orig_id);
-    assert!(itemfile_path_of(&housed[0]).unwrap().exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn untag_item_id_non_empty_dir_protects_outside_links_and_external_symlinks() {
-    // Part (a): DeleteAll removes links inside dir without touching outside targets
-    {
-        let (store, registry, _d, root) =
-            setup(&["d/in.txt", "outside.txt", "outside_dir/sub.txt"]);
-        std::os::unix::fs::symlink(
-            root.join("outside.txt"),
-            root.join("d/link_to_outside"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            root.join("outside_dir"),
-            root.join("d/link_to_outside_dir"),
-        )
-        .unwrap();
-        reindex(&store, &registry, &root);
-
-        let mut prompt = ItemfileMockPrompt {
-            dir_choice: NonEmptyDirChoice::DeleteAll,
-            ..Default::default()
-        };
-        edit_with_prompt(
-            &store,
-            &registry,
-            &path_q(&root.join("d")),
-            Some("item_id:"),
-            QueryType::Untag,
-            None,
-            WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-            &mut Vec::new(),
-            &mut prompt,
-        )
-        .unwrap();
-
-        assert!(!root.join("d").exists());
-        assert!(root.join("outside.txt").exists());
-        assert!(root.join("outside_dir/sub.txt").exists());
-        assert_eq!(find(&store, &registry, "filename:outside.txt").len(), 1);
-        assert_eq!(find(&store, &registry, "filename:sub.txt").len(), 1);
-    }
-
-    // Part (b): HouseFilesAndDeleteDir houses file with external symlink
-    {
-        let (store, registry, _d, root) =
-            setup(&["d/in.txt", "outside.txt", "outside_dir/sub.txt"]);
-        std::os::unix::fs::symlink(
-            root.join("outside.txt"),
-            root.join("d/link_to_outside"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            root.join("outside_dir"),
-            root.join("d/link_to_outside_dir"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(
-            root.join("d/in.txt"),
-            root.join("ext_link"),
-        )
-        .unwrap();
-        reindex(&store, &registry, &root);
-
-        let in_id = find(&store, &registry, "filename:in.txt")[0].id;
-        let mut prompt = ItemfileMockPrompt {
-            dir_choice: NonEmptyDirChoice::HouseFilesAndDeleteDir,
-            ..Default::default()
-        };
-        edit_with_prompt(
-            &store,
-            &registry,
-            &path_q(&root.join("d")),
-            Some("item_id:"),
-            QueryType::Untag,
-            None,
-            WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-            &mut Vec::new(),
-            &mut prompt,
-        )
-        .unwrap();
-
-        assert!(!root.join("d").exists());
-        assert!(root.join("outside.txt").exists());
-        assert!(root.join("outside_dir/sub.txt").exists());
-        assert_eq!(find(&store, &registry, "filename:outside.txt").len(), 1);
-        assert_eq!(find(&store, &registry, "filename:sub.txt").len(), 1);
-
-        let housed = find(&store, &registry, "itemfile:*");
-        assert_eq!(housed.len(), 1);
-        assert_eq!(housed[0].id, in_id);
-        assert!(itemfile_path_of(&housed[0]).unwrap().exists());
-    }
-}
-
-#[test]
-fn untag_item_id_on_nested_dirs_asks_once_and_houses_cleanly() {
-    let (store, registry, _d, root) = setup(&["d/sub/a.txt"]);
-    let mut prompt = ItemfileMockPrompt {
-        dir_choice: NonEmptyDirChoice::HouseFilesAndDeleteDir,
-        ..Default::default()
-    };
-    edit_with_prompt(
-        &store,
-        &registry,
-        "is_dir:true",
-        Some("item_id:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-
-    assert_eq!(prompt.dir_asked, 1);
-    assert!(!root.join("d").exists());
-    assert_eq!(find(&store, &registry, "itemfile:*").len(), 1);
-}
-
-#[test]
-fn untag_combined_itemfile_and_path_processes_regular_files_too() {
-    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:b.txt",
-        "path:",
-        QueryType::Untag,
-    )
-    .unwrap();
-    let b_if =
-        itemfile_path_of(&find(&store, &registry, "name:b.txt")[0]).unwrap();
-    assert!(b_if.exists());
-
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:a.txt | itemfile:*",
-        "itemfile: path:",
-        QueryType::Untag,
-    )
-    .unwrap();
-    assert!(!b_if.exists());
-    assert!(!root.join("a.txt").exists());
-    let housed = find(&store, &registry, "itemfile:*");
-    assert_eq!(housed.len(), 1);
-    assert!(user_names_of(&housed[0]).is_empty());
-    assert_eq!(housed[0].raw_repr(), "a.txt");
-}
-
-#[test]
-fn tag_path_rejects_relative_itemfile_restore_and_managed_directories() {
-    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:a.txt",
-        "path:",
-        QueryType::Untag,
-    )
-    .unwrap();
-
-    // H-3: relative path on itemfile restore is rejected
-    assert!(run_noconfirm(
-        &store,
-        &registry,
-        "itemfile:*",
-        "path:rel.txt",
-        QueryType::Tag,
-    )
-    .is_err());
-
-    // H-9: managed directories are rejected for both restore and regular move
-    let bad_if = store.itemfile_dir().join("999/a.txt");
-    let bad_db = store.db_dir.join("x.txt");
-    let bad_villa = root.join(store.villa_dir_name()).join("x.txt");
-    for dest in [&bad_if, &bad_db, &bad_villa] {
-        assert!(
-            run_noconfirm(
-                &store,
-                &registry,
-                "itemfile:*",
-                &path_q(dest),
-                QueryType::Tag,
-            )
-            .is_err(),
-            "{dest:?}"
-        );
-        assert!(
-            run_noconfirm(
-                &store,
-                &registry,
-                "filename:b.txt",
-                &path_q(dest),
-                QueryType::Tag,
-            )
-            .is_err(),
-            "{dest:?}"
-        );
-    }
-    assert!(root.join("b.txt").exists());
-    assert_eq!(find(&store, &registry, "itemfile:*").len(), 1);
-}
-
-#[test]
 fn itemfile_collision_is_rejected_on_housing_and_skipped_on_index() {
     // 1. Housing refuses to overwrite an existing destination slot dir
     let (store, registry, _d, root) = setup(&["a.txt"]);
@@ -1307,37 +1033,9 @@ fn itemfile_collision_is_rejected_on_housing_and_skipped_on_index() {
 }
 
 #[test]
-fn house_files_and_delete_dir_keeps_dir_when_child_is_skipped() {
-    let (store, registry, _d, root) = setup(&["d/a.txt"]);
-    std::fs::hard_link(root.join("d/a.txt"), root.join("d/b.txt")).unwrap();
-    reindex(&store, &registry, &root);
+fn a_custom_villa_is_left_out_of_the_scan_and_kept_while_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
 
-    let mut prompt = ItemfileMockPrompt {
-        dir_choice: NonEmptyDirChoice::HouseFilesAndDeleteDir,
-        ..Default::default()
-    };
-    let resp = edit_with_prompt(
-        &store,
-        &registry,
-        &path_q(&root.join("d")),
-        Some("item_id:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive()
-            .on_confirm(ConfirmMode::Always)
-            .on_conflict(ConflictPolicy::Skip),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert!(resp.has_skipped);
-    assert!(root.join("d").exists());
-    assert!(root.join("d/a.txt").exists());
-    assert!(find(&store, &registry, "itemfile:*").is_empty());
-}
-
-#[test]
-fn custom_villa_is_excluded_from_scan_and_unnamed_itemfile_displays_path() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let ttfm_home = base.join(".ttfm");
@@ -1408,208 +1106,74 @@ fn custom_villa_is_excluded_from_scan_and_unnamed_itemfile_displays_path() {
     .unwrap();
     let line = String::from_utf8(out).unwrap();
     assert_eq!(line.trim(), "a.txt");
-}
-
-#[test]
-fn test_move_directory_containing_registered_villa_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
-    let ttfm_home = base.join(".ttfm");
-    let files = base.join("files");
-    let src_dir = files.join("parent");
-    std::fs::create_dir_all(&src_dir).unwrap();
-    std::fs::write(src_dir.join("note.txt"), "hello").unwrap();
-
-    let registry = TagRegistry::with_standard();
-    let store = Store::open(ttfm_home.join("db")).unwrap();
-    let villa = src_dir.join(store.villa_dir_name());
-    let db_hash = store.db_created_hash().unwrap();
-    std::fs::create_dir_all(villa.join(&db_hash).join("itemfile")).unwrap();
-    Indexer::new(&store, &registry).initialize_tables().unwrap();
-    ttfm::config::Config::register_villa_path(&store.config_path(), &villa)
-        .unwrap();
-    Indexer::new(&store, &registry)
-        .run(&[&files], None, false)
-        .unwrap();
-
-    let dest_dir = files.join("moved_parent");
-    let res = run_noconfirm(
-        &store,
-        &registry,
-        &path_q(&src_dir),
-        &format!("path:{}", dest_dir.display()),
-        QueryType::Tag,
-    );
-    assert!(res.is_err());
-    assert!(src_dir.exists());
-    assert!(villa.exists());
-    assert!(!dest_dir.exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn test_index_skips_unreadable_villa_and_keeps_its_itemfiles() {
-    use std::os::unix::fs::PermissionsExt;
 
     if unsafe { libc::geteuid() == 0 } {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
-    let ttfm_home = base.join(".ttfm");
-    let villa = base.join("custom_villa");
-    ttfm::config::Config::register_villa_path(
-        &ttfm_home.join("ttfm.toml"),
-        &villa,
-    )
-    .unwrap();
-
-    let files = base.join("files");
-    std::fs::create_dir_all(&files).unwrap();
-    std::fs::write(files.join("a.txt"), "hello").unwrap();
-
-    let registry = TagRegistry::with_standard();
-    let store = Store::open(ttfm_home.join("db")).unwrap();
-    let db_hash = store.db_created_hash().unwrap();
-    let villa_if = villa.join(&db_hash).join("itemfile");
-    std::fs::create_dir_all(&villa_if).unwrap();
-    Indexer::new(&store, &registry).initialize_tables().unwrap();
-    Indexer::new(&store, &registry)
-        .run(&[&files], None, false)
-        .unwrap();
-
-    let orig_id = find(&store, &registry, "filename:a.txt")[0].id;
-    let slot = villa_if.join(orig_id.as_i64().to_string());
-    std::fs::create_dir_all(&slot).unwrap();
-    let itemfile_path = slot.join("a.txt");
-    std::fs::rename(files.join("a.txt"), &itemfile_path).unwrap();
-    Indexer::new(&store, &registry)
-        .run(&[&files], None, false)
-        .unwrap();
-    assert_eq!(find(&store, &registry, "itemfile:*").len(), 1);
-
-    std::fs::set_permissions(&villa_if, std::fs::Permissions::from_mode(0o000))
-        .unwrap();
+    let villa_if = custom_villa.join(&db_hash).join("itemfile");
+    let set_mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&villa_if, mode).unwrap();
+    };
+    set_mode(0o000);
     let res = Indexer::new(&store, &registry).run(&[&files], None, false);
-    std::fs::set_permissions(&villa_if, std::fs::Permissions::from_mode(0o755))
-        .unwrap();
-
+    set_mode(0o755);
     assert!(res.is_ok());
     assert_eq!(find(&store, &registry, "itemfile:*").len(), 1);
 }
 
-#[cfg(unix)]
 #[test]
-fn test_cancel_untag_item_id_does_not_modify_parent_dir_mtime() {
-    let (store, registry, _d, root) = setup(&["d/a.txt"]);
-    let parent = root.join("d");
-    let fixed = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-    filetime::set_file_mtime(&parent, fixed).unwrap();
-    let before = std::fs::metadata(&parent).unwrap().modified().unwrap();
-
-    let mut prompt = ItemfileMockPrompt {
-        answer: false,
-        ..Default::default()
-    };
-    let resp = edit_with_prompt(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some("item_id:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!(resp, EditResponse::default());
-    let after = std::fs::metadata(&parent).unwrap().modified().unwrap();
-    assert_eq!(after, before);
-    assert!(parent.join("a.txt").exists());
-}
-
-#[test]
-fn test_policy_flags_do_not_bypass_final_confirmation_on_delete() {
-    let (store, registry, _d, root) = setup(&["a.txt"]);
-    let mut prompt = ItemfileMockPrompt {
-        answer: false,
-        ..Default::default()
-    };
-    let resp = edit_with_prompt(
-        &store,
-        &registry,
-        "filename:a.txt",
-        Some("item_id:"),
-        QueryType::Untag,
-        None,
-        WriteOptions::interactive().on_conflict(ConflictPolicy::Serial),
-        &mut Vec::new(),
-        &mut prompt,
-    )
-    .unwrap();
-    assert_eq!(resp, EditResponse::default());
-    assert!(prompt.recorded_summary.is_some());
-    assert!(root.join("a.txt").exists());
-}
-
-#[test]
-fn test_stale_generation_villa_is_isolated_from_current_db() {
+fn only_villas_of_this_database_are_managed() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
-    let ttfm_home = base.join(".ttfm");
     let files = base.join("files");
-    std::fs::create_dir_all(&files).unwrap();
-    std::fs::write(files.join("live.txt"), "live").unwrap();
-
+    let write = |path: PathBuf| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "content").unwrap();
+    };
     let registry = TagRegistry::with_standard();
-    let store = Store::open(ttfm_home.join("db")).unwrap();
-    Indexer::new(&store, &registry).initialize_tables().unwrap();
-
-    let villa = base.join(store.villa_dir_name());
-    let stale_if = villa.join("db_00000001/itemfile");
-    std::fs::create_dir_all(&stale_if).unwrap();
+    let store = Store::open(base.join(".ttfm/db")).unwrap();
+    let villa_name = store.villa_dir_name();
+    let src_dir = files.join("parent");
+    let villa = src_dir.join(&villa_name);
+    let stale_villa = base.join(&villa_name);
     let stale_id = ttfm::types::Origin::File.block_lo();
-    let stale_slot = stale_if.join(stale_id.to_string());
-    std::fs::create_dir_all(&stale_slot).unwrap();
-    std::fs::write(stale_slot.join("old.txt"), "old").unwrap();
-    ttfm::config::Config::register_villa_path(&store.config_path(), &villa)
-        .unwrap();
-
-    Indexer::new(&store, &registry)
-        .run(&[&files], None, false)
-        .unwrap();
-
-    assert!(find(&store, &registry, "itemfile:*").is_empty());
-    assert_eq!(find(&store, &registry, "filename:live.txt").len(), 1);
-}
-
-#[test]
-fn test_other_home_villa_is_not_excluded_from_normal_scan() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
-    let ttfm_home = base.join(".ttfm");
-    let files = base.join("files");
-    let other_villa_dir =
-        files.join(".ttfm_villa_deadbeef/db_abcdef01/itemfile");
-    std::fs::create_dir_all(other_villa_dir.join("123")).unwrap();
-    std::fs::write(other_villa_dir.join("123/other.txt"), "other").unwrap();
-
-    let registry = TagRegistry::with_standard();
-    let store = Store::open(ttfm_home.join("db")).unwrap();
-    let my_villa_dir = files
-        .join(store.villa_dir_name())
-        .join("db_11111111/itemfile");
-    std::fs::create_dir_all(my_villa_dir.join("456")).unwrap();
-    std::fs::write(my_villa_dir.join("456/mine.txt"), "mine").unwrap();
-
+    let db_hash = store.db_created_hash().unwrap();
+    for path in [
+        files.join("live.txt"),
+        files.join(".ttfm_villa_deadbeef/db_abcdef01/itemfile/123/other.txt"),
+        files
+            .join(&villa_name)
+            .join("db_11111111/itemfile/456/mine.txt"),
+        src_dir.join("note.txt"),
+        stale_villa.join(format!("db_00000001/itemfile/{stale_id}/old.txt")),
+    ] {
+        write(path);
+    }
+    std::fs::create_dir_all(villa.join(&db_hash).join("itemfile")).unwrap();
+    for villa in [&villa, &stale_villa] {
+        ttfm::config::Config::register_villa_path(&store.config_path(), villa)
+            .unwrap();
+    }
     Indexer::new(&store, &registry).initialize_tables().unwrap();
-    Indexer::new(&store, &registry)
-        .run(&[&files], None, false)
-        .unwrap();
+    reindex(&store, &registry, &files);
 
-    assert_eq!(find(&store, &registry, "filename:other.txt").len(), 1);
-    assert!(find(&store, &registry, "filename:mine.txt").is_empty());
+    only(&store, &registry, "filename:live.txt");
+    only(&store, &registry, "filename:other.txt");
+    assert!(
+        find(&store, &registry, "itemfile:* | filename:mine.txt").is_empty()
+    );
+
+    let dest = files.join("moved_parent");
+    assert!(run_noconfirm(
+        &store,
+        &registry,
+        &path_q(&src_dir),
+        &path_q(&dest),
+        QueryType::Tag,
+    )
+    .is_err());
+    assert!(src_dir.exists() && villa.exists() && !dest.exists());
 }
 
 #[test]
@@ -1665,100 +1229,4 @@ fn test_cli_clear_all_generation_and_wildcard() -> anyhow::Result<()> {
     assert!(!another_old.exists());
     assert!(villa.exists());
     Ok(())
-}
-
-#[test]
-fn itemfile_restore_updates_auto_name_and_preserves_user_name() {
-    let (store, registry, _d, root) = setup(&["a.txt", "u.txt", "r.txt"]);
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:u.txt",
-        "name:custom_name",
-        QueryType::Tag,
-    )
-    .unwrap();
-    let id_a = find(&store, &registry, "filename:a.txt")[0].id;
-    let id_u = find(&store, &registry, "filename:u.txt")[0].id;
-    let id_r = find(&store, &registry, "filename:r.txt")[0].id;
-
-    run_noconfirm(
-        &store,
-        &registry,
-        "filename:a.txt | filename:u.txt | filename:r.txt",
-        "path:",
-        QueryType::Untag,
-    )
-    .unwrap();
-
-    let if_dir = store.itemfile_dir();
-    let slot_a = if_dir.join(id_a.as_i64().to_string());
-    let slot_u = if_dir.join(id_u.as_i64().to_string());
-    assert!(slot_a.join("a.txt").exists());
-    assert!(slot_u.join("u.txt").exists());
-
-    let housed_a = &find(&store, &registry, "name:a.txt")[0];
-    assert_eq!(housed_a.id, id_a);
-    assert!(user_names_of(housed_a).is_empty());
-    assert_eq!(housed_a.raw_repr(), "a.txt");
-
-    let housed_u = &find(&store, &registry, "name:custom_name")[0];
-    assert_eq!(housed_u.id, id_u);
-    assert_eq!(user_names_of(housed_u), vec!["custom_name"]);
-
-    // Restore a.txt as restored/b.md -> name becomes b.md
-    let b_md = root.join("restored/b.md");
-    run_noconfirm(
-        &store,
-        &registry,
-        "name:a.txt",
-        &path_q(&b_md),
-        QueryType::Tag,
-    )
-    .unwrap();
-    assert!(!slot_a.exists());
-    let restored_a = &find(&store, &registry, "name:b.md")[0];
-    assert_eq!(restored_a.id, id_a);
-    assert!(user_names_of(restored_a).is_empty());
-    assert_eq!(restored_a.raw_repr(), "b.md");
-    assert!(find(&store, &registry, "name:a.txt").is_empty());
-
-    // Renaming restored/b.md -> restored/c.md updates name to c.md
-    let c_md = root.join("restored/c.md");
-    run_noconfirm(
-        &store,
-        &registry,
-        &path_q(&b_md),
-        &path_q(&c_md),
-        QueryType::Tag,
-    )
-    .unwrap();
-    assert_eq!(find(&store, &registry, "name:c.md")[0].id, id_a);
-    assert!(find(&store, &registry, "name:b.md").is_empty());
-
-    // Restore u.txt as restored/v.md -> user name custom_name stays
-    let v_md = root.join("restored/v.md");
-    run_noconfirm(
-        &store,
-        &registry,
-        "name:custom_name",
-        &path_q(&v_md),
-        QueryType::Tag,
-    )
-    .unwrap();
-    assert!(!slot_u.exists());
-    let restored_u = &find(&store, &registry, "filename:v.md")[0];
-    assert_eq!(restored_u.id, id_u);
-    assert_eq!(user_names_of(restored_u), vec!["custom_name"]);
-
-    // Clear and re-index preserves r.txt's Origin::File name from <id>/r.txt
-    store.clear_index().unwrap();
-    Indexer::new(&store, &registry).initialize_tables().unwrap();
-    Indexer::new(&store, &registry)
-        .run(&[&root], None, false)
-        .unwrap();
-    let rebuilt_r = &find(&store, &registry, "name:r.txt")[0];
-    assert_eq!(rebuilt_r.id, id_r);
-    assert!(user_names_of(rebuilt_r).is_empty());
-    assert_eq!(rebuilt_r.raw_repr(), "r.txt");
 }

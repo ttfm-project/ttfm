@@ -44,7 +44,10 @@ fn setup_wide_fixture() -> (Store, TagRegistry, TempDir) {
     let base = dir.path().canonicalize().unwrap();
     let root = base.join("files");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("test_sample.txt"), "hello world").unwrap();
+    for i in 0..21 {
+        std::fs::write(root.join(format!("sample{i:02}.txt")), "hello")
+            .unwrap();
+    }
 
     let db_dir = base.join("db");
     let registry = TagRegistry::with_standard();
@@ -125,81 +128,66 @@ fn test_search_wide_option_prints_all_columns_without_truncation() {
 }
 
 #[test]
-fn test_interactive_horizontal_paging_next_and_prev_columns() {
+fn test_interactive_column_scroll_redraws_the_shown_page_without_searching() {
     let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("COLUMNS", "60");
     let _env_guard = EnvVarGuard("COLUMNS");
     let (store, registry, _dir) = setup_wide_fixture();
     let mut state = State::new();
-    let config = Config::default();
-    let write_opts = WriteOptions::default();
-    let mut last_path = String::new();
+    let mut shown = |line: &str| {
+        let cmd = parse_command(line, state.last_query().is_some()).unwrap();
+        let mut out = Vec::new();
+        dispatch_command(
+            cmd,
+            &mut state,
+            &store,
+            &registry,
+            &Config::default(),
+            WriteOptions::default(),
+            &mut String::new(),
+            &mut std::io::Cursor::new(b""),
+            &mut out,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let text = console::strip_ansi_codes(&out).to_string();
+        let ids: Vec<String> = text
+            .lines()
+            .filter(|l| l.starts_with("File("))
+            .map(|l| l.split_whitespace().next().unwrap().to_string())
+            .collect();
+        (text, ids)
+    };
+    let is_scrolled = |text: &str| {
+        text.lines().any(|l| {
+            l.strip_prefix("item_id")
+                .is_some_and(|rest| rest.trim_start().starts_with("..."))
+        })
+    };
 
-    let cmd_s = parse_command("s extension:txt", false).unwrap();
-    let mut out1 = Vec::new();
-    let mut err1 = Vec::new();
-    dispatch_command(
-        cmd_s,
-        &mut state,
-        &store,
-        &registry,
-        &config,
-        write_opts.clone(),
-        &mut last_path,
-        &mut std::io::Cursor::new(b""),
-        &mut out1,
-        &mut err1,
-    )
-    .unwrap();
+    let (text, first_page) = shown("s extension:txt");
+    assert!(text.contains("...") && !is_scrolled(&text), "{text}");
+    assert_eq!(first_page.len(), 20);
 
-    let clean1 = console::strip_ansi_codes(&String::from_utf8(out1).unwrap())
-        .to_string();
-    assert!(clean1.contains("item_id"));
-    assert!(clean1.contains("..."));
+    let (_, second_page) = shown("n");
+    assert_eq!(second_page.len(), 1);
+    assert!(!first_page.contains(&second_page[0]));
+    for (key, scrolled) in [(">", true), ("<", false)] {
+        let (text, ids) = shown(key);
+        assert_eq!(is_scrolled(&text), scrolled, "{key}: {text}");
+        assert_eq!(ids, second_page, "{key}");
+    }
 
-    let cmd_next_col = parse_command(">", true).unwrap();
-    let mut out2 = Vec::new();
-    let mut err2 = Vec::new();
-    dispatch_command(
-        cmd_next_col,
-        &mut state,
-        &store,
-        &registry,
-        &config,
-        write_opts.clone(),
-        &mut last_path,
-        &mut std::io::Cursor::new(b""),
-        &mut out2,
-        &mut err2,
-    )
-    .unwrap();
-
-    let clean2 = console::strip_ansi_codes(&String::from_utf8(out2).unwrap())
-        .to_string();
-    assert!(clean2.contains("item_id"));
-    assert!(clean2.contains("item_id  ..."));
-
-    let cmd_prev_col = parse_command("<", true).unwrap();
-    let mut out3 = Vec::new();
-    let mut err3 = Vec::new();
-    dispatch_command(
-        cmd_prev_col,
-        &mut state,
-        &store,
-        &registry,
-        &config,
-        write_opts,
-        &mut last_path,
-        &mut std::io::Cursor::new(b""),
-        &mut out3,
-        &mut err3,
-    )
-    .unwrap();
-
-    let clean3 = console::strip_ansi_codes(&String::from_utf8(out3).unwrap())
-        .to_string();
-    assert!(clean3.contains("item_id"));
-    assert!(!clean3.contains("item_id  ..."));
+    let (text, _) = shown("s extension:txt");
+    assert!(text.contains("Searching..."), "{text}");
+    std::fs::remove_dir_all(&store.db_dir).unwrap();
+    for (key, scrolled) in [(">", true), ("<", false)] {
+        let (text, ids) = shown(key);
+        assert_eq!(is_scrolled(&text), scrolled, "{key}: {text}");
+        assert!(!text.contains("Searching..."), "{key}: {text}");
+        assert_eq!(ids, first_page, "{key}");
+    }
 }
 
 #[test]

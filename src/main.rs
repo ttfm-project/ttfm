@@ -26,7 +26,7 @@ use ttfm::cli::format::{
 use ttfm::cli::progress::MultiStageProgressView;
 use ttfm::config::Config;
 use ttfm::db::Store;
-use ttfm::edit::{edit, replace, QueryType};
+use ttfm::edit::{decal, edit, replace, QueryType};
 use ttfm::safe_println;
 use ttfm::tag::TagRegistry;
 
@@ -256,8 +256,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
                 let enabled = !cli.quiet && std::io::stderr().is_terminal();
                 let view = MultiStageProgressView::for_stderr(enabled);
-                let count = ttfm::indexing::Indexer::new(&store, &registry)
-                    .run(paths, Some(&|p| view.handle_progress(p)), *dry_run)?;
+                let summary = ttfm::indexing::Indexer::new(&store, &registry)
+                    .run_with_summary(
+                    paths,
+                    Some(&|p| view.handle_progress(p)),
+                    *dry_run,
+                )?;
 
                 if *dry_run {
                     view.finish_dry_run();
@@ -265,7 +269,22 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     view.finish();
                 }
 
-                safe_println!("Done! Successfully indexed {} files.", count);
+                safe_println!(
+                    "Done! Successfully indexed {} files.",
+                    summary.indexed
+                );
+                if summary.inherited_by_path > 0 {
+                    safe_println!(
+                        "Notice: {} item(s) inherited by matching path.",
+                        summary.inherited_by_path
+                    );
+                }
+                if summary.removed_tagged > 0 {
+                    safe_println!(
+                        "Notice: {} tagged item(s) moved to removed_files.",
+                        summary.removed_tagged
+                    );
+                }
             }
             Commands::Search {
                 query,
@@ -291,9 +310,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     seed: *seed,
                     ..Default::default()
                 };
-                let mut stdout = std::io::stdout();
+                let mut stderr = std::io::stderr();
                 let mut sink = ColorWarningSink {
-                    writer: &mut stdout,
+                    writer: &mut stderr,
                 };
                 if *short {
                     let response = ttfm::search::search_short(
@@ -337,7 +356,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     Some(edit_query.as_str())
                 };
-                let mut stdout = std::io::stdout();
+                let mut stderr = std::io::stderr();
                 let resp = edit(
                     &store,
                     &registry,
@@ -347,7 +366,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     None,
                     write_opts,
                     &mut ColorWarningSink {
-                        writer: &mut stdout,
+                        writer: &mut stderr,
                     },
                 )?;
                 safe_println!("{}", format_tag_result(&resp));
@@ -357,7 +376,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tag_query,
                 condition,
             } => {
-                let mut stdout = std::io::stdout();
+                let mut stderr = std::io::stderr();
                 let resp = edit(
                     &store,
                     &registry,
@@ -367,13 +386,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     condition.as_deref(),
                     write_opts,
                     &mut ColorWarningSink {
-                        writer: &mut stdout,
+                        writer: &mut stderr,
                     },
                 )?;
                 safe_println!("{}", format_untag_result(&resp));
             }
             Commands::Replace { old, new_tag } => {
-                let mut stdout = std::io::stdout();
+                let mut stderr = std::io::stderr();
                 let resp = replace(
                     &store,
                     &registry,
@@ -381,20 +400,49 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     new_tag,
                     write_opts,
                     &mut ColorWarningSink {
-                        writer: &mut stdout,
+                        writer: &mut stderr,
                     },
                 )?;
                 safe_println!("{}", format_replace_result(&resp));
             }
-            Commands::Decal { from: _, to: _ } => {
-                return Err("decal は未実装です".into());
+            Commands::Decal {
+                from,
+                type_query,
+                to,
+            } => {
+                let mut stderr = std::io::stderr();
+                let resp = decal(
+                    &store,
+                    &registry,
+                    from,
+                    type_query,
+                    to,
+                    write_opts,
+                    &mut ColorWarningSink {
+                        writer: &mut stderr,
+                    },
+                )?;
+                safe_println!("{}", format_tag_result(&resp));
             }
             Commands::Clear { .. } => unreachable!("Handled early"),
             Commands::Complete { .. } => unreachable!("Handled early"),
             Commands::Completion { .. } => unreachable!("Handled early"),
             Commands::Note { content } => {
-                let id = ttfm::edit::create_note(&store, &registry, content)?;
-                safe_println!("Created note (ID: {})", id);
+                let mut stderr = std::io::stderr();
+                let edit_query = ttfm::edit::note_edit_query(content);
+                let resp = edit(
+                    &store,
+                    &registry,
+                    "new:::",
+                    Some(edit_query.as_str()),
+                    QueryType::Tag,
+                    None,
+                    write_opts,
+                    &mut ColorWarningSink {
+                        writer: &mut stderr,
+                    },
+                )?;
+                safe_println!("{}", format_tag_result(&resp));
             }
         },
         None => {

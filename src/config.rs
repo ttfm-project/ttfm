@@ -57,6 +57,16 @@ pub enum HardlinkPolicy {
     All,
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IncludeDirPolicy {
+    Abort,
+    Recursive,
+    Files,
+}
+
 /// スキップ発生時の除外範囲。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Deserialize, Serialize,
@@ -78,6 +88,8 @@ pub struct EditConfig {
     pub on_conflict: Option<ConflictPolicy>,
     #[serde(default)]
     pub on_hardlink: Option<HardlinkPolicy>,
+    #[serde(default)]
+    pub on_include_dir: Option<IncludeDirPolicy>,
     #[serde(default = "default_skip_scope")]
     pub skip_scope: SkipScope,
 }
@@ -96,6 +108,7 @@ impl Default for EditConfig {
             confirm: default_confirm(),
             on_conflict: None,
             on_hardlink: None,
+            on_include_dir: None,
             skip_scope: default_skip_scope(),
         }
     }
@@ -729,6 +742,16 @@ skip_scope = "fs_only""#;
         assert_eq!(config.edit.on_conflict, Some(ConflictPolicy::Serial));
         assert_eq!(config.edit.on_hardlink, Some(HardlinkPolicy::All));
         assert_eq!(config.edit.skip_scope, SkipScope::FsOnly);
+    }
+
+    #[test]
+    fn on_include_dir_is_read_from_the_edit_table() {
+        let config: Config =
+            toml::from_str("[edit]\non_include_dir = \"recursive\"\n").unwrap();
+        assert_eq!(
+            config.edit.on_include_dir,
+            Some(IncludeDirPolicy::Recursive)
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use ttfm::edit::write::{
 };
 use ttfm::indexing::Indexer;
 use ttfm::tag::TagRegistry;
-use ttfm::types::{Bitical, ItemId, SType, TagType, TypedTag};
+use ttfm::types::{Bitical, ItemId, ItemKind, SType, TagType, TypedTag};
 
 fn write(
     store: &Store,
@@ -44,10 +44,26 @@ fn read_user_tags(store: &Store) -> Vec<(i64, String, String)> {
         .unwrap()
 }
 
-fn read_item_ids_with_kind(store: &Store) -> Vec<(i64, String, String)> {
+fn read_item_ids_with_kind(store: &Store) -> Vec<(i64, String)> {
     let path = store.path_for_target(TargetTable::ItemReferences);
     let sql = format!(
-        "SELECT item_id, item_kind, content FROM read_parquet('{}') ORDER BY item_id",
+        "SELECT item_id, item_kind FROM read_parquet('{}') ORDER BY item_id",
+        path.to_string_lossy()
+    );
+    store
+        .conn
+        .prepare(&sql)
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+fn read_def_ids_with_kind(store: &Store) -> Vec<(i64, String, String)> {
+    let path = store.path_for_target(TargetTable::Definitions);
+    let sql = format!(
+        "SELECT item_id, item_kind, definition FROM read_parquet('{}') ORDER BY item_id",
         path.to_string_lossy()
     );
     store
@@ -73,9 +89,10 @@ fn write_add_volatile_creates_item_ref_and_user_tag() {
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Volatile(0),
+            kind: ItemKind::Tag,
             tags: vec![
                 TagOp::Append(TypedTag::new(SType::ItemKind, "tag")),
-                TagOp::Append(TypedTag::new(SType::Content, "project:A")),
+                TagOp::Append(TypedTag::new(SType::Definition, "project:A")),
                 TagOp::Append(TypedTag::new(
                     TagType::from("project"),
                     Bitical::String("A".to_string()),
@@ -93,13 +110,13 @@ fn write_add_volatile_creates_item_ref_and_user_tag() {
         "id {new_id} not in User space"
     );
 
-    // item_references に新規行が存在すること
-    let items = read_item_ids_with_kind(&store);
+    // definitions に新規行が存在すること
+    let items = read_def_ids_with_kind(&store);
     assert!(
-        items.iter().any(|(id, kind, content)| *id == new_id
+        items.iter().any(|(id, kind, def)| *id == new_id
             && kind == "tag"
-            && content == "project:A"),
-        "item_references missing row for id {new_id}: {items:?}"
+            && def == "project:A"),
+        "definitions missing row for id {new_id}: {items:?}"
     );
 
     // user_tags に project:A が存在すること
@@ -120,7 +137,7 @@ fn write_add_volatile_creates_item_ref_and_user_tag() {
 #[test]
 fn write_delete_by_boolean_label_removes_only_matching_value() {
     let (store, registry, _dir) = setup();
-    let id = ttfm::tagging::add_item(&store, &registry, "note", "n").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     // bool:true と bool:false を両方追加
     write(
@@ -128,6 +145,7 @@ fn write_delete_by_boolean_label_removes_only_matching_value() {
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![
                 TagOp::Append(TypedTag::new(
                     TagType::from("flag"),
@@ -149,6 +167,7 @@ fn write_delete_by_boolean_label_removes_only_matching_value() {
         &registry,
         vec![WriteAction::Delete {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![DeleteTarget::Tag(TypedTag::new(
                 TagType::from("flag"),
                 Bitical::Boolean(true),
@@ -168,7 +187,7 @@ fn write_delete_by_boolean_label_removes_only_matching_value() {
 #[test]
 fn write_delete_by_type_removes_user_tags() {
     let (store, registry, _dir) = setup();
-    let id = ttfm::tagging::add_item(&store, &registry, "note", "n").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     // まずタグを2件追加
     write(
@@ -176,6 +195,7 @@ fn write_delete_by_type_removes_user_tags() {
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![
                 TagOp::Append(TypedTag::new(
                     TagType::from("project"),
@@ -197,6 +217,7 @@ fn write_delete_by_type_removes_user_tags() {
         &registry,
         vec![WriteAction::Delete {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![DeleteTarget::Type(TagType::from("project"))],
         }],
     )
@@ -212,13 +233,14 @@ fn write_delete_by_type_removes_user_tags() {
 #[test]
 fn write_delete_by_label_removes_specific_tag() {
     let (store, registry, _dir) = setup();
-    let id = ttfm::tagging::add_item(&store, &registry, "note", "n").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     write(
         &store,
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![
                 TagOp::Append(TypedTag::new(
                     TagType::from("project"),
@@ -239,6 +261,7 @@ fn write_delete_by_label_removes_specific_tag() {
         &registry,
         vec![WriteAction::Delete {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![DeleteTarget::Tag(TypedTag::new(
                 TagType::from("project"),
                 Bitical::String("A".to_string()),
@@ -299,13 +322,14 @@ fn setup_with_indexed_file() -> (Store, TagRegistry, i64, tempfile::TempDir) {
 #[test]
 fn write_cascade_delete_reports_deleted_count() {
     let (store, registry, _dir) = setup();
-    let id = ttfm::tagging::add_item(&store, &registry, "note", "n").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     let resp = write(
         &store,
         &registry,
         vec![WriteAction::Delete {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemId))],
         }],
     )
@@ -321,17 +345,17 @@ fn write_cascade_delete_reports_deleted_count() {
 #[test]
 fn write_cascade_delete_removes_item_from_item_references() {
     let (store, registry, _dir) = setup();
-    let id =
-        ttfm::tagging::add_item(&store, &registry, "note", "my note").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
     assert!(read_item_ids_with_kind(&store)
         .iter()
-        .any(|(i, _, _)| *i == id));
+        .any(|(i, _)| *i == id));
 
     write(
         &store,
         &registry,
         vec![WriteAction::Delete {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemId))],
         }],
     )
@@ -340,7 +364,7 @@ fn write_cascade_delete_removes_item_from_item_references() {
     assert!(
         !read_item_ids_with_kind(&store)
             .iter()
-            .any(|(i, _, _)| *i == id),
+            .any(|(i, _)| *i == id),
         "item {id} should be removed from item_references after cascade delete"
     );
 }
@@ -348,14 +372,14 @@ fn write_cascade_delete_removes_item_from_item_references() {
 #[test]
 fn write_cascade_delete_also_removes_user_tags() {
     let (store, registry, _dir) = setup();
-    let id =
-        ttfm::tagging::add_item(&store, &registry, "note", "my note").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     write(
         &store,
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![TagOp::Append(TypedTag::new(
                 TagType::from("project"),
                 Bitical::String("A".to_string()),
@@ -370,6 +394,7 @@ fn write_cascade_delete_also_removes_user_tags() {
         &registry,
         vec![WriteAction::Delete {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemId))],
         }],
     )
@@ -391,6 +416,7 @@ fn write_cascade_delete_file_origin_removes_from_file_references() {
         &registry,
         vec![WriteAction::Delete {
             item: ItemId::Stored(file_id),
+            kind: ItemKind::File,
             tags: vec![DeleteTarget::Type(TagType::Base(SType::ItemId))],
         }],
     )
@@ -422,14 +448,14 @@ fn read_rank(store: &Store, item_id: i64) -> Option<i64> {
 #[test]
 fn write_rank_tags_item_ref_stores_default_plus_user_rank() {
     let (store, registry, _dir) = setup();
-    let id =
-        ttfm::tagging::add_item(&store, &registry, "note", "my note").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     write(
         &store,
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![TagOp::Append(TypedTag::new(SType::Rank, 5))],
         }],
     )
@@ -452,8 +478,8 @@ fn write_add_stored_appends_user_tag() {
     let existing_id = ttfm::tagging::add_item(
         &store,
         &TagRegistry::with_standard(),
-        "note",
-        "my note",
+        "item",
+        "",
     )
     .unwrap();
 
@@ -462,6 +488,7 @@ fn write_add_stored_appends_user_tag() {
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(existing_id),
+            kind: ItemKind::Item,
             tags: vec![TagOp::Append(TypedTag::new(
                 TagType::from("project"),
                 Bitical::String("A".to_string()),
@@ -488,13 +515,14 @@ fn write_add_stored_appends_user_tag() {
 #[test]
 fn write_delete_and_add_same_type_in_one_batch_replaces_value() {
     let (store, registry, _dir) = setup();
-    let id = ttfm::tagging::add_item(&store, &registry, "note", "n").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     write(
         &store,
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![TagOp::Append(TypedTag::new(
                 TagType::from("project"),
                 Bitical::String("A".to_string()),
@@ -509,10 +537,12 @@ fn write_delete_and_add_same_type_in_one_batch_replaces_value() {
         vec![
             WriteAction::Delete {
                 item: ItemId::Stored(id),
+                kind: ItemKind::Item,
                 tags: vec![DeleteTarget::Type(TagType::from("project"))],
             },
             WriteAction::Add {
                 item: ItemId::Stored(id),
+                kind: ItemKind::Item,
                 tags: vec![TagOp::Append(TypedTag::new(
                     TagType::from("project"),
                     Bitical::String("B".to_string()),
@@ -534,13 +564,14 @@ fn write_delete_and_add_same_type_in_one_batch_replaces_value() {
 #[test]
 fn write_replace_delete_not_counted_in_deleted() {
     let (store, registry, _dir) = setup();
-    let id = ttfm::tagging::add_item(&store, &registry, "note", "n").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     write(
         &store,
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![TagOp::Append(TypedTag::new(
                 TagType::from("project"),
                 Bitical::String("A".to_string()),
@@ -555,10 +586,12 @@ fn write_replace_delete_not_counted_in_deleted() {
         vec![
             WriteAction::Delete {
                 item: ItemId::Stored(id),
+                kind: ItemKind::Item,
                 tags: vec![DeleteTarget::Type(TagType::from("project"))],
             },
             WriteAction::Add {
                 item: ItemId::Stored(id),
+                kind: ItemKind::Item,
                 tags: vec![TagOp::Replace(TypedTag::new(
                     TagType::from("project"),
                     Bitical::String("B".to_string()),
@@ -582,8 +615,8 @@ fn write_replace_delete_not_counted_in_deleted() {
 #[test]
 fn write_multiple_items_in_one_batch() {
     let (store, registry, _dir) = setup();
-    let id1 = ttfm::tagging::add_item(&store, &registry, "note", "n1").unwrap();
-    let id2 = ttfm::tagging::add_item(&store, &registry, "note", "n2").unwrap();
+    let id1 = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
+    let id2 = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     write(
         &store,
@@ -591,6 +624,7 @@ fn write_multiple_items_in_one_batch() {
         vec![
             WriteAction::Add {
                 item: ItemId::Stored(id1),
+                kind: ItemKind::Item,
                 tags: vec![TagOp::Append(TypedTag::new(
                     TagType::from("project"),
                     Bitical::String("A".to_string()),
@@ -598,6 +632,7 @@ fn write_multiple_items_in_one_batch() {
             },
             WriteAction::Add {
                 item: ItemId::Stored(id2),
+                kind: ItemKind::Item,
                 tags: vec![TagOp::Append(TypedTag::new(
                     TagType::from("project"),
                     Bitical::String("A".to_string()),
@@ -641,6 +676,7 @@ fn write_rank_tags_file_ref_stores_default_plus_user_rank() {
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(file_id),
+            kind: ItemKind::File,
             tags: vec![TagOp::Append(TypedTag::new(SType::Rank, user_rank))],
         }],
     )
@@ -659,7 +695,7 @@ fn write_rank_tags_file_ref_stores_default_plus_user_rank() {
 #[test]
 fn write_delete_by_double_label_removes_only_matching_value() {
     let (store, registry, _dir) = setup();
-    let id = ttfm::tagging::add_item(&store, &registry, "note", "n").unwrap();
+    let id = ttfm::tagging::add_item(&store, &registry, "item", "").unwrap();
 
     let v1 = Bitical::Double(1.0f64);
     let v2 = Bitical::Double(2.0f64);
@@ -669,6 +705,7 @@ fn write_delete_by_double_label_removes_only_matching_value() {
         &registry,
         vec![WriteAction::Add {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![
                 TagOp::Append(TypedTag::new(
                     TagType::from("score"),
@@ -686,6 +723,7 @@ fn write_delete_by_double_label_removes_only_matching_value() {
         &registry,
         vec![WriteAction::Delete {
             item: ItemId::Stored(id),
+            kind: ItemKind::Item,
             tags: vec![DeleteTarget::Tag(TypedTag::new(
                 TagType::from("score"),
                 v1,

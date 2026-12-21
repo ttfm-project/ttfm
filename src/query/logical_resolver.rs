@@ -155,6 +155,9 @@ fn expand_comparison_with_recursion(
 
     // 登録済みプラグインの比較ノード展開（日付範囲化・ラベル正規化など）を実行
     let expanded_node = schema.expand_comparison(cmp)?;
+    if let QueryNode::Comparison(ref expanded_cmp) = expanded_node {
+        validate_comparison_types(expanded_cmp, schema)?;
+    }
 
     // 抽出したフィルタがあれば Comparison 全体を And で包む
     if lifted_filters.is_empty() {
@@ -163,6 +166,59 @@ fn expand_comparison_with_recursion(
         lifted_filters.push(expanded_node);
         Ok(QueryNode::And(lifted_filters))
     }
+}
+
+fn infer_comparison_operand_type(
+    operand: &Operand,
+    schema: &impl LogicalSchema,
+) -> Result<Option<LogicalType>> {
+    use crate::query::format::Formatted;
+    use crate::types::LabelNode;
+    if let Operand::Literal(label) = operand {
+        if crate::util::is_glob_pattern(&label.as_str()) {
+            return Ok(None);
+        }
+        let ty = match label.node() {
+            LabelNode::DefaultLabelNode => label.value().infer_logical_type(),
+            LabelNode::Formatted(Formatted::Bitical(b)) => {
+                b.infer_logical_type()
+            }
+            LabelNode::Formatted(
+                Formatted::ByteSizeRange(_)
+                | Formatted::DateTimeRange(_)
+                | Formatted::ItemIdRange(_),
+            ) => LogicalType::Integer,
+        };
+        return Ok(Some(ty));
+    }
+    let ty = infer_type(operand, schema)?;
+    if ty == LogicalType::Any {
+        Ok(None)
+    } else {
+        Ok(Some(ty))
+    }
+}
+
+fn validate_comparison_types(
+    cmp: &ComparisonNode,
+    schema: &impl LogicalSchema,
+) -> Result<()> {
+    for (_op, rhs) in &cmp.rest {
+        if let (Some(lt), Some(rt)) = (
+            infer_comparison_operand_type(&cmp.first, schema)?,
+            infer_comparison_operand_type(rhs, schema)?,
+        ) {
+            let left_is_str = lt == LogicalType::String;
+            let right_is_str = rt == LogicalType::String;
+            if left_is_str != right_is_str {
+                return Err(error::unsupported_mixed_type_comparison(
+                    if left_is_str { "String" } else { "non-String" },
+                    if right_is_str { "String" } else { "non-String" },
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 全てのオペランド（Calculation/Aggregation 含む）の妥当性をチェックします
@@ -1450,6 +1506,46 @@ mod tests {
         assert!(!LogicalType::String.is_numeric());
         assert!(LogicalType::Boolean.is_numeric()); // Should be True
         assert!(!LogicalType::Any.is_numeric());
+    }
+
+    #[test]
+    fn test_comparison_string_vs_non_string_is_error() {
+        let lens = Lens::base_standard();
+        for q in [
+            "path:>5",
+            "path:>2.5",
+            "path:>true",
+            "path: := size:",
+            r#"count() == "abc""#,
+        ] {
+            let ast = crate::query::parser::parse_nowarn(q).unwrap();
+            let mut warnings = Vec::new();
+            let err = expand_query_node(&lens, ast, &mut warnings)
+                .expect_err(&format!("expected error for {q}"))
+                .to_string();
+            assert!(
+                err.contains(
+                    "Comparison between String and non-String is not allowed"
+                ),
+                "unexpected error for {q}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_comparison_string_with_quoted_digits_and_any_tag_allowed() {
+        let lens = Lens::base_standard();
+        for q in [r#"path:>"5""#, r#"path:>"2""#, "cat:>5", r#"cat:>"5""#] {
+            let ast = crate::query::parser::parse_nowarn(q).unwrap();
+            let mut warnings = Vec::new();
+            assert!(
+                expand_query_node(&lens, ast, &mut warnings).is_ok(),
+                "expected ok for {q}"
+            );
+        }
+        let ast = crate::query::parser::parse_nowarn("path:*").unwrap();
+        let mut warnings = Vec::new();
+        assert!(expand_query_node(&lens, ast, &mut warnings).is_ok());
     }
 
     #[test]

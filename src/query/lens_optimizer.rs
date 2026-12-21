@@ -259,7 +259,7 @@ fn merge_nest_matches(children: &mut Vec<ResolvedNode>, is_or: bool) {
                 op,
                 rhs,
                 context,
-            } => {
+            } if keys.last() != Some(&nvalue) => {
                 let right = match rhs {
                     NvalueRhs::Label(label) => NestMatchRhs::Operand(
                         crate::query::ResolvedOperand::Literal(label),
@@ -417,7 +417,8 @@ impl CollapseKey {
                             label.clone(),
                         ))
                     }
-                    crate::query::lens_schema::StorageMapping::Composite => {
+                    crate::query::lens_schema::StorageMapping::Composite
+                    | crate::query::lens_schema::StorageMapping::Itemfile => {
                         None
                     }
                 }

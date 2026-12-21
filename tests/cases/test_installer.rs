@@ -77,6 +77,39 @@ fn run_ok(cmd: &mut Command) {
     assert!(status.success(), "command failed: {cmd:?}");
 }
 
+struct ReleaseArchive {
+    path: PathBuf,
+    sha256: String,
+}
+
+fn release_archive() -> &'static ReleaseArchive {
+    static ARCHIVE: std::sync::OnceLock<ReleaseArchive> =
+        std::sync::OnceLock::new();
+    ARCHIVE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let building = dir.join(format!("{}.tar.gz", std::process::id()));
+        let path = dir.join("ttfm.tar.gz");
+        let bin = Path::new(env!("CARGO_BIN_EXE_ttfm"));
+        run_ok(
+            Command::new("sh")
+                .args(["-c", r#"tar cf - -C "$1" "$2" | gzip -1 > "$3""#, "sh"])
+                .arg(bin.parent().unwrap())
+                .arg(bin.file_name().unwrap())
+                .arg(&building),
+        );
+        let checksum = Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(&building)
+            .output()
+            .unwrap();
+        assert!(checksum.status.success());
+        std::fs::rename(&building, &path).unwrap();
+        let line = String::from_utf8(checksum.stdout).unwrap();
+        let sha256 = line.split_whitespace().next().unwrap().to_string();
+        ReleaseArchive { path, sha256 }
+    })
+}
+
 fn sandbox() -> Sandbox {
     sandbox_for(release_target())
 }
@@ -95,28 +128,18 @@ fn sandbox_for(target: &str) -> Sandbox {
         target: target.to_string(),
         _root: root,
     };
-    let staging = sb._root.path().join("staging");
-    for dir in [&sb.home, &sb.stub_bin, &staging, &sb.download_dir()] {
+    for dir in [&sb.home, &sb.stub_bin, &sb.download_dir()] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    std::fs::copy(env!("CARGO_BIN_EXE_ttfm"), staging.join("ttfm")).unwrap();
-    run_ok(
-        Command::new("tar")
-            .arg("czf")
-            .arg(sb.download_dir().join(sb.asset()))
-            .arg("-C")
-            .arg(&staging)
-            .arg("ttfm"),
-    );
-    let checksum = Command::new("shasum")
-        .args(["-a", "256", &sb.asset()])
-        .current_dir(sb.download_dir())
-        .output()
-        .unwrap();
-    assert!(checksum.status.success());
+    let archive = release_archive();
+    std::os::unix::fs::symlink(
+        &archive.path,
+        sb.download_dir().join(sb.asset()),
+    )
+    .unwrap();
     std::fs::write(
         sb.download_dir().join(format!("{}.sha256", sb.asset())),
-        checksum.stdout,
+        format!("{}  {}\n", archive.sha256, sb.asset()),
     )
     .unwrap();
     write_executable(&sb.stub_bin.join("fish"), "#!/bin/sh\n");

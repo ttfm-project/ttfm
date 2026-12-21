@@ -176,7 +176,7 @@ impl Drop for TmpCleanupGuard {
 fn attach_store_tags_dir(
     resolver: crate::query::lens_resolver::Resolver,
     store: &Store,
-) -> crate::query::lens_resolver::Resolver {
+) -> Result<crate::query::lens_resolver::Resolver> {
     resolver.with_store(store)
 }
 
@@ -221,8 +221,13 @@ pub fn run_cache_worker(db_dir: PathBuf, cid: &str, query: &str) -> Result<()> {
         return Err(anyhow::anyhow!("Empty search query is not allowed"));
     }
     let parsed = crate::query::parser::parse_nowarn(query)?;
-    let expanded =
-        super::eval::expand_eval(parsed, &store, &registry, &mut Vec::new())?;
+    let expanded = super::eval::expand_eval(
+        parsed,
+        &store,
+        &registry,
+        false,
+        &mut Vec::new(),
+    )?;
     let resolver = attach_store_tags_dir(
         crate::query::lens_resolver::Resolver::from_node(
             expanded,
@@ -230,7 +235,10 @@ pub fn run_cache_worker(db_dir: PathBuf, cid: &str, query: &str) -> Result<()> {
             &mut Vec::new(),
         )?,
         &store,
-    );
+    )?;
+    if resolver.uses_external_storage() {
+        anyhow::bail!("queries referencing 'itemdata:' cannot be cached");
+    }
     let fetcher = crate::query::fetcher::Fetcher::new(&resolver, &store.conn);
     let mut metadata = HashMap::new();
     metadata.insert(META_QUERY.to_string(), query.to_string());
@@ -391,6 +399,7 @@ pub(crate) fn try_resolve_cache(
     query: &str,
     options: &SearchOptions,
     seed: Option<u64>,
+    resolver: &crate::query::lens_resolver::Resolver,
     sink: &mut dyn crate::query::error::WarningSink,
 ) -> Result<Option<SearchResponse>> {
     let Some(cid) = &options.cid else {
@@ -408,34 +417,14 @@ pub(crate) fn try_resolve_cache(
     }
     let n = options.n.unwrap_or(0);
     let offset = options.offset.unwrap_or(0);
-    if query.trim().is_empty() {
-        return Err(anyhow::anyhow!("Empty search query is not allowed"));
-    }
-    let parsed = crate::query::parser::parse(query, sink)?;
-    let expanded = super::eval::expand_eval(parsed, store, registry, sink)?;
-    let resolver = attach_store_tags_dir(
-        crate::query::lens_resolver::Resolver::from_node(
-            expanded, registry, sink,
-        )?,
-        store,
-    )
-    .with_order(&options.order, seed, &store.conn)?;
-    let fetcher = crate::query::fetcher::Fetcher::new(&resolver, &store.conn);
     let src = crate::db::Src::Parquet(cache_path.to_string_lossy().to_string());
-    let mut results = match fetcher.fetch_from(&src, n, offset) {
-        Ok(r) => r,
-        Err(_) => return Ok(None),
+    // キャッシュ Parquet が破損・削除されていた場合はエラーを握り潰して
+    // 呼び出し元のライブ検索へフォールバックする。
+    let Ok((results, has_more, used_seed)) = super::search_core(
+        resolver, &src, store, registry, n, offset, seed, sink,
+    ) else {
+        return Ok(None);
     };
-    super::apply_post_fetch_formatting(
-        &mut results,
-        &resolver,
-        registry,
-        false,
-    );
-    let has_more = n > 0 && results.len() > n;
-    if has_more {
-        results.truncate(n);
-    }
     let mut response = SearchResponse::from_results(
         results,
         Some(cid.to_string()),
@@ -445,7 +434,7 @@ pub(crate) fn try_resolve_cache(
         query,
     );
     response.progress.is_done = true;
-    response.seed = seed.filter(|_| resolver.applies_order());
+    response.seed = used_seed;
     Ok(Some(response))
 }
 
@@ -913,7 +902,7 @@ mod tests {
             "tag:\"project:a*\" & filename:*",
             &registry,
         )?;
-        let resolver = super::attach_store_tags_dir(base, &store);
+        let resolver = super::attach_store_tags_dir(base, &store)?;
         let sql = crate::query::sql::build_fetch_sql(
             &crate::db::Src::OneView,
             &resolver,
@@ -936,7 +925,7 @@ mod tests {
             &registry,
             &mut Vec::new(),
         )?;
-        let fetched = super::attach_store_tags_dir(fetched, &store);
+        let fetched = super::attach_store_tags_dir(fetched, &store)?;
         let count_sql = crate::query::sql::build_fetch_sql(
             &crate::db::Src::OneView,
             &fetched,

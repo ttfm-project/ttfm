@@ -7,16 +7,16 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
 ## 1. コマンド体系
 
 - **`ttfm tag <SearchQuery> <EditQuery>`**: マッチしたアイテムに編集を適用する (付与 / mv)。
-- **`ttfm tag <SearchQuery>`** 結果を加工せずそのまま登録する (検索結果の Stored 化 / 結果を note として残す。§5.7)。
+- **`ttfm tag <SearchQuery>`** 結果を加工せずそのまま登録する (検索結果の Stored 化 / 結果を Itemfile として残す。§5.7)。
 - **`ttfm untag <SearchQuery> <TagQuery>`**: マッチしたアイテムからタグを削除する。
   - `TagQuery` には projection も指定できる (`project:` = その type のタグ全てを除去する **type 指定の Delete**。
   ラベル値の解決は不要)。 
   - `untag <Q> item_id:` は各 item の `item_id` ラベル除去 = **item 削除**を表す (§5.1。`file_id` を持つ場合は実ファイルも削除、§7)。
 - **`ttfm untag <SearchQuery> <TagQuery> <TagCondition>`**: `TagQuery` にマッチしたエントリのうち、
-  - エントリ自身のメタ属性 (`tagged_at`、タグ自身の `rank` 等) が `TagCondition` を満たすものだけを削除する。
+  - エントリ自身のタグ (`tagged_at`、タグ自身の `rank` 等) が `TagCondition` を満たすものだけを削除する。
   - 例: `untag '*:*' 'project:X' 'tagged_at:>T'` → `project:X` エントリのうち `tagged_at > T` のものだけ除去。
 - **`ttfm replace <OLD> <NEW>`**: `OLD` (SearchQuery) にマッチするアイテムのReplace対象を `NEW` へ付け替える。`tag` + 条件付き `untag` の糖衣 (第6章)。
-- **`ttfm decal <From> <To>`**: `From` のアイテムが持つタグ群を `To` のアイテムへ転写する (第9章)。
+- **`ttfm decal <From> <TQ> <To>`**: `From` のアイテムが持つ`TQ`(TypeQuery)で指定したタグ群を `To` のアイテムへ転写する (第9章)。
 
 **`SearchQuery` が編集対象アイテムを解決**し、**`EditQuery` が適用するラベル (新しい値) を解決**する。
 
@@ -29,13 +29,32 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
 `EditQuery` では、評価結果のラベル群が各対象アイテムへ適用される。以下の機能を持つ
 - **リテラル `key:value`**: 単一ラベルの付与(もっとも単純な指定)。
 - **複数ラベル**: Basic タグの複数 add (例: `project:A status:done`)。
-- **メタ型は不可**: `type:/label:/tag:` は EditQuery に記載できず、指定するとエラー。
+- **定義型は不可**: `type:/label:/tag:` は EditQuery に記載できず、指定するとエラー。
 - **キャプチャ参照 `{n}`**: SearchQuery 内のワイルドカードでキャプチャしたアイテム毎の部分文字列を参照する (第8章)。
 - **ディスパッチ**: EditQuery に記載されたタグの type に設定された `EditStrategy` で実際の操作が決まる (第2章)。
 
 ### 1.3 確認プロンプト(tag / untag / replace / decal 共通)
 - マッチ件数に加え、**編集操作の総数 (対象アイテム数 × EditQuery 解決ラベル数)** を表示し、ユーザーに確認を求める。
   - `-y` / `--yes` グローバルフラグでバイパス可能 (スクリプト・パイプ用途)。
+
+### 1.4 新規アイテム作成(new::)(tag / decal 共通)
+- tagの`SearchQuery`及びdecalの`To`では`new::`を記載する事で新規アイテムを作成できる。
+- `new::`と記載した場合、新規アイテム(`item`)を作成し、新規Itemに対するタグ付与、転写が行われる。
+  - `path`/`itemfile`を転写しようとすると、`path`/`itemfile`は転写されず、代わりに`filelink`が作成される。
+    - `filelink`はitemidを保持する`filelink:<item_id>`の形式のタグで、単一アイテムに複数登録可能(Append戦略)
+  - `new{n}::`と記載するとキャプチャ参照を行い、参照した種類数だけ新規アイテムが作成される。(decalのみ)
+  - `name`が不定の場合、`_new_ttfm_item`という`name`が付与される。
+  - `new::<path>`と記載すると、`<path>`に新規アイテムが作成される。
+    - `<path>`内でキャプチャ参照を行える。
+  - 作成時、`itemdata:` を付与すると`itemfile`となる。
+- `new:::`と記載すると、`path`/`itemfile`を、新規Itemの`itemfile`として複製出来る。
+  - `name`が不定の場合はファイル名が`_new_ttfm_item`の`itemfile`が作成される。
+  - `new{n}:::`の場合、キャプチャ参照の種類数分の`itemfile`付きの新規アイテムが作成される。(decalのみ)
+  - 複数のfileを単一のitemに付与しようとする操作はエラーとなる。
+  - `new:::<path>`と記載すると、`<path>`に新規アイテムが作成される。
+    - `new:::<path>`の`<path>`内でキャプチャ参照を行える。(`new{n}:::<path>`は記載不可)
+      - 例: `ttfm decal path:/from/*.txt *: new:::/to/{1}.txt` (dir `/from`にある全ての.txtをdir `/to`にコピー)
+  - `itemfile_type:gztext`が継承される (decalのみ)
 
 ## 2. 編集ディスパッチ
 
@@ -80,7 +99,7 @@ pub trait Edit: Send + Sync {
     /// 新しい値の検証・正規化 (省略可)。
     fn validate(&self, new: &Label) -> Result<Label> { Ok(new.clone()) }
     /// Volatile item 登録時に item から注入するラベルを導出する (ModifyInjection 戦略のみ。省略可)。
-    /// `item_kind`/`content` のように関数固有の導出ロジックを持つ (§5.7)。
+    /// `item_kind`/`definition`/`query` のように関数固有の導出ロジックを持つ (§5.7)。
     fn inject(&self, _item: &Item) -> Option<Label> { None }
 }
 
@@ -94,7 +113,7 @@ pub enum EditStrategy {
     // --- ホスト内部専用 (組み込み TagFunction のみ) ---
     Relocate,        // path/filename/parentdir/extension/stem → FS rename + 再 index
     SetFileAttr,     // mtime → 実ファイルの OS ネイティブ属性 (タイムスタンプ等) を設定
-    ModifyInjection, // item_kind/content → ユーザーは EditQuery に書けないが、modify が
+    ModifyInjection, // item_kind/definition/query → ユーザーは EditQuery に書けないが、modify が
                      // Volatile item 登録時に inject() で内部注入する
 }
 ```
@@ -102,7 +121,7 @@ pub enum EditStrategy {
 ### 3.1 設計方針
 - **自己実装**: `Edit` は `Index` / `Query` / `Display` と同じく各 `TagFunction` が自分で実装し、
   `edit()` は `Some(self)` を返す。`strategy()` で戦略を宣言し、`ModifyInjection` の関数は
-  `inject()` に関数固有の導出ロジックを持つ (`item_kind`/`content`)。共有のゼロサイズ構造体は用いない。
+  `inject()` に関数固有の導出ロジックを持つ (`item_kind`/`definition`/`query`)。共有のゼロサイズ構造体は用いない。
 - **宣言的な実行委譲**: `Edit` は「どの戦略か」を宣言し、物理的な実行 (FS rename / カラム更新 /
   再 index 等) はホストが担う。`inject()` だけは Volatile 登録ラベルを導出する純粋ロジックを持つ。
 - **デフォルトは編集不可**: `edit()` を実装しない (`None` を返す) タグは編集できない。
@@ -127,12 +146,14 @@ pub enum EditStrategy {
 | `mtime` | `SetFileAttr` (Windows/Unix 両対応) |
 | `rank` | `Replace` |
 | `name` | `Replace` |
-| `item_kind` / `content` | `ModifyInjection` (ユーザー不可。Volatile 登録時に `inject()` で内部注入) |
+| `itemdata` | `Replace` (`itemfile` 本文の上書き・クリア。§7) |
+| `itemfile_type` | `Replace` (書き換え専用。`text` ↔ `gztext` 変換。§7) |
+| `item_kind` / `definition` / `query` | `ModifyInjection` (ユーザー不可。Volatile 登録時に `inject()` で内部注入) |
 | `itemfile` | `RemoveOnly` (§7) |
 | `item_id` | `RemoveOnly` (§5.1, §7) |
 | `size` / `hash` / `file_id` / `origin` / `is_dir` | Forbidden |
 | `directory:` 等の Composite (複合タグ) | Forbidden |
-| `type` / `tag` (定義アイテムのメタ編集) | EditQuery の型に従う (リネーム/再分類は §6 の合成) |
+| `type` / `tag` (定義アイテムの編集) | EditQuery の型に従う (リネーム/再分類は §6 の合成) |
 
 ## 4. 編集パイプライン (`edit`)
 
@@ -191,7 +212,7 @@ EditQuery (`QueryType::Tag`) と TagQuery (`QueryType::Untag`) のテキスト�
 
 #### 条件付き Delete の in-memory 評価
 `tag_condition` が指定された場合、`modify` は `TagQuery` にマッチしたエントリを `tag_condition` で
-in-memory フィルタして Delete 対象を絞る。`TagCondition` はエントリ自身のメタ属性
+in-memory フィルタして Delete 対象を絞る。`TagCondition` はエントリ自身のタグ
 (`tagged_at`、タグ自身の `rank` 等) に対するラベル比較式のみ許可する。
 この評価器は `edit/` モジュール内に新規実装する（SQL 生成前提の `query::` 層のロジックは再利用しない）。
 
@@ -221,9 +242,8 @@ Lens を通じて適用する。
   `write` が受け取るのは確定済みの (item, tags) だけである。
 - **`Add { item, tags }`** — item に `tags` を追記する。
   - 対象 `item` が Volatile (DB に無い) の場合は**item 作成**を兼ねる。
-  - note の作成も `Add { item: Volatile, tags: [item_kind:note, content:"...", ...] }`
-    という純粋なタグ列で表す (`item_kind` / `content` は oneview 上もタグとして見え、Lens が
-    item_references のカラムへ振り分ける)。
+  - 定義や `item` の作成も `Add { item: Volatile, tags: [item_kind:tag, definition:"...", ...] }`のタグ列で表す
+    - `item_kind` / `definition` は Lens が `item_references` / `definitions` へ振り分ける
 - **`Delete { item, tags }`** — item から `tags` を除去する。
   - `item_id` は item の identity タグなので`Delete { tags: [item_id:] }` は
     タグ1本の除去ではなく **item 行ごと削除** (全タグ cascade) を意味する。
@@ -244,7 +264,11 @@ Lens を通じて適用する。
 `write` の作用は **DB に限定**される。
 
 - 対象 item の解決 (action 列の構築) は呼び出し側の責務。
-- fs 操作 (`Relocate` / `SetFileAttr`) および `item_id`, `itemfile` 削除に伴う実ファイル削除は `fs_operate` (第7章) の担当。
+- 以下は`fs_operate` (§7) の担当。
+  - fs 操作 (`Relocate` / `SetFileAttr`)
+  - `item_id`, `itemfile` 削除に伴う実ファイル削除
+  - `itemdata` による `itemfile` の書き込み・削除
+  - `itemfile_type` による形式変換
 - `write` 自身は `search` / `index` / `fs::rename` を呼ばない。
 
 これにより `write` はテスト容易な単位に保たれる。
@@ -270,22 +294,20 @@ Stored / Volatile の定義は ITEM.md §3 を参照。
   (`label` 単独は登録対象としない。ITEM.md §2 参照。)
 
 ### 5.7 SearchQuery 結果の登録
-`ttfm tag <SearchQuery>` を **EditQuery 無し**で実行すると、結果を加工せずそのまま登録する
-(`search(Q)` の各結果を `Add{item, tags}` として `write` へ流す, §5.1)。
+`ttfm tag <SearchQuery>` を **EditQuery 無し**で実行すると、結果をそのまま登録する。
 確認プロンプトには「N 件を登録」と明示する。既に Stored の結果は no-op。
 
 結果の種類で登録のされ方が分かれる:
 - **定義 (tag / type) の登録 (A)**: 
-  対応する定義アイテムを登録する (kind + content で冪等。既存なら重複しない)。
+  対応する定義アイテムを登録する (`item_kind` + `definition` で冪等。既存なら重複しない)。
   - `size:<1 & tag:` のように指定できる
   - `q()` (Eval) で参照したい定義の Stored 化などに使う。
-- **Projection / Nest / 計算値を note として残す (B)** (`label:` も含む):
-  その時点の**結果全体を1つの `note` アイテム**として保存する。
-  - note の `content` には結果の文字列表現を入れる。
-  - **由来の保持**: この note には元クエリを `query:"<SearchQuery>"` タグとして注入する
-    (例: `query:"project: &: sum(size:)"`)。これにより「何の計算だったか」の文脈が失われない。
-    `query` 型は `value` 型と同様、システムが注入する仮想型 (文字列を保持・ファイル由来でない・ユーザー編集不可) として実装する。
-  - これらの note は固有 identity を持たないため、再実行のたび**毎回新規**に作られる (重複可)。
+- **Projection / Nest / 計算値を `itemfile` として残す (B)** (`label:` も含む):
+   その時点の**結果全体を1つの `itemfile`** (`itemfile_type:gztext`, `.txt.gz`) として保存する。
+   - 本文 (`itemdata`) には結果の文字列表現を入れ、EditQuery 指定時は同時にタグも付与する。
+   - **由来の保持**: 元クエリを `query:"<SearchQuery>"` タグとして注入する (`ModifyInjection`)。
+     - 例: `query:"project: &: sum(size:)"`
+   - 固有 identity を持たないため、再実行のたび**毎回新規**に作られる (重複可)。
 
 ## 6. タグの付け替え (`ttfm replace`)
 
@@ -324,8 +346,12 @@ Replace対象(Target)と`NEW`の組み合わせによって、以下の通り展
 | パス成分 / `mtime` | 全て | 違う | エラー | 削除不可 |
 | `name` / `rank` | `name` / `rank` | 同じ | 可 | Labelの更新 |
 | `name` / `rank` | 全て | 違う | エラー | 変換不可 |
+| ItemFileDetail | ItemFileDetail | 同じ | 可 | 内容更新 / 形式変換 |
+| ItemFileDetail | 全て | 違う | エラー | 変換不可 |
+| 全て | ItemFileDetail | 違う | エラー | 変換不可 |
 
 - パス成分: `filename` / `parentdir` / `extension` / `stem`
+- ItemFileDetail: `itemdata` / `itemfile_type`
 
 - 各操作は通常のディスパッチに乗り、`WriteAction` の `Add` / `Delete` に帰着する (§5.3)。
 - `NEW` がReplace対象と同じ型の単一値なら、一時的にでもReplace対象タグはuntagされてはいけない。(編集可能だが削除不可のTagもあるため)
@@ -348,14 +374,16 @@ Replace対象(Target)と`NEW`の組み合わせによって、以下の通り展
   として表現不能。コードで固定された型名は変えられない。
 
 ### 6.4 定義アイテムは据え置き
-旧タグ `project:A` の定義アイテムが登録済み (Stored) でも削除せず、付与済みのメタ (rank / note 等) も
+旧タグ `project:A` の定義アイテムが登録済み (Stored) でも削除せず、付与済みのメタ (rank / name 等) も
 新タグへ自動移動しない。新タグの定義は付与に伴い、必要なら lazy に登録される (§5.6)。
 
 ## 7. ファイルシステム操作 (`fs_operate`)
 
-`fs_operate` は実ファイルを変更する操作 (`Relocate` / `SetFileAttr`、および `item_id`・`itemfile` 削除に伴う実ファイル削除) を実行し、結果を DB へ反映する
-(§4 で `edit` が fs 系をここへ振り分ける)。`SetFileAttr` (mtime 設定) は単純なため
-DB 反映 (§7.5) のみで、衝突・ハードリンク・cross-device を伴う `Relocate` (仮想 mv) および `Itemfile` 収容・実ファイル削除 (§7.6) が本章の主題となる。
+`fs_operate` は実ファイルを変更する操作を実行し、結果を DB へ反映する (§4)。
+`fs_operate`の対象となる操作は以下の通り
+  - `Relocate` / `SetFileAttr`
+  - 実ファイル削除
+  - `itemdata` / `itemfile_type` 
 
 `Relocate` では `path` / `filename` / `parentdir` / `extension` / `stem` が1つのフルパスの射影であり、
 いずれか1成分を編集すると新しいフルパスを導出し、実ファイルを移動/リネームする。
@@ -375,6 +403,7 @@ DB 反映 (§7.5) のみで、衝突・ハードリンク・cross-device を伴�
    - ターゲットの親ディレクトリの存在 (不在時は「ディレクトリを作成しますか？」と確認し、
      yes で `mkdir -p` してから実行。単純な yes/no のため -y では自動作成する。§7.4)
    - 複数 location (ハードリンク) の有無
+   - 外部での置き換え有無: 移動元実体の `(inode, btime)` と DB 記録を比較し、不一致があれば確認プロンプトに注意書きを添える。
 2. **実行フェーズ**: 検証済みのターゲットに対して移動を実行する (同一 fs は `fs::rename`、
    cross-device は copy → 検証 → 旧削除)。事前検証を通過している前提のため、実行中の失敗は例外的事象として扱う。
    **失敗時はその時点で中断しエラーを表示する。既に完了した移動はロールバックしない**
@@ -407,19 +436,17 @@ DB 反映 (§7.5) のみで、衝突・ハードリンク・cross-device を伴�
 ### 7.5 DB への反映
 DB への反映方法は、編集が**実ファイルを変更するか / DB のみを書き換えるか**で分かれる。
 
-- **実ファイルを変更する戦略 (`Relocate` / `SetFileAttr`)**。
-  - `Relocate` (同一 fs): `fs::rename` で `file_id` (inode) は不変。**完了後に即時再インデックス**し、
-    locations を再生成する。
-  - `Relocate` (cross-device): copy+delete で `file_id` が変わり変更検出が効かないため、Relocate が
-    DB を 更新する。item_id を変更せず、`file_references` を新実体への参照へ更新する。
-    `base_tags` は内容同一で不変、`user_tags` / `system_tags` は item_id キーで保持される。
-    (後続 `ttfm index`は `file_id` が一致していると見える)。
-  - `SetFileAttr` (mtime): 変更した mtime は `file_references` のスキャン値であり DB 側が古くなる。
-    完了後に再 index が Mtime 変化を検出して `file_references` を更新する。
-  - 同一 fs の `Relocate` と `SetFileAttr` は parquet を手書きせず既存のインデックス機構で整合を取る
-    (大量編集時のコストはパフォーマンス計測に応じて直接更新方式への切り替えを検討)。cross-device の
-    rebind のみ当該 item の行を直接更新する。
-- **DB のみを書き換える戦略 (`Append` / `Replace`) → 再インデックス不要**。
+- **実ファイルを変更する戦略 (`Relocate` / `SetFileAttr` / `itemdata` / `itemfile_type`)**。
+  - `Relocate` (同一 fs): 通常は `fs::rename` で `(file_id, btime)` が不変のため**完了後に即時再インデックス**で `locations`を再生成する。
+    - 外部で置き換え保存されていた実体（Itemfile 復帰を含む）は、移動完了後に `file_references` の `(file_id, btime)`を直接更新（rebind）してから再インデックスする。
+    - 複数 location を持つ場合や、`is_dir` 不一致・他エントリとの重複がある場合は rebind しない。
+  - `Relocate` (cross-device): copy+delete で `(file_id, btime)` が変わるため、移動完了後に `item_id` を変えず `file_references` の `(file_id, btime)`を新実体へ直接更新（rebind）してから再インデックスする。
+  - `SetFileAttr` (mtime): 変更した mtime は `file_references` のスキャン値であり DB 側が古くなる。完了後に再 index が Mtime 変化を検出して `file_references` を更新する。
+  - 同一 fs の通常 `Relocate` と `SetFileAttr` は既存のインデックス機構で整合を取り、cross-device 移動や外部置き換え済み実体の `Relocate` に限り、実際に移動できた分の  `file_references` 行を直接更新する。
+  - `itemdata` / `itemfile_type`: 実体差し替え後に `file_references` を rebind し、再インデックスする。
+  - `user_tags` の `itemfile_type` 同期は再インデックス直前に `write` で行う (`gztext` 判定へ反映するため)。
+
+- **DB のみを書き換える戦略 (`Append` / `Replace`) → 再インデックス不要**(※`itemdata`/`itemfile_type`を除く)
   各`Append/Replace`を `WriteAction` (`Add` / `Delete`) 列へ展開し、
   `write` 関数(第5章) が Lens 経由でDBに適用する。
   タグの付け替え (`ttfm replace`, 第6章) も`Add/Delete`の合成なので、
@@ -434,11 +461,41 @@ DB への反映方法は、編集が**実ファイルを変更するか / DB の
   - 確認プロンプトで「実体は削除されず TTFM 管理下に残る」旨を警告・案内する。
   - シンボリックリンクを含む全削除はリンクを `unlink` し実体を移動する。ディレクトリへの `untag path` はエラーとする。
   - 元の `filename` をそのまま収容ファイル名 `<filename>` として保持し、ユーザー定義の `name` は自動付与しない（複数ハードリンクで異なる `filename` がある場合は確認プロンプトで `<filename>` を選択する）。
+  - 複数パスを束ねて余剰リンクを `unlink` する前に、各非シンボリックリンクが同一 `(inode, btime)` か確認し、外部置き換えで別実体化していればエラー中断する。
 - **Itemfile からの復帰 (`tag path:<フルパス>`)**:
   - `Itemfile` 収容済みアイテムへ `path:<フルパス>` を付与すると、`itemfile/$item_id/<filename>` から指定パスへ移動して空の `$item_id/` ディレクトリを削除し、通常ファイルへ復帰する（`mtime:` の変更も実体があるため可。不在 Villa のアイテムはエラー）。ユーザー定義の `name` が未設定の場合は、復帰先パスの新しい `filename` が `name` となる。
+  - `itemfile_type:gztext` は復帰先に `.gz` 拡張子を指定し、圧縮状態のまま移動する。
+  - 復帰時、`user_tags` の `itemfile_type` は削除する。
 - **実ファイル削除 (`untag itemfile:` / `untag item_id:`)**:
   - `untag itemfile:`: `$item_id/<filename>` の実ファイル本体のみを警告の上で削除して空の `$item_id/` ディレクトリも取り除き、Item とユーザータグは `removed_files` へ移して保持する（不在 Villa のアイテムはエラー）。
-  - `untag item_id:`: `file_id` を持つ Item は全ハードリンク・Itemfile を含め実ファイルごと警告の上で削除する（不在 Villa のアイテムはエラー）。中身のあるディレクトリは確認プロンプトで3択（ディレクトリごと削除／配下のインデックス済みファイルを再帰的に `Itemfile` へ移行し空ディレクトリを削除／キャンセル）とし、未インデックスファイルが混在する場合および非対話時はエラー中断とする。
+    - 移行時、`user_tags` の `itemfile_type` は削除する。
+  - `untag item_id:`: `file_id` を持つ Item は全ハードリンク・Itemfile を含め実ファイルごと警告の上で削除する
+    - 不在 Villa のアイテムはエラー
+    - 対象パスで外部すり替え（`(inode,btime)` 不一致）を検知した場合は確認プロンプトに注意書きを添える。
+    - 中身のあるディレクトリは確認プロンプトで以下の3択とし、未インデックスファイルが混在する場合および非対話時はエラー中断とする。
+      - ディレクトリごと削除
+      - 配下のインデックス済みファイルを再帰的にItemfile へ移行し空ディレクトリを削除
+      - キャンセル
+  `Itemfile` へ移行し空ディレクトリを削除／キャンセル）とし、未インデックスファイルが混在する場合および非対話時はエラー中断とする。
+
+
+### 7.7 `itemdata` / `itemfile_type` の操作
+  - **`itemdata:` の書き込み (`tag itemdata:<値>`)**:
+    - 対象は `itemfile_type:text` / `gztext` の `itemfile` と `item_kind:item`。
+    - `itemfile` は本文を全文上書きする
+    - `gztext` はgzip圧縮する
+    - サイズ上限あり(TTFM.md §5.2.6)
+    - `item_kind:item` は `itemfile` を新規作成し、`item_id` を `File` へ振り直す。
+  - **`itemdata:` のクリア (`untag itemdata:`)**:
+    - `text` は 0 バイト、`gztext` は空文字の gzip に書き換える（`gztext` は維持）。
+    - 値指定 `untag itemdata:<値>` は本文一致時のみ空にする。
+  - **`itemfile_type:` の形式変換 (`tag itemfile_type:<text|gztext>`)**:
+    - `text` ↔ `gztext` 間の圧縮・展開を行う（スロット内ファイル名は変えない）。
+    - `gztext` → `text` 変換時は `user_tags` の `itemfile_type` を削除する。
+    - `itemdata:` と同時指定した場合は、指定形式で 1 回の書き込みにまとめる。
+  - **アトミック上書き**:
+    - 同一ドライブの `itemfile/` 直下に一時ファイルを作り、スロット内へ `rename` する。
+  
 
 ## 8. キャプチャと参照
 
@@ -479,25 +536,42 @@ SearchQuery 側のパターンでキャプチャした部分文字列を、EditQ
 
 ## 9. タグの転写 (`ttfm decal`)
 
-`ttfm decal <From> <To>`: `From` のアイテムが持つタグ群を `To` のアイテムへ転写する。
+`ttfm decal <From> <TypeQuery> <To>`: `From` のアイテムが持つ指定`<TypeQuery>`のタグを `To` のアイテムへ転写する。
+`From`, `To`はアイテムを返すクエリである必要がある
 EditQuery は Projection (動的ラベル展開) を含められないため (§1.2)、アイテム間のタグコピーは
 本コマンドが担う。内部的にはコマンド層が search(From) でタグ群を取得し、`modify` → `write` (第4章) の
 通常経路で `To` へ Add する (検索はコマンド層で行い、`modify` は純関数のまま)。
 
-### 9.1 対象の解決
-- `To` にキャプチャ参照 `{n}` が**無い**場合: `From` は単一アイテムに解決されなければならない (複数は error)。
-  `To` は複数可 (同じタグ群を一括転写)。
+### 9.1 TypeQuery
+
+`TypeQuery`はFromで選択したアイテムのタグからtypeを選択するための構文。
+`-`で差集合、`|`でOR, `()`でgroup化できる
+
+* 例
+  * `ttfm decal path:/a/b.txt '*:' path:/x/y.txt` 
+  * `ttfm decal path:/a/b.txt '*: - path:' new::`
+  * `ttfm decal project:A '*: - (path: | itemfile:)' new::`
+  * `ttfm decal item_id:123 'project: - project:A' item_id:456`
+
+### 9.2 対象の解決
 - `To` に `{n}` が**有る**場合: `From` は複数可。各 From アイテムのマッチから `{n}` を束縛し、
   **アイテムごとに To テンプレートを展開**して転写先を解決する (per-item ペアリング。第8章と同一モデル)。
+- `Replace`のタグが一意に定まらない場合、競合とし、§8.2ないし--on-conflictの規則に従って解決する
 
-### 9.2 転写対象
-- 各タグは type の `EditStrategy` でディスパッチされる (第2章)。Append / Replace 型のみ転写し、
-  `Relocate` / `SetFileAttr` / Forbidden 型 (path / extension 等の構造系) は**スキップ**する
-  (スキップした型は確認プロンプトに表示する)。decal は DB 編集に限定され、ファイル操作を伴わない。
+### 9.3 転写対象
+- 各タグは type の `EditStrategy` でディスパッチされる (第2章)。原則、Append / Replace 型のみ転写し、
+  `Relocate` / `SetFileAttr` / Forbidden 型 (filename / extension 等の構造系) は**スキップ**する
+  (スキップした型は確認プロンプトに表示する)。
+- `itemdata` / `itemfile_type` は `Replace` だが通常の転写対象から外す(`new:::` での `gztext` 継承は §1.4)。
 - 確認プロンプトは tag と同様、対象アイテム数 × 転写タグ数を表示する (§1.1)。
+- `path`/`itemfile`は、既存のアイテムへ転写すると`filelink`(§1.4)になる。
 
-### 9.3 例
-- `ttfm decal item_id:123 fileB` (file#123 の全タグを fileB へ複写)
-- `ttfm decal tag:"project:A" tag:"status:A"` (`project:A` 定義の全メタを `status:A` 定義へ複写)
-- `ttfm decal 'tag:"project:*"' 'tag:"status:{1}"'` (project:A 定義のメタは status:A 定義へ、
+### 9.4 例
+- `ttfm decal item_id:123 *: fileB` (file#123 の全タグを fileB へ複写)
+- `ttfm decal path:/doc/image.png path: path:/doc/script.py` (script.pyのitemに/doc/image.pngの`filelink`を作成する ) 
+- `ttfm decal path:/doc/*.png path: path:/doc/main.md` (main.mdに*.pngの全アイテムの各ファイルの`filelink`を作成する) 
+- `ttfm decal path:/doc/* path: new::/doc/index.md` (`/doc/*`の全ファイルの`filelink`を新規ファイル`/doc/index.md`のアイテムに作成する) 
+- `ttfm decal path:/doc/*.png *: new:::/projA/doc/{1}.png` (`/doc/*.png`が`/projA/doc/`にタグごとコピーされ、新規アイテムとなる) 
+- `ttfm decal tag:"project:A" *: tag:"status:A"` (`project:A` の定義型を `status:A` 定義へ複写)
+- `ttfm decal 'tag:"project:*"' *: 'tag:"status:{1}"'` (project:A の定義型は status:A 定義へ、
   project:B のは status:B へ、それぞれ対応相手に転写)

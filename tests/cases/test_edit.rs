@@ -418,20 +418,20 @@ fn modify_volatile_projection_gets_registered_as_note() -> anyhow::Result<()> {
         "parentdir projection should be Volatile"
     );
 
-    // modify → write で note として登録 + project:archived 付与
+    // modify → write の低レベル経路では item_kind:item として item_references に登録される
     let eq = parse_edit_query("project:archived", QueryType::Tag, &registry)?;
     let nodes = resolve_nodes(Some(&eq), QueryType::Tag, &registry)?;
     let actions = modify(item, &nodes, QueryType::Tag, &registry)?;
     write_and_refresh(&store, &registry, actions, None)?;
 
-    // item_references に note 行が存在する
+    // item_references に item 行が存在する
     let path = store.path_for_target(TargetTable::ItemReferences);
     let sql = format!(
-        "SELECT COUNT(*) FROM read_parquet('{}') WHERE item_kind = 'note'",
+        "SELECT COUNT(*) FROM read_parquet('{}') WHERE item_kind = 'item'",
         path.to_string_lossy()
     );
     let count: i64 = store.conn.query_row(&sql, [], |r| r.get(0))?;
-    assert_eq!(count, 1, "one note item should exist in item_references");
+    assert_eq!(count, 1, "one item should exist in item_references");
     Ok(())
 }
 
@@ -786,51 +786,25 @@ fn edit_untag_removes_user_tag() -> anyhow::Result<()> {
 }
 
 #[test]
-fn untag_user_name_by_label_restores_filename() -> anyhow::Result<()> {
+fn untag_deletes_only_the_tags_the_user_gave() -> anyhow::Result<()> {
     let (store, registry, _dir) = setup();
-    tag(&store, &registry, "filename:foo.txt", "name:renamed_foo")?;
+    let q = "filename:foo.txt";
+    tag(&store, &registry, q, "name:renamed_foo")?;
 
-    let resp =
-        untag(&store, &registry, "filename:foo.txt", "name:renamed_foo")?;
-
-    assert_eq!(resp.deleted, 1);
-    assert!(!resp.has_skipped);
-    let hits = search(&store, &registry, "filename:foo.txt");
-    assert_eq!(hits.len(), 1);
-    assert!(hits.find("foo.txt").is_some());
-    Ok(())
-}
-
-#[test]
-fn untag_filename_derived_name_by_label_is_skipped() -> anyhow::Result<()> {
-    let (store, registry, _dir) = setup();
-
-    let resp = untag(&store, &registry, "filename:foo.txt", "name:foo.txt")?;
-
-    assert_eq!(resp.deleted, 0);
-    assert!(resp.has_skipped);
-    Ok(())
-}
-
-#[test]
-fn untag_type_the_item_lacks_deletes_nothing() -> anyhow::Result<()> {
-    let (store, registry, _dir) = setup();
-
-    let resp = untag(&store, &registry, "filename:foo.txt", "project:")?;
-
-    assert_eq!(resp.deleted, 0);
-    assert!(resp.has_skipped);
-    Ok(())
-}
-
-#[test]
-fn untag_name_type_without_user_name_deletes_nothing() -> anyhow::Result<()> {
-    let (store, registry, _dir) = setup();
-
-    let resp = untag(&store, &registry, "filename:foo.txt", "name:")?;
-
-    assert_eq!(resp.deleted, 0);
-    assert!(resp.has_skipped);
+    for (edit, deleted) in [
+        ("name:renamed_foo", 1),
+        ("name:foo.txt", 0),
+        ("name:", 0),
+        ("project:", 0),
+    ] {
+        let resp = untag(&store, &registry, q, edit)?;
+        assert_eq!(
+            (resp.deleted, resp.has_skipped),
+            (deleted, deleted == 0),
+            "{edit}"
+        );
+        assert_eq!(names(&store, &registry, q)?, ["foo.txt"], "{edit}");
+    }
     Ok(())
 }
 
@@ -1023,7 +997,7 @@ fn test_cli_note_creates_note_item() -> anyhow::Result<()> {
 
     let out = std::process::Command::new(ttfm_bin)
         .env("TTFM_HOME", &ttfm_home)
-        .args(["note", "memo A"])
+        .args(["-y", "note", "memo A"])
         .output()?;
     assert!(
         out.status.success(),
@@ -1036,13 +1010,22 @@ fn test_cli_note_creates_note_item() -> anyhow::Result<()> {
     let notes = ttfm::search::search_nowarn(
         &store,
         &registry,
-        "item_kind:note",
+        "itemfile_type:text",
         SearchOptions::default(),
     )?
     .results;
     assert_eq!(notes.len(), 1);
     assert!(notes[0].id.is_stored());
-    assert_eq!(notes[0].get_all_values("content"), ["memo A"]);
+    let ip =
+        std::path::PathBuf::from(notes[0].get_tag_value("itemfile").unwrap());
+    assert_eq!(
+        ttfm::itemdata::read_itemdata(
+            &ip,
+            false,
+            ttfm::itemdata::MAX_ITEMDATA_BYTES
+        )?,
+        "memo A"
+    );
     Ok(())
 }
 
@@ -1125,7 +1108,7 @@ fn table_and_short_names(
 }
 
 #[test]
-fn untag_after_full_tags_rebuild_leaves_no_stale_tag_of_escaped_type(
+fn escaped_type_is_untagged_and_suggested_after_a_full_tags_rebuild(
 ) -> anyhow::Result<()> {
     let (store, registry, _dir) = setup_with_files(&["a.txt", "b.txt"]);
     tag(&store, &registry, "filename:a.txt", "\"日本\":x")?;
@@ -1135,65 +1118,17 @@ fn untag_after_full_tags_rebuild_leaves_no_stale_tag_of_escaped_type(
         &store.conn,
         &registry,
     )?;
-
-    untag(&store, &registry, "filename:a.txt", "\"日本\":x")?;
-
-    let expected = vec!["日本:y".to_string()];
-    assert_eq!(
-        table_and_short_names(&store, &registry, "tag:\"日本:*\"")?,
-        (expected.clone(), expected)
-    );
-    Ok(())
-}
-
-#[test]
-fn type_with_slash_is_tagged_and_found_in_tags_dictionary() -> anyhow::Result<()>
-{
-    let (store, registry, _dir) = setup_with_files(&["a.txt"]);
-    tag(&store, &registry, "filename:a.txt", "\"a/b\":q")?;
-
-    let expected = vec!["a/b:q".to_string()];
-    assert_eq!(
-        table_and_short_names(&store, &registry, "tag:\"a/b:*\"")?,
-        (expected.clone(), expected)
-    );
-    Ok(())
-}
-
-#[test]
-fn edit_type_candidates_name_escaped_partition_types_by_type_name(
-) -> anyhow::Result<()> {
-    let (store, registry, _dir) = setup_with_files(&["a.txt"]);
-    tag(&store, &registry, "filename:a.txt", "\"日本\":x")?;
-    ttfm::db::tags::generate_tags_hive_partitioned(
-        &store,
-        &store.conn,
-        &registry,
-    )?;
-
     let types = ttfm::autocomplete::fetch_allowed_edit_types(
         &store, &registry, "", false,
     );
     assert!(types.contains(&"日本".to_string()), "{types:?}");
     assert!(!types.iter().any(|t| t.contains('%')), "{types:?}");
-    Ok(())
-}
 
-#[test]
-fn tag_pattern_finds_tags_of_types_containing_colon_in_table_view(
-) -> anyhow::Result<()> {
-    let (store, registry, _dir) = setup_with_files(&["a.txt", "b.txt"]);
-    tag(&store, &registry, "filename:a.txt", "\"a:b\":c")?;
-    tag(&store, &registry, "filename:b.txt", "a:\"b:d\"")?;
-
-    let sorted = |query: &str| -> anyhow::Result<Vec<String>> {
-        let mut found = names(&store, &registry, query)?;
-        found.sort();
-        Ok(found)
-    };
-    assert_eq!(sorted("tag:\"a:b:*\"")?, ["a:b:c", "a:b:d"]);
-    assert_eq!(sorted("tag:\"a:*\"")?, ["a:b:c", "a:b:d"]);
-    assert_eq!(sorted("tag:\"a:b:c\"")?, ["a:b:c"]);
+    untag(&store, &registry, "filename:a.txt", "\"日本\":x")?;
+    assert_eq!(
+        table_and_short_names(&store, &registry, "tag:\"日本:*\"")?,
+        in_both(&["日本:y"])
+    );
     Ok(())
 }
 
@@ -1221,7 +1156,7 @@ fn tag_pattern_finds_tag_of_numeric_type_when_no_other_type_exists(
     let store = Store::open(dir.path().join("db"))?;
     Indexer::new(&store, &registry).initialize_tables()?;
     ttfm::edit::create_note(&store, &registry, "hello")?;
-    tag(&store, &registry, "item_kind:note", "2024:x")?;
+    tag(&store, &registry, "itemfile_type:text", "2024:x")?;
 
     assert_eq!(
         table_and_short_names(&store, &registry, "tag:\"2024:*\"")?,
@@ -1231,36 +1166,32 @@ fn tag_pattern_finds_tag_of_numeric_type_when_no_other_type_exists(
 }
 
 #[test]
-fn second_tag_of_type_with_long_escaped_name_reaches_tags_dictionary(
+fn tag_pattern_finds_tags_of_types_with_special_or_long_names(
 ) -> anyhow::Result<()> {
     let (store, registry, _dir) = setup_with_files(&["a.txt", "b.txt"]);
-    let ty = "日".repeat(27);
-    tag(&store, &registry, "filename:a.txt", &format!("\"{ty}\":x"))?;
-    tag(&store, &registry, "filename:b.txt", &format!("\"{ty}\":y"))?;
+    let long = "日".repeat(27);
+    let too_long = format!("\"{long}日\":x");
+    assert!(tag(&store, &registry, "filename:a.txt", &too_long).is_err());
+    assert!(names(&store, &registry, &too_long)?.is_empty());
 
-    let (x, y) = (format!("{ty}:x"), format!("{ty}:y"));
-    assert_eq!(
-        sorted_table_and_short_names(
-            &store,
-            &registry,
-            &format!("tag:\"{ty}:*\"")
-        )?,
-        in_both(&[&x, &y])
-    );
-    Ok(())
-}
-
-#[test]
-fn tag_of_type_too_long_for_partition_directory_is_rejected_before_writing(
-) -> anyhow::Result<()> {
-    let (store, registry, _dir) = setup_with_files(&["a.txt"]);
-    let ty = "日".repeat(28);
-
-    assert!(
-        tag(&store, &registry, "filename:a.txt", &format!("\"{ty}\":x"))
-            .is_err()
-    );
-    assert!(names(&store, &registry, &format!("\"{ty}\":x"))?.is_empty());
+    let on_a = format!("\"a/b\":q \"a:b\":c \"{long}\":x");
+    let on_b = format!("a:\"b:d\" \"{long}\":y");
+    tag(&store, &registry, "filename:a.txt", &on_a)?;
+    tag(&store, &registry, "filename:b.txt", &on_b)?;
+    let (x, y) = (format!("{long}:x"), format!("{long}:y"));
+    let found = |pattern: &str| {
+        let q = format!("tag:\"{pattern}\"");
+        sorted_table_and_short_names(&store, &registry, &q)
+    };
+    assert_eq!(found("a/b:*")?, in_both(&["a/b:q"]));
+    assert_eq!(found(&format!("{long}:*"))?, in_both(&[&x, &y]));
+    for (pattern, expected) in [
+        ("a:b:*", vec!["a:b:c", "a:b:d"]),
+        ("a:*", vec!["a:b:c", "a:b:d"]),
+        ("a:b:c", vec!["a:b:c"]),
+    ] {
+        assert_eq!(found(pattern)?.0, expected, "{pattern}");
+    }
     Ok(())
 }
 
@@ -1295,10 +1226,10 @@ fn tag_pattern_results_equal_glob_match_over_all_tags() -> anyhow::Result<()> {
         ("6.txt", "xyz:6"),
     ];
     let files: Vec<&str> = tagged.iter().map(|(f, _)| *f).collect();
-    let (store, registry, _dir) = setup_with_files(&files);
-    for (file, tag_q) in tagged {
-        tag(&store, &registry, &format!("filename:{file}"), tag_q)?;
-    }
+    let (store, registry, dir) = setup_with_files(&files);
+    let root = dir.path().canonicalize()?.join("files");
+    let specs = tagged.map(|(file, tag_q)| (root.join(file), tag_q));
+    crate::cases::apply_tags_batch(&store, &registry, &specs)?;
     let all = names(&store, &registry, "tag:\"*\"")?;
 
     for pattern in [
@@ -1381,15 +1312,15 @@ fn complete(
 }
 
 fn fetch_rank(store: &Store, spec: &str) -> Option<i64> {
-    let content = spec
+    let def = spec
         .strip_prefix("tag:\"")
         .and_then(|s| s.strip_suffix('"'))?;
-    let path = store.path_for_target(TargetTable::ItemReferences);
+    let path = store.path_for_target(TargetTable::Definitions);
     let sql = format!(
         "SELECT rank FROM read_parquet('{}') \
-         WHERE item_kind = 'tag' AND content = '{}'",
+         WHERE item_kind = 'tag' AND definition = '{}'",
         path.to_string_lossy().replace('\'', "''"),
-        content.replace('\'', "''"),
+        def.replace('\'', "''"),
     );
     store.conn.query_row(&sql, [], |r| r.get(0)).ok()
 }

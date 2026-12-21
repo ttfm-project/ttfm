@@ -21,7 +21,9 @@
 
 use crate::db::{
     BiticalType, Col, CustomFunc,
-    Pronoun::{Agg, Representative, Scalar, Stored, Sub, Volatile},
+    Pronoun::{
+        self, Agg, Key, Representative, Scalar, Stored, Sub, TopItems, Volatile,
+    },
     QueryResultCol, Src, Val,
 };
 use crate::query::ast::Candidate;
@@ -304,10 +306,7 @@ pub(crate) fn build_registered_definition_pick_sql(
     if !resolved.recorded {
         q.and_where(Expr::val(1).eq(0));
     }
-    q.with_cte(stored_cte(
-        storage.item_references.as_deref(),
-        resolved.kind,
-    ));
+    q.with_cte(stored_cte(storage.definitions.as_deref(), resolved.kind));
     q
 }
 
@@ -350,13 +349,11 @@ impl DefinitionBranch {
         q
     }
 
-    pub(crate) fn fetch_sql(
+    pub(crate) fn keys_sql(
         &self,
-        src: &Src,
         storage: &DefinitionStorage,
-        short: bool,
     ) -> SelectStatement {
-        let mut q = build_definition_fetch_sql(src, &self.def, storage, short);
+        let mut q = build_definition_keys_sql(&self.def, storage);
         apply_name_filters(
             &mut q,
             Expr::col((Sub, Col::Name)).into(),
@@ -408,16 +405,90 @@ fn apply_name_filters(
     }
 }
 
+fn definition_origin_expr(
+    resolved: &ResolvedDefinition,
+) -> sea_query::SimpleExpr {
+    let builtin: &'static str = Val::Builtin.into();
+    let user: &'static str = Val::User.into();
+    let plugin_names: Vec<&str> = resolved
+        .candidates
+        .iter()
+        .filter(|c| {
+            matches!(c.id, ItemId::Settling(crate::types::Origin::Plugin, _))
+        })
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut origin_value = CaseStatement::new();
+    if !plugin_names.is_empty() {
+        let plugin: &'static str = Val::Plugin.into();
+        origin_value = origin_value
+            .case(Expr::col((Sub, Col::Name)).is_in(plugin_names), plugin);
+    }
+    origin_value
+        .case(Expr::col((Sub, Col::ItemId)).is_not_null(), builtin)
+        .finally(user)
+        .into()
+}
+
+fn build_volatile_def_tags(
+    kind_expr: sea_query::SimpleExpr,
+    name_expr: sea_query::SimpleExpr,
+    origin_expr: sea_query::SimpleExpr,
+) -> sea_query::SimpleExpr {
+    let builtin: &'static str = Val::Builtin.into();
+    CustomFunc::list_value([
+        CustomFunc::struct_pack_tag(
+            Expr::val(Col::Type.as_str()).into(),
+            CustomFunc::union_value(BiticalType::String, kind_expr),
+            Expr::val(builtin).into(),
+        ),
+        CustomFunc::struct_pack_tag(
+            Expr::val(Col::Name.as_str()).into(),
+            CustomFunc::union_value(BiticalType::String, name_expr),
+            Expr::val(builtin).into(),
+        ),
+        CustomFunc::struct_pack_tag(
+            Expr::val(Col::Origin.as_str()).into(),
+            CustomFunc::union_value(BiticalType::String, origin_expr),
+            Expr::val(builtin).into(),
+        ),
+    ])
+}
+
+/// 定義枝の軽量キー行（7列: item_id, rank, item_kind, representative, name,
+/// kind, val）。UNION 重複排除・ORDER BY・LIMIT を重い tags 配列構築前に
+/// 済ませるために使う。
+pub(crate) fn build_definition_keys_sql(
+    resolved: &ResolvedDefinition,
+    storage: &DefinitionStorage,
+) -> SelectStatement {
+    Query::select()
+        .column((Sub, Col::ItemId))
+        .column((Sub, Col::Rank))
+        .column((Sub, Col::ItemKind))
+        .expr_as(
+            CustomFunc::as_representative(Expr::col((Sub, Col::Name))),
+            Representative,
+        )
+        .column((Sub, Col::Name))
+        .expr_as(Expr::val(resolved.kind.as_str()), Pronoun::Kind)
+        .expr_as(definition_origin_expr(resolved), Pronoun::Val)
+        .from_subquery(build_definition_rows(resolved, storage), Sub)
+        .and_where(name_condition(&resolved.pattern, resolved.exact))
+        .to_owned()
+}
+
 /// 定義アイテムを name で絞り込んだ fetch SQL（tags・representative・name 付き）。
 /// 列順は src 由来の items fetch（definition union 用の列追加後）と位置を
 /// 揃える: item_id, rank, item_kind, tags, representative, name。
 /// name 列は UNION 後の並び替え専用（デコードには使わない）。
 /// tags は DB にタグ行があるか（実タグの LEFT JOIN 結果が NULL か）で
-/// 判別する。DBから取得した定義行は必ずタグ行（content 行）を持つため
+/// 判別する。DBから取得した定義行は必ずタグ行（definition 行）を持つため
 /// 実 EAV タグを載せ、タグ行を持たない行（組み込みの固定 Sys id・
 /// 使用中の型/タグ等）は type/name/origin タグをクエリ時に組み立てる。
 /// limit/offset は適用しない（Or で他枝と UNION した後にまとめて適用するため、
 /// 呼び出し側が責任を持つ）。
+#[cfg(test)]
 pub(crate) fn build_definition_fetch_sql(
     src: &Src,
     resolved: &ResolvedDefinition,
@@ -432,7 +503,6 @@ pub(crate) fn build_definition_fetch_sql(
         q.expr_as(CustomFunc::empty_tag_list(), QueryResultCol::Tags);
     } else {
         let kind = resolved.kind;
-        let candidates = &resolved.candidates;
         let union_val = CustomFunc::eav_union_value();
         let struct_expr = CustomFunc::struct_pack_tag(
             Expr::col(Col::Type).into(),
@@ -443,55 +513,16 @@ pub(crate) fn build_definition_fetch_sql(
             .column(Col::ItemId)
             .expr_as(CustomFunc::list(struct_expr), QueryResultCol::Tags)
             .from(src)
+            .and_where(Expr::col(Col::ItemKind).eq(kind.as_str()))
             .group_by_col(Col::ItemId)
             .to_owned();
-        let builtin: &'static str = Val::Builtin.into();
-        let user: &'static str = Val::User.into();
-        let plugin_names: Vec<&str> = candidates
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c.id,
-                    ItemId::Settling(crate::types::Origin::Plugin, _)
-                )
-            })
-            .map(|c| c.name.as_str())
-            .collect();
-        let mut origin_value = CaseStatement::new();
-        if !plugin_names.is_empty() {
-            let plugin: &'static str = Val::Plugin.into();
-            origin_value = origin_value
-                .case(Expr::col((Sub, Col::Name)).is_in(plugin_names), plugin);
-        }
-        let origin_value = origin_value
-            .case(Expr::col((Sub, Col::ItemId)).is_not_null(), builtin)
-            .finally(user);
-        let volatile_type_tag = CustomFunc::list_value([
-            CustomFunc::struct_pack_tag(
-                Expr::val(Col::Type.as_str()).into(),
-                CustomFunc::union_value(
-                    BiticalType::String,
-                    Expr::val(kind.as_str()),
-                ),
-                Expr::val(builtin).into(),
-            ),
-            CustomFunc::struct_pack_tag(
-                Expr::val(Col::Name.as_str()).into(),
-                CustomFunc::union_value(
-                    BiticalType::String,
-                    Expr::col((Sub, Col::Name)),
-                ),
-                Expr::val(builtin).into(),
-            ),
-            CustomFunc::struct_pack_tag(
-                Expr::val(Col::Origin.as_str()).into(),
-                CustomFunc::union_value(BiticalType::String, origin_value),
-                Expr::val(builtin).into(),
-            ),
-        ]);
+        let volatile_type_tag = build_volatile_def_tags(
+            Expr::val(kind.as_str()).into(),
+            Expr::col((Sub, Col::Name)).into(),
+            definition_origin_expr(resolved),
+        );
         let attach_item_tags = storage.attach_item_tags
-            && (storage.item_references.is_some()
-                || storage.tags_dir.is_some());
+            && (storage.definitions.is_some() || storage.tags_dir.is_some());
         if !attach_item_tags {
             q.expr_as(volatile_type_tag, QueryResultCol::Tags);
             q.expr_as(
@@ -572,24 +603,68 @@ pub(crate) fn build_definitions_count_sql(
         .to_owned()
 }
 
-/// 定義枝（と src 由来枝）の fetch SQL 群を UNION で束ね、並び替えと
-/// limit/offset を UNION 後に適用する。各枝は build_definition_fetch_sql と
-/// 同一の列順であること。
-///
-/// 並び替えは `orders`（明示的な並び順）を先頭に適用し、既定の並び
-/// （rank DESC, name ASC NULLS LAST, item_id DESC NULLS LAST）を
-/// タイブレーカーとして残す。name は定義行では EAV タグではなく列として
-/// 持つ（id 未確定の行はタグ行を持たない）ため、name キーは列に読み替える。
+fn map_def_item_orders(
+    orders: &[crate::query::lens_resolver::ItemOrder],
+) -> Vec<ItemOrder> {
+    use crate::query::lens_resolver::{ItemOrderKey, ResolvedOrder};
+    orders
+        .iter()
+        .map(|o| match &o.key {
+            ItemOrderKey::Tag { tag_type, .. }
+                if tag_type == Col::Name.as_str() =>
+            {
+                ResolvedOrder {
+                    key: ItemOrderKey::Column(Col::Name),
+                    desc: o.desc,
+                }
+            }
+            _ => o.clone(),
+        })
+        .collect()
+}
+
+fn apply_def_tie_breaker(q: &mut SelectStatement, table: Option<Pronoun>) {
+    use sea_query::{NullOrdering, Order};
+    match table {
+        Some(t) => {
+            q.order_by((t, Col::Rank), Order::Desc)
+                .order_by_with_nulls(
+                    (t, Col::Name),
+                    Order::Asc,
+                    NullOrdering::Last,
+                )
+                .order_by_with_nulls(
+                    (t, Col::ItemId),
+                    Order::Desc,
+                    NullOrdering::Last,
+                );
+        }
+        None => {
+            q.order_by(Col::Rank, Order::Desc)
+                .order_by_with_nulls(Col::Name, Order::Asc, NullOrdering::Last)
+                .order_by_with_nulls(
+                    Col::ItemId,
+                    Order::Desc,
+                    NullOrdering::Last,
+                );
+        }
+    }
+}
+
+/// 定義枝（と src 由来枝）の軽量キー SQL 群を UNION (Distinct) で束ね、
+/// 並び替えと limit/offset を適用した後に、生き残った行のみへ tags を結合する。
+/// 各枝は build_definition_keys_sql と同一の 7 列順であること。
 pub(crate) fn build_add_definitions_sql(
     src: &Src,
     branches: Vec<SelectStatement>,
     orders: &[crate::query::lens_resolver::ItemOrder],
     n: usize,
     offset: usize,
+    short: bool,
+    attach_tags: bool,
 ) -> SelectStatement {
     use super::util::wrap_in_subquery_star;
-    use crate::query::lens_resolver::{ItemOrderKey, ResolvedOrder};
-    use sea_query::{NullOrdering, Order};
+    use crate::db::Pronoun::View;
 
     let unioned = branches
         .into_iter()
@@ -600,33 +675,17 @@ pub(crate) fn build_add_definitions_sql(
         })
         .expect("branches must not be empty");
 
-    let mut q = if orders.is_empty() {
+    let mapped_orders = map_def_item_orders(orders);
+    let mut top_q = if orders.is_empty() {
         unioned
     } else {
-        // EAV タグ値の相関サブクエリから UNION 行の item_id を参照するため
-        // サブクエリで包んで別名を付ける。
-        use crate::db::Pronoun::View;
         let mut outer = Query::select()
             .column(sea_query::Asterisk)
             .from_subquery(unioned, View)
             .to_owned();
-        let mapped: Vec<ItemOrder> = orders
-            .iter()
-            .map(|o| match &o.key {
-                ItemOrderKey::Tag { tag_type, .. }
-                    if tag_type == Col::Name.as_str() =>
-                {
-                    ResolvedOrder {
-                        key: ItemOrderKey::Column(Col::Name),
-                        desc: o.desc,
-                    }
-                }
-                _ => o.clone(),
-            })
-            .collect();
         super::order::apply_item_order(
             &mut outer,
-            &mapped,
+            &mapped_orders,
             src,
             Expr::col((View, Col::ItemId)).into(),
             &[
@@ -636,27 +695,136 @@ pub(crate) fn build_add_definitions_sql(
         );
         outer
     };
-    q.order_by(Col::Rank, Order::Desc)
-        .order_by_with_nulls(Col::Name, Order::Asc, NullOrdering::Last)
-        .order_by_with_nulls(Col::ItemId, Order::Desc, NullOrdering::Last);
+    apply_def_tie_breaker(&mut top_q, None);
     if n > 0 {
-        q.limit((n + 1) as u64);
+        top_q.limit((n + 1) as u64);
     }
     if offset > 0 {
-        q.offset(offset as u64);
+        top_q.offset(offset as u64);
     }
+
+    if short || !attach_tags {
+        let tags_expr = if short {
+            CustomFunc::empty_tag_list()
+        } else {
+            build_volatile_def_tags(
+                Expr::col((Sub, Pronoun::Kind)).into(),
+                Expr::col((Sub, Col::Name)).into(),
+                Expr::col((Sub, Pronoun::Val)).into(),
+            )
+        };
+        let mut q = Query::select();
+        q.column((Sub, Col::ItemId))
+            .column((Sub, Col::Rank))
+            .column((Sub, Col::ItemKind))
+            .expr_as(tags_expr, QueryResultCol::Tags)
+            .column((Sub, Representative))
+            .column((Sub, Col::Name))
+            .from_subquery(top_q, Sub);
+        if !orders.is_empty() {
+            super::order::apply_item_order(
+                &mut q,
+                &mapped_orders,
+                src,
+                Expr::col((Sub, Col::ItemId)).into(),
+                &[
+                    Expr::col((Sub, Col::ItemId)).into(),
+                    Expr::col((Sub, Col::Name)).into(),
+                ],
+            );
+        }
+        apply_def_tie_breaker(&mut q, Some(Sub));
+        return q;
+    }
+
+    let mut with_clause = WithClause::new();
+    with_clause.cte(
+        CommonTableExpression::new()
+            .query(top_q)
+            .table_name(TopItems)
+            .to_owned(),
+    );
+    let top_ids = Query::select()
+        .column(Col::ItemId)
+        .from(TopItems)
+        .and_where(Expr::col(Col::ItemId).is_not_null())
+        .to_owned();
+    let union_val = CustomFunc::eav_union_value();
+    let struct_expr = CustomFunc::struct_pack_tag(
+        Expr::col(Col::Type).into(),
+        union_val,
+        Expr::col(Col::Origin).into(),
+    );
+    let tags_agg = Query::select()
+        .expr_as(Expr::col(Col::ItemId), Key)
+        .expr_as(CustomFunc::list(struct_expr), QueryResultCol::Tags)
+        .from(src)
+        .and_where(Expr::col(Col::ItemId).in_subquery(top_ids))
+        .group_by_col(Col::ItemId)
+        .to_owned();
+    with_clause.cte(
+        CommonTableExpression::new()
+            .query(tags_agg)
+            .table_name(Agg)
+            .to_owned(),
+    );
+    let volatile_tags = build_volatile_def_tags(
+        Expr::col((TopItems, Pronoun::Kind)).into(),
+        Expr::col((TopItems, Col::Name)).into(),
+        Expr::col((TopItems, Pronoun::Val)).into(),
+    );
+    let stored_tags = Func::coalesce([
+        Expr::col((Agg, QueryResultCol::Tags)).into(),
+        CustomFunc::list_value([]),
+    ]);
+    let mut q = Query::select();
+    q.column((TopItems, Col::ItemId))
+        .column((TopItems, Col::Rank))
+        .column((TopItems, Col::ItemKind))
+        .expr_as(
+            Expr::case(
+                Expr::col((TopItems, Pronoun::Kind))
+                    .is_not_null()
+                    .and(Expr::col((Agg, QueryResultCol::Tags)).is_null()),
+                volatile_tags,
+            )
+            .finally(stored_tags),
+            QueryResultCol::Tags,
+        )
+        .column((TopItems, Representative))
+        .column((TopItems, Col::Name))
+        .from(TopItems)
+        .join(
+            JoinType::LeftJoin,
+            Agg,
+            Expr::col((TopItems, Col::ItemId)).equals((Agg, Key)),
+        );
+    if !orders.is_empty() {
+        super::order::apply_item_order(
+            &mut q,
+            &mapped_orders,
+            src,
+            Expr::col((TopItems, Col::ItemId)).into(),
+            &[
+                Expr::col((TopItems, Col::ItemId)).into(),
+                Expr::col((TopItems, Col::Name)).into(),
+            ],
+        );
+    }
+    apply_def_tie_breaker(&mut q, Some(TopItems));
+    q.with_cte(with_clause);
     q
 }
 
-fn stored_cte(item_references: Option<&Path>, kind: ItemKind) -> WithClause {
+fn stored_cte(definitions: Option<&Path>, kind: ItemKind) -> WithClause {
     use crate::db::Tbl;
     use crate::util;
 
     let mut with_clause = WithClause::new();
-    let stored_q = if let Some(ir_path) = item_references {
+    let stored_q = if let Some(def_path) = definitions {
         Query::select()
             .column(Col::ItemId)
-            .expr_as(Expr::col(Col::Content), Col::Name)
+            .expr_as(Expr::col(Col::Definition), Col::Name)
             .expr_as(
                 Func::coalesce([
                     Expr::col(Col::Rank).into(),
@@ -665,8 +833,8 @@ fn stored_cte(item_references: Option<&Path>, kind: ItemKind) -> WithClause {
                 Col::Rank,
             )
             .from_subquery(
-                util::parquet_query(&ir_path.to_string_lossy()),
-                Tbl::ItemReferences,
+                util::parquet_query(&def_path.to_string_lossy()),
+                Tbl::Definitions,
             )
             .and_where(Expr::col(Col::ItemKind).eq(kind.as_str()))
             .to_owned()
@@ -703,8 +871,7 @@ pub(crate) fn build_definition_rows(
     resolved: &ResolvedDefinition,
     storage: &DefinitionStorage,
 ) -> SelectStatement {
-    let with_clause =
-        stored_cte(storage.item_references.as_deref(), resolved.kind);
+    let with_clause = stored_cte(storage.definitions.as_deref(), resolved.kind);
     let name_col = if matches!(resolved.kind, ItemKind::Tag) {
         Col::TypedTag
     } else {
@@ -857,13 +1024,12 @@ mod tests {
         )
     }
 
-    fn storage_with_item_references() -> (tempfile::TempDir, DefinitionStorage)
-    {
+    fn storage_with_definitions() -> (tempfile::TempDir, DefinitionStorage) {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("item_references.parquet");
+        let path = dir.path().join("definitions.parquet");
         std::fs::File::create(&path).unwrap();
         let storage = DefinitionStorage {
-            item_references: Some(path),
+            definitions: Some(path),
             ..DefinitionStorage::default()
         };
         (dir, storage)
@@ -871,7 +1037,7 @@ mod tests {
 
     #[test]
     fn definition_rows_offset_unregistered_rank_and_default_stored_rank() {
-        let (_dir, storage) = storage_with_item_references();
+        let (_dir, storage) = storage_with_definitions();
         let sql = build_definition_rows(&type_glob_resolved(), &storage)
             .to_string(PostgresQueryBuilder);
         assert!(sql.contains(r#""rank" - 20"#), "{sql}");
@@ -880,7 +1046,7 @@ mod tests {
 
     #[test]
     fn registered_pick_reads_only_stored_rows() {
-        let (_dir, storage) = storage_with_item_references();
+        let (_dir, storage) = storage_with_definitions();
         let sql = build_registered_definition_pick_sql(
             &type_glob_resolved(),
             &storage,
@@ -919,7 +1085,7 @@ mod tests {
 
     fn indexed_storage(tags_dir: std::path::PathBuf) -> DefinitionStorage {
         DefinitionStorage {
-            item_references: None,
+            definitions: None,
             tags_dir: Some(tags_dir),
             indexed: true,
             attach_item_tags: true,
@@ -1020,6 +1186,92 @@ mod tests {
         .to_string(PostgresQueryBuilder);
         assert!(!sql.contains("LEFT JOIN"), "{sql}");
         assert!(sql.contains("list_value()"), "{sql}");
+    }
+
+    #[test]
+    fn test_mixed_star_query_attaches_tags_only_after_top_items_limit() {
+        use crate::query::lens_resolver::Resolver;
+        use crate::tag::TagRegistry;
+
+        let temp = tempfile::tempdir().unwrap();
+        let tags_dir = temp.path().join("tags");
+        touch_origin_part(&tags_dir, "file", "extension");
+        let registry = TagRegistry::with_standard();
+        for q in ["*:*", "origin:*"] {
+            let resolver = Resolver::new_nowarn(q, &registry)
+                .unwrap()
+                .with_store_tags_dir(Some(tags_dir.clone()));
+            let sql = crate::query::sql::build_fetch_sql(
+                &Src::OneView,
+                &resolver,
+                20,
+                0,
+            )
+            .unwrap()
+            .to_string(PostgresQueryBuilder);
+            assert!(
+                sql.contains("top_items"),
+                "missing top_items for {q}: {sql}"
+            );
+            assert!(
+                sql.contains("LIMIT 21"),
+                "missing LIMIT 21 for {q}: {sql}"
+            );
+            assert_eq!(
+                sql.matches("list(struct_pack").count(),
+                1,
+                "expected exactly one list(struct_pack) for {q}: {sql}"
+            );
+            assert!(
+                sql.contains(
+                    "IN (SELECT \"item_id\" FROM \"top_items\" \
+                     WHERE \"item_id\" IS NOT NULL)"
+                ),
+                "agg must filter by top_items for {q}: {sql}"
+            );
+
+            let short_resolver = resolver.with_short(true);
+            let short_sql = crate::query::sql::build_fetch_sql(
+                &Src::OneView,
+                &short_resolver,
+                20,
+                0,
+            )
+            .unwrap()
+            .to_string(PostgresQueryBuilder);
+            assert_eq!(
+                short_sql.matches("list(struct_pack").count(),
+                0,
+                "short SQL must not build tags for {q}: {short_sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_definition_fetch_sql_filters_tags_agg_by_item_kind() {
+        let resolved = ResolvedDefinition::for_tag(
+            ItemKind::Type,
+            TypedTag::new(crate::types::TagType::from("type"), "size"),
+            Vec::new(),
+            Vec::new(),
+            crate::rank::SystemRank::DEFAULT,
+        );
+        let storage = DefinitionStorage {
+            definitions: Some(PathBuf::from("/tmp/definitions.parquet")),
+            attach_item_tags: true,
+            ..Default::default()
+        };
+        let sql = build_definition_fetch_sql(
+            &Src::OneView,
+            &resolved,
+            &storage,
+            false,
+        )
+        .to_string(PostgresQueryBuilder);
+        assert!(
+            sql.contains(r#"WHERE "item_kind" = 'type' GROUP BY "item_id""#),
+            "tags_agg_sql must filter by item_kind: {sql}"
+        );
     }
 
     #[test]
@@ -1132,7 +1384,7 @@ mod tests {
             std::fs::File::create(part_dir.join("data.parquet")).unwrap();
         }
         let storage = DefinitionStorage {
-            item_references: None,
+            definitions: None,
             tags_dir: Some(tags_dir),
             indexed,
             attach_item_tags: true,

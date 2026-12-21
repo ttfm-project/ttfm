@@ -86,27 +86,40 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
 
 1.  **Scan Phase (並列メタデータ収集)**:
     - **高速並列トラバース**: `ignore` クレートを用いて、マルチスレッドでディレクトリ階層を走査する。
-    - **メタデータ取得**: 各ファイルについて、ファイルシステムから最新のメタデータ（Inode, Size, Mtime等）を取得する。
-    - **変更検知**: パス・Mtime・Size から `scan_hash` を算出し、変更されたファイルを検知。
+    - **メタデータ取得**: 各ファイルについて、ファイルシステムから最新のメタデータ（`file_id`, `btime`, `size`, `mtime`, `is_dir`
+    等）を取得する。
+      - シンボリックリンクはリンク先のメタデータを参照し、リンク先が不在の場合はスキップする。
+    - **変更検知**: パス・Mtime・Size・`file_id`・`btime` から `scan_hash` を算出し、変更されたファイルを検知する。
     - **一時保存**: 変更されたファイルを`current_scan.parquet`に、変更されていないファイルを `current_ids.parquet` に書き出す。
     - **管理ディレクトリの除外**: 通常走査では `$TTFM_HOME/itemfile/` および `$ttfm_villa` 配下を走査対象から除外する。
     - **Itemfile 専用走査**: `$TTFM_HOME/itemfile/` および `ttfm.toml` に登録された TTFM Villa のうち現在アクセス可能なCurrentVillaの `itemfile/` を専用経路で走査し、ディレクトリ名 `$item_id` から元の `item_id` を維持して配下の通常ファイル (`$item_id/<filename>`) 1件を取り込む（アンマウント等で不在の Villa はスキップし、想定外の複数ファイルやシンボリックリンクがあるスロットは警告の上でスキップする）。
 
 2.  **Diff Phase (Auditing)**:
-    - **Rediscover**: スキャン結果のうち、ファイルの識別子が`removed_files`内の識別子と等しいものを `file_references` へ戻し、`removed_files` から取り除く。
-    - **DiffAuditor** を用いて、`current_scan.parquet` (最新) と既存の Parquet ファイルを比較し、以下のカテゴリに分類する。
+    - **Rediscover**: `removed_files` のうち `(inode, btime)`（`btime` 取得不可時は `basename_scan_hash`）が一致する実体を`file_references` へ戻す。
+    - **DiffAuditor** を用いて、`current_scan.parquet` と既存データを比較する。
+      - 既存 Item との紐付けは `(file_id, btime)`一致を優先する。
+      - 一致しない場合も同パス上の置き換え保存であれば元の Item を引き継ぐ。
+      - 以下の通り分類を行う
         - **To Process**: 新規、または内容/Mtime/Size/ファイル名が変化したファイル。
-        - **DirChanged**: `basename_scan_hash` が一致しパスのみが変化したファイル（ディレクトリ移動のみ）。
-        - **Deleted**: インデックス済みのファイルのうち、今回の走査範囲内で失われているファイル。
+        - **DirChanged**: `(file_id, btime)` が不変で、パスのみが変化したファイル（ディレクトリ移動のみ）。
+        - **Deleted**: 走査範囲内で失われ、引き継ぎも行われなかったファイル。
 
 3.  **Triage Phase (Selection & Assembly)**:
     - **ItemTriager** を実行し、抽出されたメタデータを各テーブルへ振り分ける。
     - **Extraction**: **To Process** に対しては全 `TagFunction` の Index を実行してメタデータを抽出する。**DirChanged** に対してはパス依存（`TargetTable::TagsByLocation`）の `TagFunction` のみを実行し、`base_tags` の再抽出をスキップする。
     - **Triage**: 抽出された「生の値」を、ItemID の付与と共に、性質に応じて適切なバケツ（Entities/Locations/BaseTags/TagsByLocation）へ選別（トリアージ）する。
-    - **Itemfile の扱い**: Itemfile については `locations`・`tags_by_location`・`stem` を生成せず、`file_references`・`base_tags`（`stem` 除く、`<filename>` 由来の `origin:file` の `name` を含む）・プラグインタグ・`itemfile:<実ファイルのフルパス>` を更新する。
+    - **Itemfile の扱い**: 
+      - `locations`・`tags_by_location`・`stem` は生成しない。
+      - 以下の対象を更新
+        - `file_references` 
+        - `base_tags`
+          - `<filename>` 由来の `name`, `itemfile`, `itemfile_type`, プラグインタグ
+      - `itemfile_type` は`itemfile`の対象ファイルを UTF-8 検証し、`binary` / `text` に分類。
+        - `user_tags` に`itemfile_type:gztext` がある間は `base_tags` 側へ`itemfile_type`を書かない。
 
 4.  **Merge Phase (Integration)**:
     - 既存データ、新規抽出データ、および更新された場所情報をDuckDB上で統合し、最終的な `removed_files`, `file_references`, `locations`, `base_tags`, `tags_by_location` 等のParquetファイルを更新・保存する。
+    - 完了時、誤判定となる可能性があるものの件数を報告する(同パス置き換えで引き継いだ件数等)
 
 ### 5.2 検索システム (`ttfm search`)
 
@@ -128,13 +141,13 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
         -   **型チェック**: 演算の論理的な妥当性検証。
 
 3.  **DataBase Resolution Phase (DB解決)**:
-    -   **Lens** が論理ノードをデータベース上のスキーマ (OneView) へマッピングする。
+    -   **Lens** が論理ノードをデータソース（OneView / Tags / Itemfile）へマッピングする。
     -   **機能**:
-        -   **所在の解決**: タグが「行データ (Type/Label)」か「列データ (Metadata)」かを判別する。
+        -   **所在の解決**: タグが「行データ (Type/Label)」か「列データ (Metadata)」か「Itemfile (`itemdata`等)」かを判別する。
         -   **抽象化**: ストレージ構造の違い（`label_str`, `label_int` 等のデータ型カラムや、`item_kind`, `rank` 等の特殊カラム）を隠蔽し、統一的なアクセスを提供する。
 
-4.  **Fetching Phase (OneViewからのデータ取得)**:
-    -   **Fetcher** が解決済みのクエリから SQL を構築し、DuckDB に対して実行する。
+4.  **Fetching Phase (データ取得)**:
+    -   **Fetcher** が Lens の解決結果に基づきデータを取得する。
     -   **機能**:
         - **動的 SQL 構築**: Lens の解決結果に基づき、最適な SELECT 文や集約クエリを生成する。
         - **取得**: クエリを実行し、アイテムとタグを構造体SearchResultに格納する。
@@ -170,13 +183,19 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
 
 - **フォーマット**: Parquet 形式。KV Metadata にクエリ情報等を保持。
 - **ライフサイクル**:
-    -   **生成**: `has_more = true` 時に非同期生成。
+    -   **生成**: `has_more = true` 時に非同期生成。(itemdata: を含むクエリは対象外)
     -   **無効化**: インデックス更新時に全削除。
     -   **削除**: 容量制限 (LRU) による自動削除。
 
 #### 5.2.4 検索における `name` の扱い
 - 2.3に記載の通り、クエリ `name:foo` は、任意の名称にマッチする。
 - ファイル名のみ対象とする場合は `filename:foo` を使用する。
+
+#### 5.2.6 検索における `itemdata` の扱い
+- 対象は `itemfile_type:text` / `gztext` の `Itemfile` 本文（`gztext` は展開）。
+- 存在確認（`itemdata:`）、文字列比較、glob、Projection、集合演算に使用可能。
+  - 空本文 `""` は `itemdata:*` に一致しない。
+  - 上限は1ファイル16MiB以内。
 
 #### 5.2.5 検索におけるエラー
 検索することによって以下のエラーが発生しうる
@@ -200,7 +219,7 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
 - 7: `mtime`
 - 6: `parentdir`
 - 5: `item_kind`
-- 4: `content`
+- 4: `definition`
 - 2: `filename`
 - 0: 未指定（デフォルト。その他システムタグ・ユーザータグ）
 - -1: `path`, `itemfile`

@@ -43,12 +43,11 @@ define_cases! {
     integration_note_tagging: {
         setup: |_dir| Ok(()),
         modify: Some(|store, registry, _dir| {
-            tagging::add_item(store, registry, "note", "Meeting Memo")?;
             ttfm::edit::edit(
                 store,
                 registry,
-                "item_kind:note",
-                Some("category:meeting"),
+                "new:::",
+                Some("itemdata:\"Meeting Memo\" category:meeting"),
                 ttfm::edit::QueryType::Tag,
                 None,
                 ttfm::edit::WriteOptions::noconfirm(),
@@ -57,11 +56,11 @@ define_cases! {
             Ok(())
         }),
         format_query: |q, _| q.to_string(),
-        query: "category:meeting & item_kind:note",
+        query: "category:meeting & itemdata:",
         assert: |res, _dir| {
+            assert!(res.has_projection_results());
             assert_eq!(res.results.len(), 1);
-            assert_eq!(res.results[0].item_kind, ttfm::ItemKind::Note);
-            assert_eq!(res.results[0].primary_value().unwrap_or_default(), "Meeting Memo");
+            assert_eq!(res.results[0].raw_repr(), "Meeting Memo");
             Ok(())
         },
     },

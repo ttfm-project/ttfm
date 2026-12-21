@@ -149,19 +149,27 @@ pub(crate) fn count_definitions(
 pub(crate) fn add_definitions(
     src: &crate::db::Src,
     branches: &[crate::query::sql::definition::DefinitionBranch],
-    items_fetch: Option<sea_query::SelectStatement>,
+    items_keys: Option<sea_query::SelectStatement>,
     n: usize,
     offset: usize,
     orders: &[crate::query::lens_resolver::ItemOrder],
     storage: &crate::query::lens_resolver::DefinitionStorage,
     short: bool,
 ) -> sea_query::SelectStatement {
-    let mut sqls: Vec<sea_query::SelectStatement> = branches
-        .iter()
-        .map(|b| b.fetch_sql(src, storage, short))
-        .collect();
-    sqls.extend(items_fetch);
+    let has_items = items_keys.is_some();
+    let mut sqls: Vec<sea_query::SelectStatement> =
+        branches.iter().map(|b| b.keys_sql(storage)).collect();
+    sqls.extend(items_keys);
+    let attach_tags = has_items
+        || (storage.attach_item_tags
+            && (storage.definitions.is_some() || storage.tags_dir.is_some()));
     crate::query::sql::definition::build_add_definitions_sql(
-        src, sqls, orders, n, offset,
+        src,
+        sqls,
+        orders,
+        n,
+        offset,
+        short,
+        attach_tags,
     )
 }

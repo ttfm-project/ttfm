@@ -22,14 +22,20 @@ use crate::util::{self, ExecuteSql, IdenExt, ParquetExt, SelectExt};
 use anyhow::Result;
 use sea_query::{Expr, PostgresQueryBuilder, Query};
 
-/// 新しいアイテム（Type, Label, Note等）をデータベースに追加します。
+/// 新しいアイテム（Type, Tag, Item）をデータベースに追加します。
 pub fn add_item(
     store: &Store,
     registry: &TagRegistry,
     kind: &str,
-    content: &str,
+    definition: &str,
 ) -> Result<i64> {
-    let path = store.path_for_target(TargetTable::ItemReferences);
+    let is_def = matches!(kind, "type" | "tag");
+    let target = if is_def {
+        TargetTable::Definitions
+    } else {
+        TargetTable::ItemReferences
+    };
+    let path = store.path_for_target(target);
     if !path.exists() {
         return Err(anyhow::anyhow!(
             "Item entities table not found. Please run index first."
@@ -42,11 +48,19 @@ pub fn add_item(
     let temp_table = Tbl::Item;
     util::parquet_query(&path_str).create_table_as(&store.conn, temp_table)?;
 
-    Query::insert()
-        .into_table(temp_table)
-        .columns([Col::ItemId, Col::ItemKind, Col::Content])
-        .values_panic([new_id.into(), kind.into(), content.into()])
-        .execute(&store.conn)?;
+    if is_def {
+        Query::insert()
+            .into_table(temp_table)
+            .columns([Col::ItemId, Col::ItemKind, Col::Definition])
+            .values_panic([new_id.into(), kind.into(), definition.into()])
+            .execute(&store.conn)?;
+    } else {
+        Query::insert()
+            .into_table(temp_table)
+            .columns([Col::ItemId, Col::ItemKind])
+            .values_panic([new_id.into(), kind.into()])
+            .execute(&store.conn)?;
+    }
 
     Query::select()
         .column(sea_query::Asterisk)
@@ -58,7 +72,7 @@ pub fn add_item(
 
     refresh_view(store, registry)?;
     if kind == "tag" {
-        if let Some((tag_type, _)) = content.split_once(':') {
+        if let Some((tag_type, _)) = definition.split_once(':') {
             crate::db::tags::update_tags_partitions(
                 store,
                 &store.conn,
@@ -74,23 +88,26 @@ pub fn get_or_create_item(
     store: &Store,
     registry: &TagRegistry,
     kind: &str,
-    content: &str,
+    definition: &str,
 ) -> Result<i64> {
-    let path = store.path_for_target(TargetTable::ItemReferences);
+    if !matches!(kind, "type" | "tag") {
+        return add_item(store, registry, kind, definition);
+    }
+    let path = store.path_for_target(TargetTable::Definitions);
     let query = Query::select()
         .column(Col::ItemId)
         .from_subquery(
             util::parquet_query(&path.to_string_lossy()),
-            Tbl::ItemReferences,
+            Tbl::Definitions,
         )
         .and_where(Expr::col(Col::ItemKind).eq(kind))
-        .and_where(Expr::col(Col::Content).eq(content))
+        .and_where(Expr::col(Col::Definition).eq(definition))
         .to_string(PostgresQueryBuilder);
 
     if let Ok(id) = store.conn.query_row(&query, [], |r| r.get(0)) {
         Ok(id)
     } else {
-        add_item(store, registry, kind, content)
+        add_item(store, registry, kind, definition)
     }
 }
 

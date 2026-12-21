@@ -16,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::autocomplete::{fetch_candidates_for_result, Candidate};
+use crate::cli::format::get_terminal_width;
 use crate::cli::interactive::autocomplete::{
     CompletionPhase, CompletionState, InteractiveHinter, DEFAULT_QUERY,
 };
@@ -620,10 +621,10 @@ impl reedline::Completer for InteractiveCompleter {
                 }];
             }
 
-            if matches!(trimmed, "t" | "u" | "r")
-                && matches!(line.trim(), "t" | "u" | "r")
+            if matches!(trimmed, "t" | "u" | "r" | "d")
+                && matches!(line.trim(), "t" | "u" | "r" | "d")
             {
-                let query_opt = if matches!(trimmed, "u" | "r") {
+                let query_opt = if matches!(trimmed, "u" | "r" | "d") {
                     self.untag_query_provider.as_ref().and_then(|p| (p)())
                 } else if let Some(ref p) = self.searched_query_provider {
                     (p)()
@@ -855,7 +856,7 @@ impl InteractiveEditMode {
         }
         let hinter = self.hinter.as_ref()?.lock().ok()?;
         let cmd = hinter.current_line().trim_start();
-        if !matches!(cmd, "s" | "t" | "u" | "r" | "i")
+        if !matches!(cmd, "s" | "t" | "u" | "r" | "d" | "i")
             || !hinter.complete_hint().is_empty()
         {
             return None;
@@ -1197,7 +1198,8 @@ pub fn run_interactive_terminal(
         if let Ok(mut h) = hinter.lock() {
             h.reset();
         }
-        let prompt_str = state.lock().unwrap().prompt_string();
+        let prompt_str =
+            state.lock().unwrap().prompt_string(get_terminal_width());
         let prompt = reedline::DefaultPrompt::new(
             reedline::DefaultPromptSegment::Basic(prompt_str),
             reedline::DefaultPromptSegment::Empty,
@@ -1709,7 +1711,7 @@ mod runner_state_tests {
                 reedline::KeyCode::Enter,
             )
             .unwrap();
-        for cmd in ["s", "t", "u", "r", "i"] {
+        for cmd in ["s", "t", "u", "r", "d", "i"] {
             let hinter = Arc::new(Mutex::new(InteractiveHinter::new()));
             hinter
                 .lock()

@@ -80,6 +80,8 @@ pub enum StorageMapping {
     Basic { column: Col, tag_type: String },
     /// 他のタグに展開される論理タグ（Composite タグ）
     Composite,
+    /// 外部 Itemfile ストレージ（`itemdata:` 等）
+    Itemfile,
 }
 
 impl StorageMapping {
@@ -101,7 +103,7 @@ impl StorageMapping {
             StorageMapping::Basic { column, tag_type } => {
                 Some(build_lens_select_tag(src, *column, tag_type, ids_sql))
             }
-            StorageMapping::Composite => None,
+            StorageMapping::Composite | StorageMapping::Itemfile => None,
         }
     }
 
@@ -125,7 +127,9 @@ impl StorageMapping {
                     bitical_type,
                     true,
                 )),
-            StorageMapping::Composite => Condition::any(),
+            StorageMapping::Composite | StorageMapping::Itemfile => {
+                Condition::any()
+            }
         }
     }
 }
@@ -398,6 +402,7 @@ pub struct TagDescriptor {
 }
 
 /// タグ知識の統合レジストリ
+#[derive(Clone)]
 pub struct Lens {
     /// 登録順序を保持しつつタグ型でのルックアップも O(1) で行える IndexMap
     registry: IndexMap<TagType, TagDescriptor>,
@@ -601,6 +606,13 @@ impl Lens {
                     logical_function: Some(func.clone()),
                     sys_id,
                 },
+                LogicalRole::Itemfile => TagDescriptor {
+                    tag_type,
+                    storage: StorageMapping::Itemfile,
+                    logical_type: q.logical_type(),
+                    logical_function: Some(func.clone()),
+                    sys_id,
+                },
             };
             lens.register(desc);
         }
@@ -737,7 +749,7 @@ impl Lens {
                     None
                 }
             }
-            StorageMapping::Composite => None,
+            StorageMapping::Composite | StorageMapping::Itemfile => None,
         };
 
         let from_fallback = || {
@@ -1294,7 +1306,10 @@ mod tests {
             SType::Stem,
             SType::IsDir,
             SType::Hash,
-            SType::Content,
+            SType::Definition,
+            SType::ItemfileType,
+            SType::Itemdata,
+            SType::Query,
             SType::Directory,
             SType::Name,
         ];
@@ -1417,5 +1432,13 @@ mod tests {
             "must not convert to GLOB prefix match: {}",
             sql
         );
+    }
+
+    #[test]
+    fn test_lens_itemdata_maps_to_itemfile_storage() {
+        let lens = Lens::base_standard();
+        let found = lens.look_up(&TagType::Base(SType::Itemdata)).unwrap();
+        assert_eq!(found.storage, StorageMapping::Itemfile);
+        assert!(found.logical_function.is_some());
     }
 }

@@ -1,4 +1,7 @@
-use super::confirm::{self, ConfirmPrompt, IoConfirmPrompt, ReplaceSummary};
+use super::confirm::{
+    self, ConfirmPrompt, IoConfirmPrompt, ReplaceSummary, StdinLines,
+    SummaryNotes,
+};
 use super::modify::{effective_strategy, resolve_nodes, ResolvedNode};
 use super::parse::{parse_edit_query, EditQuery};
 use super::search_and_apply_captures::{
@@ -33,7 +36,6 @@ pub fn replace(
     options: WriteOptions,
     sink: &mut dyn WarningSink,
 ) -> Result<EditResponse> {
-    let stdin = std::io::stdin();
     replace_with_io(
         store,
         registry,
@@ -41,7 +43,7 @@ pub fn replace(
         new,
         options,
         sink,
-        &mut stdin.lock(),
+        &mut StdinLines::default(),
         &mut std::io::stderr(),
     )
 }
@@ -120,9 +122,24 @@ pub fn replace_with_prompt(
     )?;
     let (mut tag_fs, tag_actions, cast) =
         plan(store, registry, item_edits.clone(), QueryType::Tag, None)?;
-    let unsupported = tag_fs.warn_unsupported(sink);
+    let (fs_skipped, itemdata_skipped) = tag_fs.warn_unsupported_split(sink);
+    let mut tag_actions = tag_actions;
+    if !itemdata_skipped.is_empty() {
+        tag_actions.retain(|a| !itemdata_skipped.contains(&a.item()));
+    }
     confirm::check_fatal_issues(&tag_fs.issues)?;
     let mut skipped = HashSet::new();
+    confirm::resolve_itemfile_conflicts(
+        store,
+        &mut tag_fs,
+        options.on_conflict,
+        options.is_interactive(),
+        prompt,
+        &mut skipped,
+    )?;
+    if !skipped.is_empty() {
+        tag_actions.retain(|a| !skipped.contains(&a.item()));
+    }
     let tag_actions = confirm::resolve_replace_conflicts(
         tag_actions,
         options.on_conflict,
@@ -134,7 +151,7 @@ pub fn replace_with_prompt(
     let untag = removals
         .into_iter()
         .filter(|(item, _)| {
-            !unsupported.contains(&item.id) && !skipped.contains(&item.id)
+            !fs_skipped.contains(&item.id) && !skipped.contains(&item.id)
         })
         .map(|(item, removals)| {
             let nodes = replaced(item.id, removals, &adopted);
@@ -149,12 +166,15 @@ pub fn replace_with_prompt(
         skipped,
         &item_edits,
         &options,
-        cast.clone(),
-        Some(ReplaceSummary {
-            old: old.to_string(),
-            new: new.to_string(),
-            target: old[target.span.clone()].to_string(),
-        }),
+        SummaryNotes {
+            cast_info: cast.clone(),
+            replacing: Some(ReplaceSummary {
+                old: old.to_string(),
+                new: new.to_string(),
+                target: old[target.span.clone()].to_string(),
+            }),
+            ..Default::default()
+        },
         prompt,
     )?
     else {
@@ -177,7 +197,7 @@ pub fn replace_with_prompt(
         late_fs_plan,
         cast,
         item_edits.len(),
-        !unsupported.is_empty(),
+        !fs_skipped.is_empty(),
     )
 }
 
@@ -489,7 +509,10 @@ pub(super) fn check_pair(
     if !old_edit.can_untag() {
         bail!("'{old}' cannot be removed, so it cannot be replaced by '{new}'");
     }
-    if matches!(old, TagType::Base(SType::Name | SType::Rank)) {
+    if matches!(old, TagType::Base(SType::Name | SType::Rank))
+        || fs_operate::is_itemfile_edit_type(old)
+        || fs_operate::is_itemfile_edit_type(new)
+    {
         bail!(
             "'{old}' cannot be replaced by '{new}'; \
              replace it with another '{old}'"
@@ -835,6 +858,8 @@ mod tests {
             ("project", "filename", EditStrategy::Relocate),
             ("name", "name", EditStrategy::Replace),
             ("rank", "rank", EditStrategy::Replace),
+            ("itemdata", "itemdata", EditStrategy::Replace),
+            ("itemfile_type", "itemfile_type", EditStrategy::Replace),
             ("extension", "extension", EditStrategy::Relocate),
             ("mtime", "mtime", EditStrategy::SetFileAttr),
             ("path", "path", EditStrategy::Relocate),
@@ -865,6 +890,10 @@ mod tests {
             ("rank", "project", EditStrategy::Append),
             ("rank", "name", EditStrategy::Replace),
             ("rank", "mtime", EditStrategy::SetFileAttr),
+            ("itemdata", "status", EditStrategy::Append),
+            ("status", "itemdata", EditStrategy::Replace),
+            ("itemfile_type", "status", EditStrategy::Append),
+            ("path", "itemdata", EditStrategy::Replace),
             ("item_kind", "project", EditStrategy::Append),
             ("item_id", "project", EditStrategy::Append),
             ("size", "project", EditStrategy::Append),
@@ -890,6 +919,8 @@ mod tests {
     fn only_same_type_single_values_keep_the_target() {
         let keep = [
             ("rank", "rank", EditStrategy::Replace),
+            ("itemdata", "itemdata", EditStrategy::Replace),
+            ("itemfile_type", "itemfile_type", EditStrategy::Replace),
             ("extension", "extension", EditStrategy::Relocate),
             ("mtime", "mtime", EditStrategy::SetFileAttr),
         ];

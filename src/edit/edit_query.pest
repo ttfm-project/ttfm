@@ -2,7 +2,16 @@ edit_query = ${ SOI ~ WHITESPACE* ~ tag_tpl ~ (separator ~ tag_tpl)* ~ WHITESPAC
 separator  = _{ WHITESPACE+ ~ ("|" ~ WHITESPACE+)? }
 tag_tpl    = ${ type_tpl ~ ":" ~ label_tpl? }
 type_tpl   = ${ quoted_tpl | (braced | identifier)+ }
-label_tpl  = ${ quoted_tpl | (braced | unquoted_tag_string)+ }
+label_tpl  = ${ quoted_tpl | (item_id_literal ~ &(WHITESPACE | ")" | EOI)) | (braced | unquoted_tag_string)+ }
+
+new_target = ${ SOI ~ "new" ~ braced? ~ new_mark ~ !":" ~ label_tpl? ~ EOI }
+new_mark   = @{ ":::" | "::" }
+
+type_query   = ${ SOI ~ WHITESPACE* ~ type_set ~ WHITESPACE* ~ EOI }
+type_set     = ${ type_term ~ (WHITESPACE+ ~ type_op ~ WHITESPACE+ ~ type_term)* }
+type_op      = { "|" | "-" }
+type_term    = ${ ("(" ~ WHITESPACE* ~ type_set ~ WHITESPACE* ~ ")") | type_pattern }
+type_pattern = ${ type_tpl ~ ":" ~ label_tpl? }
 
 quoted_tpl = ${ ("\"" ~ part_d* ~ "\"") | ("'" ~ part_s* ~ "'") }
 part_d     = _{ braced_d | escape | text_d | lbrace }

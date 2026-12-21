@@ -457,21 +457,21 @@ fn build_tags_select_query(
             .to_owned(),
     );
 
-    let mut item_refs_q = Query::select();
-    item_refs_q
-        .columns([Col::Content, Col::ItemId, Col::Rank])
+    let mut def_q = Query::select();
+    def_q
+        .columns([Col::Definition, Col::ItemId, Col::Rank])
         .from_subquery(
             util::parquet_query(
                 &store
-                    .path_for_target(TargetTable::ItemReferences)
+                    .path_for_target(TargetTable::Definitions)
                     .to_string_lossy(),
             ),
-            Tbl::ItemReferences,
+            Tbl::Definitions,
         )
         .and_where(Expr::col(Col::ItemKind).eq("tag"));
 
     let rank_expr = Func::cust(DuckDbFunc::Coalesce).args([
-        Expr::col((Tbl::ItemReferences, Col::Rank)).into(),
+        Expr::col((Tbl::Definitions, Col::Rank)).into(),
         Expr::val(0i64).into(),
     ]);
 
@@ -487,16 +487,16 @@ fn build_tags_select_query(
     q.column((Tbl::Target, Col::Label))
         .column((Tbl::Target, Col::Origin))
         .column((Tbl::Target, Col::TypedTag))
-        .expr_as(Expr::col((Tbl::ItemReferences, Col::ItemId)), Col::ItemId)
+        .expr_as(Expr::col((Tbl::Definitions, Col::ItemId)), Col::ItemId)
         .expr_as(rank_expr, Col::Rank)
         .column((Tbl::Target, Col::IsAttached))
         .from(Tbl::Target)
         .join_subquery(
             JoinType::LeftJoin,
-            item_refs_q,
-            Tbl::ItemReferences,
+            def_q,
+            Tbl::Definitions,
             Expr::col((Tbl::Target, Col::TypedTag))
-                .eq(Expr::col((Tbl::ItemReferences, Col::Content))),
+                .eq(Expr::col((Tbl::Definitions, Col::Definition))),
         );
     let unused = unused_registered_tags_query(store, target_type, used_src);
     q.union(UnionType::All, unused)
@@ -512,9 +512,9 @@ fn unused_registered_tags_query(
     target_type: Option<&str>,
     used_src: SelectStatement,
 ) -> SelectStatement {
-    let content = Expr::col((Tbl::ItemReferences, Col::Content));
+    let def_col = Expr::col((Tbl::Definitions, Col::Definition));
     let type_expr = Func::cust(DuckDbFunc::SplitPart).args([
-        content.clone().into(),
+        def_col.clone().into(),
         Expr::val(":").into(),
         Expr::val(1i64).into(),
     ]);
@@ -523,7 +523,7 @@ fn unused_registered_tags_query(
         [Func::cust(DuckDbFunc::Length).arg(type_expr.clone()).into()],
     );
     let label_expr = Func::cust(DuckDbFunc::Substr)
-        .args([content.clone().into(), label_start]);
+        .args([def_col.clone().into(), label_start]);
     let mut q = Query::select();
     if target_type.is_none() {
         q.expr_as(type_expr.clone(), Col::Type);
@@ -531,25 +531,25 @@ fn unused_registered_tags_query(
     q.expr_as(label_expr, Col::Label)
         .expr_as(
             Expr::cust(crate::db::CustomFunc::item_id_origin_qualified(
-                Tbl::ItemReferences,
+                Tbl::Definitions,
                 Col::ItemId,
             )),
             Col::Origin,
         )
-        .expr_as(content.clone(), Col::TypedTag)
+        .expr_as(def_col.clone(), Col::TypedTag)
         .column(Col::ItemId)
         .column(Col::Rank)
         .expr_as(Expr::val(false), Col::IsAttached)
         .from_subquery(
             util::parquet_query(
                 &store
-                    .path_for_target(TargetTable::ItemReferences)
+                    .path_for_target(TargetTable::Definitions)
                     .to_string_lossy(),
             ),
-            Tbl::ItemReferences,
+            Tbl::Definitions,
         )
         .and_where(Expr::col(Col::ItemKind).eq("tag"))
-        .and_where(content.not_in_subquery(used_src));
+        .and_where(def_col.not_in_subquery(used_src));
     if let Some(t) = target_type {
         q.and_where(Expr::expr(type_expr).eq(t));
     }
@@ -754,6 +754,7 @@ mod tests {
         let base_p = store.path_for_target(TargetTable::BaseTags);
         let user_p = store.path_for_target(TargetTable::UserTags);
         let item_p = store.path_for_target(TargetTable::ItemReferences);
+        let def_p = store.path_for_target(TargetTable::Definitions);
 
         store.conn.execute(
             &format!(
@@ -795,11 +796,20 @@ mod tests {
 
         store.conn.execute(
             &format!(
-                "COPY (SELECT 10::BIGINT AS item_id, 'tag' AS item_kind, \
-                 'extension:rs' AS content, 'extension:rs' AS name, \
-                 5::BIGINT AS rank) \
+                "COPY (SELECT 1::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 'item' AS item_kind WHERE false) \
                  TO '{}' (FORMAT PARQUET)",
                 item_p.to_string_lossy().replace('\'', "''")
+            ),
+            [],
+        )?;
+
+        store.conn.execute(
+            &format!(
+                "COPY (SELECT 10::BIGINT AS item_id, 5::BIGINT AS rank, \
+                 'tag' AS item_kind, 'extension:rs' AS definition) \
+                 TO '{}' (FORMAT PARQUET)",
+                def_p.to_string_lossy().replace('\'', "''")
             ),
             [],
         )?;
@@ -1240,17 +1250,16 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         let registry = TagRegistry::with_standard();
         insert_dummy_test_data(&store).unwrap();
-        let item_p = store.path_for_target(TargetTable::ItemReferences);
-        let path = item_p.to_string_lossy().replace('\'', "''");
+        let def_p = store.path_for_target(TargetTable::Definitions);
+        let path = def_p.to_string_lossy().replace('\'', "''");
         store
             .conn
             .execute(
                 &format!(
                     "COPY (SELECT * FROM read_parquet('{path}') \
                      UNION ALL \
-                     SELECT 99::BIGINT AS item_id, 'tag' AS item_kind, \
-                     'project:orphan' AS content, \
-                     'project:orphan' AS name, 7::BIGINT AS rank) \
+                     SELECT 99::BIGINT AS item_id, 7::BIGINT AS rank, \
+                     'tag' AS item_kind, 'project:orphan' AS definition) \
                      TO '{path}' (FORMAT PARQUET)"
                 ),
                 [],
@@ -1301,17 +1310,16 @@ mod tests {
                 [],
             )
             .unwrap();
-        let item_p = store.path_for_target(TargetTable::ItemReferences);
-        let path = item_p.to_string_lossy().replace('\'', "''");
+        let def_p = store.path_for_target(TargetTable::Definitions);
+        let path = def_p.to_string_lossy().replace('\'', "''");
         store
             .conn
             .execute(
                 &format!(
                     "COPY (SELECT * FROM read_parquet('{path}') \
                      UNION ALL \
-                     SELECT 20::BIGINT AS item_id, 'tag' AS item_kind, \
-                     'color:crimson' AS content, \
-                     'color:crimson' AS name, 9::BIGINT AS rank) \
+                     SELECT 20::BIGINT AS item_id, 9::BIGINT AS rank, \
+                     'tag' AS item_kind, 'color:crimson' AS definition) \
                      TO '{path}' (FORMAT PARQUET)"
                 ),
                 [],
@@ -1381,6 +1389,7 @@ mod tests {
         let base_p = store.path_for_target(TargetTable::BaseTags);
         let user_p = store.path_for_target(TargetTable::UserTags);
         let item_p = store.path_for_target(TargetTable::ItemReferences);
+        let def_p = store.path_for_target(TargetTable::Definitions);
         store
             .conn
             .execute(
@@ -1433,11 +1442,22 @@ mod tests {
             .conn
             .execute(
                 &format!(
-                    "COPY (SELECT 10::BIGINT AS item_id, 'tag' AS item_kind, \
-                     'extension:rs' AS content, 'extension:rs' AS name, \
-                     5::BIGINT AS rank) \
+                    "COPY (SELECT 1::BIGINT AS item_id, 0::BIGINT AS rank, \
+                     'item' AS item_kind WHERE false) \
                      TO '{}' (FORMAT PARQUET)",
                     item_p.to_string_lossy().replace('\'', "''")
+                ),
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                &format!(
+                    "COPY (SELECT 10::BIGINT AS item_id, 5::BIGINT AS rank, \
+                     'tag' AS item_kind, 'extension:rs' AS definition) \
+                     TO '{}' (FORMAT PARQUET)",
+                    def_p.to_string_lossy().replace('\'', "''")
                 ),
                 [],
             )
@@ -1521,22 +1541,17 @@ mod tests {
             .conn
             .execute(
                 &format!(
-                    "COPY (SELECT {}::BIGINT AS item_id, 'tag' AS item_kind, \
-                     'project:a' AS content, 'project:a' AS name, \
-                     0::BIGINT AS rank \
+                    "COPY (SELECT {}::BIGINT AS item_id, 0::BIGINT AS rank, \
+                     'tag' AS item_kind, 'project:a' AS definition \
                      UNION ALL \
-                     SELECT {}::BIGINT, 'tag', 'project:b', 'project:b', \
-                     0::BIGINT \
+                     SELECT {}::BIGINT, 0::BIGINT, 'tag', 'project:b' \
                      UNION ALL \
-                     SELECT {}::BIGINT, 'tag', 'project:c', 'project:c', \
-                     0::BIGINT) \
+                     SELECT {}::BIGINT, 0::BIGINT, 'tag', 'project:c') \
                      TO '{}' (FORMAT PARQUET)",
                     Origin::User.block_lo() + 1,
                     Origin::Plugin.block_lo() + 1,
                     Origin::Builtin.block_lo() + 1,
-                    store
-                        .path_for_target(TargetTable::ItemReferences)
-                        .display()
+                    store.path_for_target(TargetTable::Definitions).display()
                 ),
                 [],
             )

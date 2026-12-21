@@ -382,7 +382,27 @@ pub fn parse_datetime(s: &str) -> Option<DateTimeRange> {
 pub struct SafeMetadata {
     len: i64,
     modified: i64,
+    btime: Option<i64>,
     is_dir: bool,
+}
+
+fn system_time_to_btime_nanos(t: std::time::SystemTime) -> Option<i64> {
+    // UNIX エポック以前・i64 範囲外は None として扱う
+    let d = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(d.as_nanos()).ok()
+}
+
+fn metadata_btime_nanos(m: &std::fs::Metadata) -> Option<i64> {
+    // btime 非対応 FS は None として扱う
+    system_time_to_btime_nanos(m.created().ok()?)
+}
+
+/// パスの作成時刻（UNIX エポック基準ナノ秒）を取得します。
+/// 取得不可または表現範囲外の場合は `None` を返します。
+pub fn file_btime(path: &std::path::Path) -> Option<i64> {
+    // 欠損・権限不可など取得できない場合は btime 不明 (None) として扱う
+    let meta = std::fs::metadata(path).ok()?;
+    metadata_btime_nanos(&meta)
 }
 
 impl SafeMetadata {
@@ -401,6 +421,7 @@ impl SafeMetadata {
         Self {
             len: m.len() as i64,
             modified: secs,
+            btime: metadata_btime_nanos(m),
             is_dir: m.is_dir(),
         }
     }
@@ -410,6 +431,7 @@ impl SafeMetadata {
         Self {
             len: crate::types::METADATA_ERROR,
             modified: crate::types::METADATA_ERROR,
+            btime: None,
             is_dir: false,
         }
     }
@@ -422,6 +444,11 @@ impl SafeMetadata {
     /// 更新日時（UNIXタイムスタンプ）を取得します。
     pub fn modified(&self) -> i64 {
         self.modified
+    }
+
+    /// 作成日時（UNIXエポック基準ナノ秒）を取得します。
+    pub fn btime(&self) -> Option<i64> {
+        self.btime
     }
 
     /// ディレクトリかどうかを判定します。
@@ -448,6 +475,37 @@ impl CustomExpr {
             "DISTINCT ON ($1) *",
             [sea_query::Expr::col(col).into()],
         )
+    }
+
+    /// DuckDB の `DISTINCT ON (col1, col2) *` 構文を構築します。
+    pub fn distinct_on_pair<I1, I2>(c1: I1, c2: I2) -> sea_query::SimpleExpr
+    where
+        I1: IntoIden + 'static,
+        I2: IntoIden + 'static,
+    {
+        sea_query::Expr::cust_with_exprs(
+            "DISTINCT ON ($1, $2) *",
+            [
+                sea_query::Expr::col(c1).into(),
+                sea_query::Expr::col(c2).into(),
+            ],
+        )
+    }
+
+    /// UUID 文字列の下位 64bit（inode 部）を切り出す式を返します。
+    /// `FileRef = Uuid::from_u64_pair(upper, lower)` は 36 文字標準形式で
+    /// 20 文字目以降が下位 64bit に対応する。
+    pub fn uuid_lower64<E>(expr: E) -> sea_query::SimpleExpr
+    where
+        E: Into<sea_query::SimpleExpr>,
+    {
+        use crate::db::{BiticalType, DuckDbFunc};
+        sea_query::Func::cust(DuckDbFunc::Substr)
+            .args([
+                expr.into().cast_as(BiticalType::String),
+                sea_query::Expr::val(20i64).into(),
+            ])
+            .into()
     }
 }
 
@@ -477,6 +535,15 @@ pub fn drop_glob_escapes(s: &str) -> String {
         result.push(c);
     }
     result
+}
+
+pub fn escape_globs(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let escape = matches!(c, '*' | '?' | '[' | ']' | '\\');
+            escape.then_some('\\').into_iter().chain([c])
+        })
+        .collect()
 }
 
 pub fn literal_unless_glob(pattern: String) -> String {
@@ -748,4 +815,62 @@ mod tests {
         assert!(ym_start < ym_end);
         // 2013/1/1 00:00:00 〜 2013/1/31 23:59:59 のはず
     }
+    #[test]
+    fn test_safe_metadata_btime_and_file_btime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let safe = SafeMetadata::new(&meta);
+        if meta.created().is_ok() {
+            assert!(safe.btime().is_some());
+            assert_eq!(safe.btime(), file_btime(&path));
+        } else {
+            assert_eq!(safe.btime(), None);
+        }
+        assert_eq!(SafeMetadata::recovered().btime(), None);
+        assert_eq!(file_btime(&dir.path().join("missing.txt")), None);
+    }
+
+    #[test]
+    fn test_system_time_to_btime_nanos_precision_and_bounds() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let first = UNIX_EPOCH + Duration::new(1_700_000_000, 1);
+        let second = UNIX_EPOCH + Duration::new(1_700_000_000, 2);
+        let first_ns = system_time_to_btime_nanos(first).unwrap();
+        let second_ns = system_time_to_btime_nanos(second).unwrap();
+        assert_ne!(first_ns, second_ns);
+        assert_eq!(second_ns - first_ns, 1);
+
+        assert_eq!(system_time_to_btime_nanos(UNIX_EPOCH), Some(0));
+        if let Some(before) = UNIX_EPOCH.checked_sub(Duration::from_nanos(1)) {
+            assert_eq!(system_time_to_btime_nanos(before), None);
+        }
+        let max_nanos = Duration::from_nanos(i64::MAX as u64);
+        if let Some(at_max) = UNIX_EPOCH.checked_add(max_nanos) {
+            assert_eq!(system_time_to_btime_nanos(at_max), Some(i64::MAX));
+        }
+        let over_nanos = Duration::from_nanos(i64::MAX as u64 + 1);
+        if let Some(over) = UNIX_EPOCH.checked_add(over_nanos) {
+            assert_eq!(system_time_to_btime_nanos(over), None);
+        }
+    }
+}
+
+pub fn list_paths(paths: &[std::path::PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("{p:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn distinct<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Vec<T> {
+    items.into_iter().fold(Vec::new(), |mut out, x| {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+        out
+    })
 }

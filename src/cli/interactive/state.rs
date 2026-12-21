@@ -15,10 +15,14 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use crate::cli::format::truncate_text;
+use crate::response::SearchResponse;
 use crate::search::ResultShape;
 use crate::types::{Order, Seed};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+const PROMPT_INDICATOR_WIDTH: usize = 2;
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum State {
     Init,
     Searched {
@@ -33,6 +37,7 @@ pub enum State {
         has_more: bool,
         col_offsets: Vec<usize>,
         next_col_offset: Option<usize>,
+        page: Option<SearchResponse>,
     },
 }
 
@@ -88,6 +93,7 @@ impl State {
             has_more,
             col_offsets: vec![0],
             next_col_offset: None,
+            page: None,
         };
     }
 
@@ -138,14 +144,20 @@ impl State {
         }
     }
 
-    pub fn prompt_string(&self) -> String {
+    pub fn prompt_string(&self, max_width: usize) -> String {
         match self {
             State::Init => String::new(),
-            State::Searched { query, order, .. } if order.is_empty() => {
-                format!("[{query}] ")
-            }
             State::Searched { query, order, .. } => {
-                format!("[{query}] ({}) ", Order::format_list(order))
+                let closing = if order.is_empty() {
+                    "] ".to_string()
+                } else {
+                    format!("] ({}) ", Order::format_list(order))
+                };
+                let query_width = max_width.saturating_sub(
+                    1 + console::measure_text_width(&closing)
+                        + PROMPT_INDICATOR_WIDTH,
+                );
+                format!("[{}{closing}", truncate_text(query, query_width))
             }
         }
     }
@@ -189,6 +201,19 @@ impl State {
             *next_col_offset = next;
         }
     }
+
+    pub fn set_page(&mut self, shown: SearchResponse) {
+        if let State::Searched { page, .. } = self {
+            *page = Some(shown);
+        }
+    }
+
+    pub fn take_page(&mut self) -> Option<SearchResponse> {
+        match self {
+            State::Searched { page, .. } => page.take(),
+            State::Init => None,
+        }
+    }
 }
 
 impl Default for State {
@@ -202,9 +227,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prompt_shortens_the_query_only_when_it_does_not_fit_in_one_line() {
+        let query = (1..=30)
+            .map(|n| format!("item_id:File({n})"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let mut s = State::new();
+        s.to_searched(query.clone(), ResultShape::ITEMS, None, 30, None, false);
+
+        let shortened = s.prompt_string(80);
+        assert!(console::measure_text_width(&shortened) <= 80, "{shortened}");
+        assert!(
+            shortened.starts_with("[item_id:File(1) | item_id:File(2)"),
+            "{shortened}"
+        );
+        assert!(shortened.ends_with("...] "), "{shortened}");
+        assert_eq!(s.prompt_string(2000), format!("[{query}] "));
+        assert_eq!(s.last_query(), Some(query.as_str()));
+    }
+
+    #[test]
     fn test_state_transitions_and_prompt() {
         let mut s = State::new();
-        assert_eq!(s.prompt_string(), "");
+        assert_eq!(s.prompt_string(80), "");
         assert_eq!(s.last_query(), None);
 
         s.to_searched(
@@ -215,7 +260,7 @@ mod tests {
             None,
             true,
         );
-        assert_eq!(s.prompt_string(), "[extension:rs] ");
+        assert_eq!(s.prompt_string(80), "[extension:rs] ");
         assert_eq!(s.last_query(), Some("extension:rs"));
 
         s.to_searched(
@@ -226,7 +271,7 @@ mod tests {
             Some(5),
             false,
         );
-        assert_eq!(s.prompt_string(), "[extension:rs] ");
+        assert_eq!(s.prompt_string(80), "[extension:rs] ");
 
         s.clear();
         assert_eq!(s, State::Init);

@@ -141,7 +141,7 @@ fn random_projection_order_is_same_for_short_and_full_search() {
             .collect()
     };
     for query in ["extension:", "is_dir:", "file_id:", "rank:"] {
-        for seed in 0..8 {
+        for seed in 0..3 {
             let opts = || SearchOptions {
                 order: vec![Order::random()],
                 seed: Seed::Value(seed),

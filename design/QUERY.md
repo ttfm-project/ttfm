@@ -198,7 +198,7 @@
         | tag (`<type>:<label>`) | `<type>:<label>` (そのタグを持つアイテム) |
         | type (`<type>`) | `<type>:*` (その型を持つアイテム) |
         | label (型非特定の値 `<label>`) | `*:<label>` (その値を持つアイテム) |
-        | 具体アイテム (file/note/user 等の Stored アイテム) | `item_id:<id>` (自分自身) |
+        | 具体アイテム (file/item 等の Stored アイテム) | `item_id:<id>` (自分自身) |
         | Projection / Nest の 1 セル | representative チェーンの各項を TypedTag 化し `&` で結合した `(t1:l1 & t2:l2 & …)` |
         | 集計値 / 計算値 (スカラー。検索では `value:<n>` として返る) | `value:<n>` |
 

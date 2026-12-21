@@ -19,8 +19,8 @@ use super::{append_to_target, union_and_save};
 use crate::db::{BiticalType, Col, CustomFunc, Store, TargetTable, Tbl};
 use crate::indexing::indexer::TaggingResult;
 use crate::tag::TagRegistry;
-use crate::types::{Bitical, ItemId};
-use crate::util::{self, ExecuteSql, IdenExt};
+use crate::types::{Bitical, ItemId, SType};
+use crate::util::{self, ExecuteSql, IdenExt, SelectExt};
 use anyhow::Result;
 use duckdb::{Connection, ToSql};
 use sea_query::{
@@ -34,6 +34,11 @@ use std::path::{Path, PathBuf};
 // Merge Phase Orchestrator
 // ========================================================
 
+pub(crate) struct MergeOutcome {
+    pub(crate) modified_item_ids: Vec<i64>,
+    pub(crate) removed_tagged: usize,
+}
+
 pub(crate) fn run_merge(
     conn: &Connection,
     registry: &TagRegistry,
@@ -45,11 +50,11 @@ pub(crate) fn run_merge(
     temp_live_path: &Path,
     roots: &[PathBuf],
     update_sys_fn: impl Fn(Option<SelectStatement>) -> Result<()>,
-) -> Result<Vec<i64>> {
+) -> Result<MergeOutcome> {
     // 各テーブルの取り込みと同期を実行
 
     // 実体・場所テーブルが上書きされる前に退避する必要がある。
-    record_removed_files(conn, store, &deleted_ids)?;
+    let removed_tagged = record_removed_files(conn, store, &deleted_ids)?;
 
     // A. 実体テーブル: 新規登録と、削除 ID の行の除去。
     let ent = FileEntityMerger {
@@ -114,7 +119,10 @@ pub(crate) fn run_merge(
     for r in results.iter().chain(dir_changed.iter()) {
         modified_item_ids.push(r.location_row.id);
     }
-    Ok(modified_item_ids)
+    Ok(MergeOutcome {
+        modified_item_ids,
+        removed_tagged,
+    })
 }
 
 // ========================================================
@@ -154,6 +162,7 @@ impl<'a> FileEntityMerger<'a> {
             }
             let mut er = vec![&res.entity_row.id as &dyn ToSql];
             er.extend(res.entity_row.values.iter().map(|v| v as &dyn ToSql));
+            er.push(&res.btime as &dyn ToSql);
             app.append_row(er.as_slice())?;
         }
         Ok(self)
@@ -638,7 +647,7 @@ pub(crate) fn record_removed_files(
     conn: &Connection,
     store: &Store,
     deleted_ids: &[ItemId],
-) -> Result<()> {
+) -> Result<usize> {
     record_removed_files_impl(conn, store, deleted_ids, true)
 }
 
@@ -646,18 +655,31 @@ pub(crate) fn record_removed_files_unconditional(
     conn: &Connection,
     store: &Store,
     deleted_ids: &[ItemId],
-) -> Result<()> {
+) -> Result<usize> {
     record_removed_files_impl(conn, store, deleted_ids, false)
+}
+
+fn protected_ids(user_tags: impl Fn() -> SelectStatement) -> SelectStatement {
+    let linked = Query::select()
+        .expr_as(Expr::col(Col::LabelInt), Col::ItemId)
+        .from_subquery(user_tags(), Tbl::UserTags)
+        .and_where(Expr::col(Col::Type).eq(SType::Filelink.as_str()))
+        .to_owned();
+    Query::select()
+        .column(Col::ItemId)
+        .from_subquery(user_tags(), Tbl::UserTags)
+        .union(UnionType::Distinct, linked)
+        .to_owned()
 }
 
 fn record_removed_files_impl(
     conn: &Connection,
     store: &Store,
     deleted_ids: &[ItemId],
-    require_user_tags: bool,
-) -> Result<()> {
+    only_protected: bool,
+) -> Result<usize> {
     if deleted_ids.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let ids_i64: Vec<i64> = deleted_ids.iter().map(|id| id.as_i64()).collect();
     let path =
@@ -665,11 +687,7 @@ fn record_removed_files_impl(
     let removed_at =
         Expr::val(chrono::Utc::now().timestamp()).cast_as(BiticalType::Integer);
 
-    let tagged = Query::select()
-        .distinct()
-        .column(Col::ItemId)
-        .from_subquery(path(TargetTable::UserTags), Tbl::UserTags)
-        .to_owned();
+    let protected = protected_ids(|| path(TargetTable::UserTags));
 
     let mut loc_rows = Query::select()
         .column((Tbl::Locations, Col::ItemId))
@@ -686,6 +704,7 @@ fn record_removed_files_impl(
             (Tbl::FileReferences, Col::IsDir),
         ])
         .expr_as(removed_at.clone(), Col::RemovedFileAt)
+        .column((Tbl::FileReferences, Col::Btime))
         .from_subquery(path(TargetTable::Locations), Tbl::Locations)
         .join_subquery(
             JoinType::InnerJoin,
@@ -698,10 +717,10 @@ fn record_removed_files_impl(
             Expr::col((Tbl::Locations, Col::ItemId)).is_in(ids_i64.clone()),
         )
         .to_owned();
-    if require_user_tags {
+    if only_protected {
         loc_rows.and_where(
             Expr::col((Tbl::Locations, Col::ItemId))
-                .in_subquery(tagged.clone()),
+                .in_subquery(protected.clone()),
         );
     }
 
@@ -731,6 +750,7 @@ fn record_removed_files_impl(
             (Tbl::FileReferences, Col::IsDir),
         ])
         .expr_as(removed_at, Col::RemovedFileAt)
+        .column((Tbl::FileReferences, Col::Btime))
         .from_subquery(path(TargetTable::FileReferences), Tbl::FileReferences)
         .join_subquery(
             JoinType::InnerJoin,
@@ -745,14 +765,38 @@ fn record_removed_files_impl(
                 .not_in_subquery(loc_ids),
         )
         .to_owned();
-    if require_user_tags {
+    if only_protected {
         if_rows.and_where(
-            Expr::col((Tbl::FileReferences, Col::ItemId)).in_subquery(tagged),
+            Expr::col((Tbl::FileReferences, Col::ItemId))
+                .in_subquery(protected),
         );
     }
 
     loc_rows.union(UnionType::All, if_rows);
-    append_to_target(conn, store, TargetTable::RemovedFiles, loc_rows)
+    // 既存の一時テーブルがあれば上書き前に破棄する（接続終了時にも自動破棄）
+    let _ = crate::db::Pronoun::Rediscover.drop_table(conn);
+    loc_rows.create_table_as(conn, crate::db::Pronoun::Rediscover)?;
+    let res = (|| -> Result<usize> {
+        let count_sql = Query::select()
+            .expr(Expr::cust_with_exprs(
+                "COUNT(DISTINCT $1)",
+                [Expr::col(Col::ItemId).into()],
+            ))
+            .from(crate::db::Pronoun::Rediscover)
+            .to_string(sea_query::PostgresQueryBuilder);
+        let removed_count: i64 =
+            conn.query_row(&count_sql, [], |r| r.get(0))?;
+        let select_all = Query::select()
+            .column(sea_query::Asterisk)
+            .from(crate::db::Pronoun::Rediscover)
+            .to_owned();
+        append_to_target(conn, store, TargetTable::RemovedFiles, select_all)?;
+        Ok(removed_count as usize)
+    })();
+    // 一時テーブルの掃除失敗は主処理の結果を覆わないよう握りつぶす
+    // 既存の一時テーブルがあれば上書き前に破棄する（接続終了時にも自動破棄）
+    let _ = crate::db::Pronoun::Rediscover.drop_table(conn);
+    res
 }
 
 // // ========================================================
@@ -893,6 +937,7 @@ fn merge_and_save(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{SType, TypedTag};
     use sea_query::Alias;
     use tempfile::tempdir;
 
@@ -1028,6 +1073,7 @@ mod tests {
             }],
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            btime: None,
             is_itemfile: false,
         };
         let results = vec![make_res("/path/a.txt"), make_res("/path/b.txt")];
@@ -1115,6 +1161,7 @@ mod tests {
             }],
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            btime: None,
             is_itemfile: false,
         };
 
@@ -1244,6 +1291,7 @@ mod tests {
             location_tags: vec![],
             scan_hash: ScanHash(0),
             basename_scan_hash: ScanHash(0),
+            btime: None,
             is_itemfile: true,
         };
         LocationMerger {
@@ -1276,7 +1324,8 @@ mod tests {
             &format!(
                 "COPY (SELECT 77::BIGINT AS item_id, 5::BIGINT AS rank, \
                  gen_random_uuid() AS file_id, 12::BIGINT AS size, \
-                 34::BIGINT AS mtime, false AS is_dir) TO '{}' (FORMAT PARQUET)",
+                 34::BIGINT AS mtime, false AS is_dir, \
+                 NULL::BIGINT AS btime) TO '{}' (FORMAT PARQUET)",
                 fr_p.to_string_lossy()
             ),
             [],
@@ -1353,6 +1402,97 @@ mod tests {
             |r| r.get(0),
         )?;
         assert!((before..=after).contains(&removed_at));
+        Ok(())
+    }
+
+    fn store_with_indexed_files(
+        ids: &[i64],
+        user_tags: &[(i64, TypedTag)],
+    ) -> Result<(Store, tempfile::TempDir)> {
+        let dir = tempdir()?;
+        let store = Store::open(dir.path().join("db"))?;
+        let registry = TagRegistry::with_standard();
+        crate::indexing::Indexer::new(&store, &registry).initialize_tables()?;
+        let copy = |target: TargetTable, select: String| -> Result<()> {
+            let path = store.path_for_target(target);
+            store.conn.execute(
+                &format!(
+                    "COPY ({select}) TO '{}' (FORMAT PARQUET)",
+                    path.to_string_lossy()
+                ),
+                [],
+            )?;
+            Ok(())
+        };
+        let rows = |f: &dyn Fn(i64) -> String| {
+            ids.iter().map(|id| f(*id)).collect::<Vec<_>>().join(", ")
+        };
+        copy(
+            TargetTable::FileReferences,
+            format!(
+                "SELECT * FROM (VALUES {}) AS \
+                 t(item_id, rank, file_id, size, mtime, is_dir, btime)",
+                rows(&|id| format!(
+                    "({id}::BIGINT, 0::BIGINT, gen_random_uuid(), \
+                     1::BIGINT, 1::BIGINT, false, NULL::BIGINT)"
+                ))
+            ),
+        )?;
+        copy(
+            TargetTable::Locations,
+            format!(
+                "SELECT * FROM (VALUES {}) AS t(item_id, path, parentdir, filename, extension, scan_hash, basename_scan_hash)",
+                rows(&|id| format!(
+                    "({id}::BIGINT, '/x/{id}.txt', '/x', '{id}.txt', 'txt', 0::BIGINT, 0::BIGINT)"
+                ))
+            ),
+        )?;
+        let tag_rows: Vec<String> = user_tags
+            .iter()
+            .map(|(item, tag)| {
+                let Bitical::Integer(n) = tag.value() else {
+                    panic!("integer tags only")
+                };
+                format!(
+                    "({item}::BIGINT, '{}', NULL::VARCHAR, {n}::BIGINT)",
+                    tag.tag_type().as_str()
+                )
+            })
+            .collect();
+        copy(
+            TargetTable::UserTags,
+            format!(
+                "SELECT * FROM (VALUES {}) AS t(item_id, type, label_str, label_int)",
+                tag_rows.join(", ")
+            ),
+        )?;
+        Ok((store, dir))
+    }
+
+    fn removed_file_ids(store: &Store) -> Result<Vec<i64>> {
+        let path = store.path_for_target(TargetTable::RemovedFiles);
+        let mut stmt = store.conn.prepare(&format!(
+            "SELECT item_id FROM read_parquet('{}') ORDER BY item_id",
+            path.to_string_lossy()
+        ))?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    #[test]
+    fn a_linked_item_without_tags_is_recorded_as_removed() -> Result<()> {
+        let (store, _dir) = store_with_indexed_files(
+            &[10, 11],
+            &[(0, TypedTag::new(SType::Filelink, 10))],
+        )?;
+        record_removed_files(
+            &store.conn,
+            &store,
+            &[ItemId::Stored(10), ItemId::Stored(11)],
+        )?;
+        assert_eq!(removed_file_ids(&store)?, [10]);
         Ok(())
     }
 }

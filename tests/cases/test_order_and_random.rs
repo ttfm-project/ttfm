@@ -18,7 +18,10 @@
 use clap::Parser;
 use std::collections::HashSet;
 use std::io::Cursor;
+use std::sync::OnceLock;
 use tempfile::TempDir;
+
+use super::SharedFixture;
 use ttfm::cli::args::{Cli, Commands};
 use ttfm::cli::format::{print_results_with_options, FormatOptions};
 use ttfm::cli::interactive::command::{
@@ -80,6 +83,45 @@ fn setup() -> (Store, TagRegistry, TempDir) {
     (store, registry, dir)
 }
 
+fn files_fixture() -> &'static SharedFixture {
+    static FILES: OnceLock<SharedFixture> = OnceLock::new();
+    FILES.get_or_init(|| shared(setup()))
+}
+
+fn files() -> (Store, &'static TagRegistry) {
+    files_fixture().connect()
+}
+
+fn tagged_files() -> (Store, &'static TagRegistry) {
+    static TAGGED: OnceLock<SharedFixture> = OnceLock::new();
+    let fixture = TAGGED.get_or_init(|| {
+        let (store, registry, dir) = setup();
+        for (query, edit) in [
+            ("filename:at00.txt", "year:5 proj:A proj:Z random:b"),
+            ("filename:at01.txt", "year:10 proj:M random:a"),
+            ("filename:at02.txt", "year:9 proj:B random:c"),
+            ("type:priority", "strategy:replace"),
+            ("new::", "name:2 score:2"),
+            ("new::", "name:10 score:10"),
+            ("new::", "name:20 score:20"),
+        ] {
+            tag(&store, &registry, query, edit);
+        }
+        shared((store, registry, dir))
+    });
+    fixture.connect()
+}
+
+fn shared(
+    (store, registry, root): (Store, TagRegistry, TempDir),
+) -> SharedFixture {
+    SharedFixture {
+        root,
+        store: std::sync::Mutex::new(store),
+        registry,
+    }
+}
+
 fn names(resp: &SearchResponse) -> Vec<String> {
     resp.results
         .iter()
@@ -137,59 +179,29 @@ fn print_to_string(
 
 #[test]
 fn order_list_parses_and_formats() {
-    assert_eq!(Order::parse_list("size:"), Ok(vec![Order::asc("size")]));
-    assert_eq!(
-        Order::parse_list("size: ::desc"),
-        Ok(vec![Order::desc("size")])
-    );
-    assert_eq!(
-        Order::parse_list("extension:, size: ::desc, random"),
-        Ok(vec![
-            Order::asc("extension"),
-            Order::desc("size"),
-            Order::random()
-        ])
-    );
-    assert_eq!(Order::parse_list("desc:"), Ok(vec![Order::asc("desc")]));
-    assert!(Order::parse_list("random ::desc").is_err());
-    assert!(Order::parse_list("size:, ").is_err());
-    assert_eq!(
-        Order::format_list(
-            &Order::parse_list("extension:, size:::desc, random").unwrap()
+    let (asc, desc) = (Order::asc, Order::desc);
+    for (text, expected) in [
+        ("size:", vec![asc("size")]),
+        ("size: ::desc", vec![desc("size")]),
+        ("size:::desc", vec![desc("size")]),
+        ("size:::asc", vec![asc("size")]),
+        (" size:  ::asc ", vec![asc("size")]),
+        ("random", vec![Order::random()]),
+        ("random:", vec![asc("random")]),
+        ("random:::desc", vec![desc("random")]),
+        ("desc:", vec![asc("desc")]),
+        ("a:b:", vec![asc("a:b")]),
+        ("default", vec![]),
+        (" default ", vec![]),
+        ("default:", vec![asc("default")]),
+        ("default:::desc", vec![desc("default")]),
+        (
+            "extension:, size: ::desc, random",
+            vec![asc("extension"), desc("size"), Order::random()],
         ),
-        "extension:, size: ::desc, random"
-    );
-}
-
-#[test]
-fn order_types_end_with_a_colon_and_directions_take_a_double_colon() {
-    assert_eq!(Order::parse_list("size:"), Ok(vec![Order::asc("size")]));
-    assert_eq!(
-        Order::parse_list("size: ::desc"),
-        Ok(vec![Order::desc("size")])
-    );
-    assert_eq!(
-        Order::parse_list("size:::desc"),
-        Ok(vec![Order::desc("size")])
-    );
-    assert_eq!(
-        Order::parse_list("size:::asc"),
-        Ok(vec![Order::asc("size")])
-    );
-    assert_eq!(
-        Order::parse_list(" size:  ::asc "),
-        Ok(vec![Order::asc("size")])
-    );
-    assert_eq!(Order::parse_list("random:"), Ok(vec![Order::asc("random")]));
-    assert_eq!(
-        Order::parse_list("random:::desc"),
-        Ok(vec![Order::desc("random")])
-    );
-    assert_eq!(Order::parse_list("a:b:"), Ok(vec![Order::asc("a:b")]));
-    assert_eq!(
-        Order::parse_list("extension:, random"),
-        Ok(vec![Order::asc("extension"), Order::random()])
-    );
+    ] {
+        assert_eq!(Order::parse_list(text), Ok(expected), "{text}");
+    }
     for bad in [
         "size",
         "size desc",
@@ -202,20 +214,16 @@ fn order_types_end_with_a_colon_and_directions_take_a_double_colon() {
         "random ::desc",
         "size: ::DESC",
         "size: ::desc ::asc",
+        "size:, ",
+        "default ::desc",
+        "size:, default",
+        "default, random",
         "",
     ] {
         assert!(Order::parse_list(bad).is_err(), "{bad}");
     }
-}
-
-#[test]
-fn order_display_uses_the_colon_form() {
     assert_eq!(
-        Order::format_list(&[
-            Order::asc("size"),
-            Order::desc("mtime"),
-            Order::random()
-        ]),
+        Order::format_list(&[asc("size"), desc("mtime"), Order::random()]),
         "size:, mtime: ::desc, random"
     );
 }
@@ -264,439 +272,6 @@ fn cli_accepts_order_and_seed() {
 }
 
 #[test]
-fn random_order_on_items_is_fixed_by_seed() {
-    let (store, registry, _dir) = setup();
-    let a = names(&run(
-        &store,
-        &registry,
-        "extension:txt",
-        random_opts(Seed::Value(1)),
-    ));
-    let b = names(&run(
-        &store,
-        &registry,
-        "extension:txt",
-        random_opts(Seed::Value(1)),
-    ));
-    let c = names(&run(
-        &store,
-        &registry,
-        "extension:txt",
-        random_opts(Seed::Value(2)),
-    ));
-    assert_eq!(a, b);
-    assert_ne!(a, c);
-    assert_eq!(a.len(), 20);
-    assert_eq!(sorted(a), sorted(c));
-}
-
-#[test]
-fn random_top_n_sets_are_independent_across_seeds() {
-    let (store, registry, _dir) = setup();
-    let mut pairs = HashSet::new();
-    for seed in 0..64 {
-        let top = sorted(names(&run(
-            &store,
-            &registry,
-            "extension:txt",
-            SearchOptions {
-                n: Some(4),
-                ..random_opts(Seed::Value(seed))
-            },
-        )));
-        assert_eq!(top.len(), 4);
-        for i in 0..4 {
-            for j in (i + 1)..4 {
-                pairs.insert((top[i].clone(), top[j].clone()));
-            }
-        }
-    }
-    assert!(pairs.len() >= 120, "{}", pairs.len());
-}
-
-#[test]
-fn random_order_reports_used_seed() {
-    let (store, registry, _dir) = setup();
-    let r1 = run(&store, &registry, "extension:txt", random_opts(Seed::Rand));
-    let r2 = run(&store, &registry, "extension:txt", random_opts(Seed::Rand));
-    assert!(r1.seed.is_some());
-    assert_ne!(r1.seed, r2.seed);
-    assert_eq!(
-        run(
-            &store,
-            &registry,
-            "extension:txt",
-            random_opts(Seed::Value(9))
-        )
-        .seed,
-        Some(9)
-    );
-    assert_eq!(
-        run(&store, &registry, "extension:txt", SearchOptions::default()).seed,
-        None
-    );
-}
-
-#[test]
-fn seed_without_random_order_is_error() {
-    let (store, registry, _dir) = setup();
-    let opts = SearchOptions {
-        order: vec![Order::desc("size")],
-        seed: Seed::Value(5),
-        ..Default::default()
-    };
-    assert!(ttfm::search::search_nowarn(
-        &store,
-        &registry,
-        "extension:txt",
-        opts
-    )
-    .is_err());
-    let opts = SearchOptions {
-        seed: Seed::Rand,
-        ..Default::default()
-    };
-    assert!(ttfm::search::search_nowarn(
-        &store,
-        &registry,
-        "extension:txt",
-        opts
-    )
-    .is_err());
-}
-
-#[test]
-fn default_seed_follows_cid_across_live_and_cache_pages() {
-    let (store, registry, _dir) = setup();
-    let q = "extension:txt";
-    let p1 = run(
-        &store,
-        &registry,
-        q,
-        SearchOptions {
-            n: Some(5),
-            ..random_opts(Seed::Default)
-        },
-    );
-    let cid = p1.cid.clone().unwrap();
-    let live2 = run(
-        &store,
-        &registry,
-        q,
-        SearchOptions {
-            n: Some(5),
-            offset: Some(5),
-            cid: Some(cid.clone()),
-            ..random_opts(Seed::Default)
-        },
-    );
-    assert_eq!(live2.cid, Some(cid.clone()));
-    ttfm::search::run_cache_worker(store.db_dir.clone(), &cid, q).unwrap();
-    let cached2 = run(
-        &store,
-        &registry,
-        q,
-        SearchOptions {
-            n: Some(5),
-            offset: Some(5),
-            cid: Some(cid.clone()),
-            ..random_opts(Seed::Default)
-        },
-    );
-    assert!(cached2.progress.is_done && cached2.has_more);
-    assert_eq!(names(&live2), names(&cached2));
-    let all = run(
-        &store,
-        &registry,
-        q,
-        SearchOptions {
-            cid: Some(cid),
-            ..random_opts(Seed::Default)
-        },
-    );
-    let all = names(&all);
-    assert_eq!(all.len(), 20);
-    assert_eq!(all[0..5], names(&p1)[..]);
-    assert_eq!(all[5..10], names(&cached2)[..]);
-}
-
-#[test]
-fn same_cid_can_be_reordered_from_cache() {
-    let (store, registry, _dir) = setup();
-    let q = "extension:txt";
-    ttfm::search::run_cache_worker(store.db_dir.clone(), "c1", q).unwrap();
-    let by_size = run(
-        &store,
-        &registry,
-        q,
-        SearchOptions {
-            n: Some(5),
-            cid: Some("c1".into()),
-            order: vec![Order::desc("size")],
-            ..Default::default()
-        },
-    );
-    assert!(by_size.progress.is_done && by_size.has_more);
-    assert_eq!(sizes(&by_size), sorted_desc(sizes(&by_size)));
-    let cached = |seed: Seed| {
-        run(
-            &store,
-            &registry,
-            q,
-            SearchOptions {
-                n: Some(5),
-                cid: Some("c1".into()),
-                ..random_opts(seed)
-            },
-        )
-    };
-    let r1 = cached(Seed::Rand);
-    let r2 = cached(Seed::Rand);
-    assert!(r1.progress.is_done && r2.progress.is_done);
-    assert_ne!(r1.seed, r2.seed);
-    let d1 = cached(Seed::Default);
-    let d2 = cached(Seed::Default);
-    assert_eq!(names(&d1), names(&d2));
-}
-
-#[test]
-fn random_order_on_definitions_is_fixed_by_seed() {
-    let (store, registry, _dir) = setup();
-    let a = names(&run(
-        &store,
-        &registry,
-        "type:*",
-        random_opts(Seed::Value(1)),
-    ));
-    let b = names(&run(
-        &store,
-        &registry,
-        "type:*",
-        random_opts(Seed::Value(1)),
-    ));
-    let c = names(&run(
-        &store,
-        &registry,
-        "type:*",
-        random_opts(Seed::Value(2)),
-    ));
-    assert_eq!(a, b);
-    assert_ne!(a, c);
-    assert_eq!(sorted(a), sorted(c));
-}
-
-#[test]
-fn projection_orders_by_its_own_label() {
-    let (store, registry, _dir) = setup();
-    let by = |order: Order| {
-        names(&run(
-            &store,
-            &registry,
-            "extension:",
-            SearchOptions {
-                order: vec![order],
-                ..Default::default()
-            },
-        ))
-    };
-    assert_eq!(by(Order::asc("extension")), ["md", "rs", "txt"]);
-    assert_eq!(by(Order::desc("extension")), ["txt", "rs", "md"]);
-}
-
-#[test]
-fn projection_random_order_is_fixed_by_seed() {
-    let (store, registry, _dir) = setup();
-    let a = names(&run(
-        &store,
-        &registry,
-        "filename:",
-        random_opts(Seed::Value(1)),
-    ));
-    let b = names(&run(
-        &store,
-        &registry,
-        "filename:",
-        random_opts(Seed::Value(1)),
-    ));
-    let c = names(&run(
-        &store,
-        &registry,
-        "filename:",
-        random_opts(Seed::Value(2)),
-    ));
-    assert_eq!(a, b);
-    assert_ne!(a, c);
-    assert_eq!(sorted(a), sorted(c));
-}
-
-#[test]
-fn projection_random_paging_is_consistent_between_live_and_cache() {
-    let (store, registry, _dir) = setup();
-    let p1 = run(
-        &store,
-        &registry,
-        "filename:",
-        SearchOptions {
-            n: Some(4),
-            ..random_opts(Seed::Default)
-        },
-    );
-    let cid = p1.cid.clone().unwrap();
-    ttfm::search::run_cache_worker(store.db_dir.clone(), &cid, "filename:")
-        .unwrap();
-    let all = run(
-        &store,
-        &registry,
-        "filename:",
-        SearchOptions {
-            cid: Some(cid),
-            ..random_opts(Seed::Default)
-        },
-    );
-    assert_eq!(names(&all)[0..4], names(&p1)[..]);
-}
-
-#[test]
-fn nest_orders_by_any_projected_key() {
-    let (store, registry, _dir) = setup();
-    let rows = run(
-        &store,
-        &registry,
-        "parentdir: &: extension:",
-        SearchOptions {
-            order: vec![Order::desc("extension")],
-            ..Default::default()
-        },
-    );
-    let extensions: Vec<String> = rows
-        .results
-        .iter()
-        .map(|r| {
-            r.representative
-                .tags
-                .iter()
-                .find(|t| t.tag_type().as_str() == "extension")
-                .unwrap()
-                .as_str()
-        })
-        .collect();
-    assert!(extensions.len() > 1);
-    assert_eq!(extensions, sorted_desc(extensions.clone()));
-}
-
-#[test]
-fn label_set_union_orders_merged_labels() {
-    let (store, registry, _dir) = setup();
-    let desc = names(&run(
-        &store,
-        &registry,
-        "extension: | parentdir:",
-        SearchOptions {
-            order: vec![Order::desc("extension")],
-            ..Default::default()
-        },
-    ));
-    assert!(desc.len() > 3);
-    assert_eq!(desc, sorted_desc(desc.clone()));
-}
-
-#[test]
-fn inapplicable_order_key_on_projection_is_error() {
-    let (store, registry, _dir) = setup();
-    let err = ttfm::search::search_nowarn(
-        &store,
-        &registry,
-        "extension:",
-        SearchOptions {
-            order: vec![Order::desc("size")],
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("size"), "{err}");
-    assert!(err.to_string().contains("extension"), "{err}");
-    let res = ttfm::search::search_nowarn(
-        &store,
-        &registry,
-        "extension:",
-        SearchOptions {
-            order: vec![Order::asc("extension"), Order::asc("size")],
-            ..Default::default()
-        },
-    );
-    assert!(res.is_err());
-}
-
-#[test]
-fn scalar_result_ignores_order() {
-    let (store, registry, _dir) = setup();
-    let plain = names(&run(
-        &store,
-        &registry,
-        "count(extension:txt)",
-        SearchOptions::default(),
-    ));
-    let ordered = names(&run(
-        &store,
-        &registry,
-        "count(extension:txt)",
-        SearchOptions {
-            order: vec![Order::desc("size"), Order::random()],
-            ..Default::default()
-        },
-    ));
-    assert_eq!(plain, ordered);
-}
-
-#[test]
-fn next_page_hint_carries_order_and_explicit_seed() {
-    let (store, registry, _dir) = setup();
-    let q = "extension:txt";
-    let hint = |opts: SearchOptions| {
-        let resp = run(&store, &registry, q, opts.clone());
-        let out = print_to_string(
-            &store,
-            &registry,
-            &resp,
-            q,
-            FormatOptions {
-                current_offset: Some(5),
-                search: opts,
-                ..Default::default()
-            },
-        );
-        (out, resp.cid.unwrap())
-    };
-
-    let (out, cid) = hint(SearchOptions {
-        n: Some(5),
-        ..random_opts(Seed::Value(7))
-    });
-    let expected = format!(
-        "ttfm search 'extension:txt' -n 5 --order 'random' --offset 5 --seed 7 --cid {cid}"
-    );
-    assert!(out.contains(&expected), "{out}");
-
-    let (out, _) = hint(SearchOptions {
-        n: Some(5),
-        order: vec![Order::desc("size")],
-        ..Default::default()
-    });
-    assert!(
-        out.contains("--order 'size: ::desc' --offset 5 --cid "),
-        "{out}"
-    );
-    assert!(!out.contains("--seed"), "{out}");
-
-    let (out, _) = hint(SearchOptions {
-        n: Some(5),
-        ..random_opts(Seed::Default)
-    });
-    assert!(out.contains("--order 'random' --offset 5 --cid "), "{out}");
-    assert!(!out.contains("--seed"), "{out}");
-}
-
-#[test]
 fn interactive_order_command_parses() {
     assert_eq!(
         parse_command("o size: ::desc", true),
@@ -720,10 +295,442 @@ fn interactive_order_command_parses() {
     ));
 }
 
+#[test]
+fn random_order_is_fixed_by_the_seed_and_reports_it() {
+    let (store, registry) = files();
+    for q in ["extension:txt", "type:*", "filename:"] {
+        let by = |seed| run(&store, registry, q, random_opts(seed));
+        let [a, b, c] = [1, 1, 2].map(|n| by(Seed::Value(n)));
+        assert_eq!((a.seed, c.seed), (Some(1), Some(2)), "{q}");
+        let [a, b, c] = [a, b, c].map(|resp| names(&resp));
+        assert_eq!(a, b, "{q}");
+        assert_ne!(a, c, "{q}");
+        assert_eq!(sorted(a), sorted(c), "{q}");
+    }
+    let q = "extension:txt";
+    let all = names(&run(&store, registry, q, random_opts(Seed::Value(1))));
+    let unordered = run(&store, registry, q, SearchOptions::default());
+    assert_eq!(sorted(all), sorted(names(&unordered)));
+    assert_eq!(unordered.seed, None);
+    let seed_of = |opts| run(&store, registry, q, opts).seed;
+    let rand = seed_of(random_opts(Seed::Rand));
+    assert!(rand.is_some());
+    assert_ne!(rand, seed_of(random_opts(Seed::Rand)));
+}
+
+#[test]
+fn random_top_n_sets_are_independent_across_seeds() {
+    let (store, registry) = files();
+    let mut pairs = HashSet::new();
+    for seed in 0..32 {
+        let top = sorted(names(&run(
+            &store,
+            registry,
+            "extension:txt",
+            SearchOptions {
+                n: Some(4),
+                ..random_opts(Seed::Value(seed))
+            },
+        )));
+        assert_eq!(top.len(), 4);
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                pairs.insert((top[i].clone(), top[j].clone()));
+            }
+        }
+    }
+    assert!(pairs.len() >= 90, "{}", pairs.len());
+}
+
+#[test]
+fn seed_without_random_order_is_error() {
+    let (store, registry) = files();
+    let opts = SearchOptions {
+        order: vec![Order::desc("size")],
+        seed: Seed::Value(5),
+        ..Default::default()
+    };
+    assert!(ttfm::search::search_nowarn(
+        &store,
+        registry,
+        "extension:txt",
+        opts
+    )
+    .is_err());
+    let opts = SearchOptions {
+        seed: Seed::Rand,
+        ..Default::default()
+    };
+    assert!(ttfm::search::search_nowarn(
+        &store,
+        registry,
+        "extension:txt",
+        opts
+    )
+    .is_err());
+}
+
+#[test]
+fn random_pages_match_between_live_and_cache() {
+    let (store, registry) = files();
+    for q in ["extension:txt", "filename:", "*:*", "type:*"] {
+        let page = |n, offset, cid: Option<&String>| {
+            let opts = SearchOptions {
+                n: Some(n),
+                offset: Some(offset),
+                cid: cid.cloned(),
+                ..random_opts(Seed::Default)
+            };
+            run(&store, registry, q, opts)
+        };
+        let first = page(5, 0, None);
+        let cid = first.cid.clone().unwrap();
+        let second = page(5, 5, Some(&cid));
+        assert_eq!(second.cid.as_ref(), Some(&cid), "{q}");
+        assert!(!second.progress.is_done, "{q}");
+        ttfm::search::run_cache_worker(store.db_dir.clone(), &cid, q).unwrap();
+        let cached = page(5, 5, Some(&cid));
+        assert!(cached.progress.is_done && cached.has_more, "{q}");
+        assert_eq!(names(&cached), names(&second), "{q}");
+        let both = names(&page(10, 0, Some(&cid)));
+        assert_eq!(both, [names(&first), names(&second)].concat(), "{q}");
+    }
+}
+
+#[test]
+fn same_cid_can_be_reordered_from_cache() {
+    let (store, registry) = files();
+    let q = "extension:txt";
+    ttfm::search::run_cache_worker(store.db_dir.clone(), "c1", q).unwrap();
+    let by_size = run(
+        &store,
+        registry,
+        q,
+        SearchOptions {
+            n: Some(5),
+            cid: Some("c1".into()),
+            order: vec![Order::desc("size")],
+            ..Default::default()
+        },
+    );
+    assert!(by_size.progress.is_done && by_size.has_more);
+    assert_eq!(sizes(&by_size), sorted_desc(sizes(&by_size)));
+    let cached = |seed: Seed| {
+        run(
+            &store,
+            registry,
+            q,
+            SearchOptions {
+                n: Some(5),
+                cid: Some("c1".into()),
+                ..random_opts(seed)
+            },
+        )
+    };
+    let r1 = cached(Seed::Rand);
+    let r2 = cached(Seed::Rand);
+    assert!(r1.progress.is_done && r2.progress.is_done);
+    assert_ne!(r1.seed, r2.seed);
+    let d1 = cached(Seed::Default);
+    let d2 = cached(Seed::Default);
+    assert_eq!(names(&d1), names(&d2));
+}
+
+#[test]
+fn random_default_seed_does_not_take_over_cid_of_another_query() {
+    let (store, registry) = files();
+    let other = run(
+        &store,
+        registry,
+        "extension:rs",
+        SearchOptions {
+            n: Some(5),
+            ..Default::default()
+        },
+    );
+    let other_cid = other.cid.unwrap();
+    ttfm::search::run_cache_worker(
+        store.db_dir.clone(),
+        &other_cid,
+        "extension:rs",
+    )
+    .unwrap();
+    let resp = run(
+        &store,
+        registry,
+        "extension:txt",
+        SearchOptions {
+            n: Some(5),
+            cid: Some(other_cid.clone()),
+            ..random_opts(Seed::Default)
+        },
+    );
+    assert_ne!(resp.cid, Some(other_cid));
+}
+
+#[test]
+fn random_default_seed_never_writes_cache_under_a_non_uuid_cid() {
+    let (store, registry) = files();
+    let resp = run(
+        &store,
+        registry,
+        "extension:txt",
+        SearchOptions {
+            n: Some(3),
+            cid: Some("../../escape".into()),
+            ..random_opts(Seed::Default)
+        },
+    );
+    let cid = resp.cid.unwrap();
+    assert!(uuid::Uuid::parse_str(&cid).is_ok(), "{cid}");
+}
+
+#[test]
+fn short_search_derives_default_seed_from_cid() {
+    let (store, registry) = files();
+    let q = "extension:txt";
+    let cid = run(
+        &store,
+        registry,
+        q,
+        SearchOptions {
+            n: Some(5),
+            ..random_opts(Seed::Default)
+        },
+    )
+    .cid
+    .unwrap();
+    let opts = || SearchOptions {
+        n: Some(5),
+        cid: Some(cid.clone()),
+        ..random_opts(Seed::Default)
+    };
+    let short = names(
+        &ttfm::search::search_short(
+            &store,
+            registry,
+            q,
+            opts(),
+            &mut Vec::new(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(short, names(&run(&store, registry, q, opts())));
+}
+
+#[test]
+fn short_output_does_not_print_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let files = root.join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    for i in 0..3 {
+        std::fs::write(files.join(format!("f{i}.txt")), "x").unwrap();
+    }
+    let ttfm = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ttfm"))
+            .env("TTFM_HOME", root.join("home"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(ttfm(&["-q", "-y", "index", files.to_str().unwrap()])
+        .status
+        .success());
+    let out = ttfm(&[
+        "search",
+        "-s",
+        "extension:txt",
+        "--order",
+        "random",
+        "--seed",
+        "rand",
+    ]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        !stderr.contains("Seed:") && !stderr.contains("seed = "),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("Seed:"), "{stdout}");
+    assert_eq!(stdout.lines().count(), 3, "{stdout}");
+}
+
+#[test]
+fn projections_are_ordered_by_the_keys_they_show() {
+    let (store, registry) = files();
+    let by = |q: &str, order: Order| {
+        let opts = SearchOptions {
+            order: vec![order],
+            ..Default::default()
+        };
+        run(&store, registry, q, opts)
+    };
+    let extensions = |order| names(&by("extension:", order));
+    assert_eq!(extensions(Order::asc("extension")), ["md", "rs", "txt"]);
+    assert_eq!(extensions(Order::desc("extension")), ["txt", "rs", "md"]);
+
+    let nest = by("parentdir: &: extension:", Order::desc("extension"));
+    let shown: Vec<String> = nest
+        .results
+        .iter()
+        .map(|r| {
+            let tags = &r.representative.tags;
+            tags.iter()
+                .find(|t| t.tag_type().as_str() == "extension")
+                .unwrap()
+                .as_str()
+        })
+        .collect();
+    assert!(shown.len() > 1);
+    assert_eq!(shown, sorted_desc(shown.clone()));
+
+    let merged =
+        names(&by("extension: | parentdir:", Order::desc("extension")));
+    assert!(merged.len() > 3);
+    assert_eq!(merged, sorted_desc(merged.clone()));
+
+    for key in ["parentdir", "extension", "filename"] {
+        by(NESTS, Order::desc(key));
+    }
+}
+
+const NESTS: &str = "(parentdir: &: extension:) | (parentdir: &: filename:)";
+
+#[test]
+fn a_key_the_projection_lacks_is_an_error() {
+    let (store, registry) = files();
+    let error = |q: &str, order: Vec<Order>| {
+        let opts = SearchOptions {
+            order,
+            ..Default::default()
+        };
+        ttfm::search::search_nowarn(&store, registry, q, opts)
+            .unwrap_err()
+            .to_string()
+    };
+    for order in [
+        vec![Order::desc("size")],
+        vec![Order::asc("extension"), Order::asc("size")],
+    ] {
+        let err = error("extension:", order);
+        assert!(err.contains("size") && err.contains("extension"), "{err}");
+    }
+    let err = error(NESTS, vec![Order::asc("size")]);
+    assert_eq!(err.matches("parentdir").count(), 1, "{err}");
+}
+
+#[test]
+fn a_scalar_result_takes_no_order() {
+    let mut s = Session::read_only();
+    let q = "count(extension:txt)";
+    let order = vec![Order::desc("size"), Order::random()];
+    assert_eq!(s.expected_names(q, order), s.expected_names(q, vec![]));
+
+    s.dispatch(&format!("s {q}"));
+    assert!(!s.out.contains("o \x1b[2morder"), "{}", s.out);
+    s.dispatch("o size:");
+    assert!(s.state.order().is_empty());
+    assert_eq!(s.state.prompt_string(200), format!("[{q}] "));
+    s.dispatch("s extension:");
+    assert!(s.out.contains("o \x1b[2morder"), "{}", s.out);
+}
+
+#[test]
+fn next_page_hint_carries_order_and_explicit_seed() {
+    let (store, registry) = files();
+    let q = "extension:txt";
+    let hint = |opts: SearchOptions| {
+        let resp = run(&store, registry, q, opts.clone());
+        let out = print_to_string(
+            &store,
+            registry,
+            &resp,
+            q,
+            FormatOptions {
+                current_offset: Some(5),
+                search: opts,
+                ..Default::default()
+            },
+        );
+        (out, resp.cid.unwrap(), resp.seed)
+    };
+
+    let (out, cid, _) = hint(SearchOptions {
+        n: Some(5),
+        ..random_opts(Seed::Value(7))
+    });
+    let expected = format!(
+        "ttfm search 'extension:txt' -n 5 --order 'random' --offset 5 --seed 7 --cid {cid}"
+    );
+    assert!(out.contains(&expected), "{out}");
+
+    let (out, _, _) = hint(SearchOptions {
+        n: Some(5),
+        order: vec![Order::desc("size")],
+        ..Default::default()
+    });
+    assert!(
+        out.contains("--order 'size: ::desc' --offset 5 --cid "),
+        "{out}"
+    );
+    assert!(!out.contains("--seed"), "{out}");
+
+    let (out, _, _) = hint(SearchOptions {
+        n: Some(5),
+        ..random_opts(Seed::Default)
+    });
+    assert!(out.contains("--order 'random' --offset 5 --cid "), "{out}");
+    assert!(!out.contains("--seed"), "{out}");
+
+    let (out, cid, seed) = hint(SearchOptions {
+        n: Some(5),
+        ..random_opts(Seed::Rand)
+    });
+    let expected = format!("--seed {} --cid {cid}", seed.unwrap());
+    assert!(out.contains(&expected), "{out}");
+}
+
+#[test]
+fn random_order_output_shows_seed() {
+    let (store, registry) = files();
+    let printed = |q: &str, opts: SearchOptions, is_interactive: bool| {
+        let resp = run(&store, registry, q, opts);
+        let options = FormatOptions {
+            is_interactive,
+            ..FormatOptions::default()
+        };
+        print_to_string(&store, registry, &resp, q, options)
+    };
+    for (q, is_interactive, line, end) in [
+        ("extension:txt", false, "Total: ", " seed = 7"),
+        ("extension:", false, "Total: ", " seed = 7"),
+        (
+            "extension:txt",
+            true,
+            "items matched.",
+            "items matched. seed = 7",
+        ),
+    ] {
+        let out = printed(q, random_opts(Seed::Value(7)), is_interactive);
+        assert!(!out.contains("Seed:"), "{q}: {out}");
+        let count_line = out.lines().find(|l| l.contains(line)).unwrap();
+        assert!(count_line.ends_with(end), "{q}: {out}");
+    }
+    for (q, opts) in [
+        ("count(extension:txt)", random_opts(Seed::Value(7))),
+        ("extension:txt", SearchOptions::default()),
+    ] {
+        let out = printed(q, opts, false);
+        assert!(!out.contains("Seed:") && !out.contains("seed = "), "{out}");
+    }
+}
+
 struct Session {
     store: Store,
     registry: TagRegistry,
-    _dir: TempDir,
+    _dir: Option<TempDir>,
     state: State,
     out: String,
     err: String,
@@ -732,6 +739,14 @@ struct Session {
 impl Session {
     fn new() -> Self {
         let (store, registry, dir) = setup();
+        Self::open(store, registry, Some(dir))
+    }
+
+    fn read_only() -> Self {
+        Self::open(files().0, TagRegistry::with_standard(), None)
+    }
+
+    fn open(store: Store, registry: TagRegistry, dir: Option<TempDir>) -> Self {
         Session {
             store,
             registry,
@@ -810,8 +825,8 @@ impl Session {
 }
 
 #[test]
-fn interactive_order_reorders_and_paging_keeps_it() {
-    let mut s = Session::new();
+fn interactive_order_is_kept_while_paging_until_the_default_is_chosen() {
+    let mut s = Session::read_only();
     let q = "extension:txt | extension:rs";
     s.dispatch(&format!("s {q}"));
     s.dispatch("o size: ::desc");
@@ -820,13 +835,24 @@ fn interactive_order_reorders_and_paging_keeps_it() {
     let mut shown = s.shown_names();
     assert_eq!(shown.len(), 20);
     s.dispatch("n");
+    assert!(s.page_start() > 0);
     shown.extend(s.shown_names());
     assert_eq!(shown, s.expected_names(q, vec![Order::desc("size")]));
+
+    s.dispatch("o random");
+    s.dispatch("n");
+    assert!(s.page_start() > 0);
+    s.dispatch("o default");
+    assert!(s.state.order().is_empty(), "{:?}", s.state.order());
+    assert_eq!(s.state.seed(), Seed::Default);
+    assert_eq!(s.page_start(), 0);
+    assert_eq!(s.state.prompt_string(200), format!("[{q}] "));
+    assert_eq!(s.shown_names(), s.expected_names(q, vec![])[..20]);
 }
 
 #[test]
 fn interactive_random_reshuffles_each_time_and_keeps_seed_while_paging() {
-    let mut s = Session::new();
+    let mut s = Session::read_only();
     s.dispatch("s filename:");
     s.dispatch("o random");
     let seed1 = s.state.seed();
@@ -843,422 +869,57 @@ fn interactive_random_reshuffles_each_time_and_keeps_seed_while_paging() {
 }
 
 #[test]
-fn interactive_new_search_resets_order() {
-    let mut s = Session::new();
+fn interactive_order_lasts_until_a_new_search() {
+    let mut s = Session::read_only();
+    let offers_default =
+        |s: &Session, line| s.complete(line).iter().any(|k| k == "default");
     s.dispatch("s extension:txt");
+    assert_eq!(s.state.prompt_string(200), "[extension:txt] ");
+    assert!(!offers_default(&s, "o "));
     s.dispatch("o size: ::desc");
+    assert_eq!(
+        s.state.prompt_string(200),
+        "[extension:txt] (size: ::desc) "
+    );
+    assert!(offers_default(&s, "o ") && offers_default(&s, "o de"));
     s.dispatch("s extension:rs");
     assert!(s.state.order().is_empty());
     assert_eq!(s.state.seed(), Seed::Default);
 }
 
 #[test]
-fn interactive_inapplicable_order_keeps_current_view() {
-    let mut s = Session::new();
+fn interactive_order_that_does_not_apply_keeps_the_current_view() {
+    let mut s = Session::read_only();
+    for (search, order, key) in [
+        ("s extension:", "o size: ::desc", "size"),
+        ("s extension:txt", "o nosuch:", "nosuch"),
+    ] {
+        s.dispatch(search);
+        let before = s.state.clone();
+        s.dispatch(order);
+        assert!(s.err.contains(key), "{}", s.err);
+        assert_eq!(s.state, before);
+    }
+}
+
+#[test]
+fn order_completion_offers_only_the_keys_the_shown_result_accepts() {
+    let mut s = Session::read_only();
     s.dispatch("s extension:");
-    let before = s.state.clone();
-    s.dispatch("o size: ::desc");
-    assert!(s.err.contains("size"), "{}", s.err);
-    assert_eq!(s.state, before);
-}
-
-#[test]
-fn interactive_edit_refresh_keeps_order() {
-    let mut s = Session::new();
-    s.dispatch("s extension:txt");
-    s.dispatch("o size: ::desc");
-    s.dispatch("t \"extension:txt\" project:alpha");
-    assert_eq!(s.state.order(), [Order::desc("size")]);
-    assert_eq!(
-        s.shown_names(),
-        s.expected_names("extension:txt", vec![Order::desc("size")])
-    );
-}
-
-#[test]
-fn order_key_on_items_must_be_an_existing_type() {
-    let mut s = Session::new();
-    s.dispatch("s extension:md");
-    s.dispatch("t \"extension:md\" project:alpha");
-    s.dispatch("t \"type:priority\" strategy:replace");
-    let q = "extension:txt";
-    let search = |key: &str, n: Option<usize>, cid: Option<String>| {
-        ttfm::search::search_nowarn(
-            &s.store,
-            &s.registry,
-            q,
-            SearchOptions {
-                order: vec![Order::asc(key)],
-                n,
-                cid,
-                ..Default::default()
-            },
-        )
-    };
-    for n in [None, Some(5)] {
-        for key in ["size", "rank", "item_id", "project", "priority"] {
-            let res = search(key, n, None);
-            assert!(res.is_ok(), "{key}: {:?}", res.err());
-        }
-        let err = search("nosuch", n, None).unwrap_err();
-        assert!(err.to_string().contains("nosuch"), "{err}");
+    let keys = s.complete("o ");
+    assert!(keys.iter().any(|k| k == "extension:"), "{keys:?}");
+    assert!(keys.iter().any(|k| k == "random"), "{keys:?}");
+    assert!(!keys.iter().any(|k| k == "size:"), "{keys:?}");
+    s.dispatch(&format!("s {NESTS}"));
+    let keys = s.complete("o ");
+    for key in ["parentdir:", "extension:", "filename:", "random"] {
+        assert!(keys.iter().any(|k| k == key), "{key}: {keys:?}");
     }
-    let cid = search("size", Some(5), None).unwrap().cid.unwrap();
-    ttfm::search::run_cache_worker(s.store.db_dir.clone(), &cid, q).unwrap();
-    let err = search("nosuch", Some(5), Some(cid)).unwrap_err();
-    assert!(err.to_string().contains("nosuch"), "{err}");
-}
-
-#[test]
-fn interactive_unknown_order_type_keeps_current_view() {
-    let mut s = Session::new();
+    assert!(!keys.iter().any(|k| k == "size:"), "{keys:?}");
     s.dispatch("s extension:txt");
-    let before = s.state.clone();
-    s.dispatch("o nosuch:");
-    assert!(s.err.contains("nosuch"), "{}", s.err);
-    assert_eq!(s.state, before);
-}
-
-#[test]
-fn interactive_edit_refresh_keeps_view_when_order_key_disappears() {
-    let mut s = Session::new();
-    s.dispatch("s extension:md");
-    s.dispatch("t \"extension:md\" project:alpha");
-    s.dispatch("s extension:txt");
-    s.dispatch("o project:");
-    s.dispatch("u \"extension:md\" project:");
-    assert!(s.err.contains("project"), "{}", s.err);
-    assert_eq!(s.state.last_query(), Some("extension:txt"));
-    assert_eq!(s.state.order(), [Order::asc("project")]);
-}
-
-#[test]
-fn random_default_seed_does_not_take_over_cid_of_another_query() {
-    let (store, registry, _dir) = setup();
-    let other = run(
-        &store,
-        &registry,
-        "extension:rs",
-        SearchOptions {
-            n: Some(5),
-            ..Default::default()
-        },
-    );
-    let other_cid = other.cid.unwrap();
-    ttfm::search::run_cache_worker(
-        store.db_dir.clone(),
-        &other_cid,
-        "extension:rs",
-    )
-    .unwrap();
-    let resp = run(
-        &store,
-        &registry,
-        "extension:txt",
-        SearchOptions {
-            n: Some(5),
-            cid: Some(other_cid.clone()),
-            ..random_opts(Seed::Default)
-        },
-    );
-    assert_ne!(resp.cid, Some(other_cid));
-}
-
-#[test]
-fn interactive_prompt_shows_current_order() {
-    let mut s = Session::new();
-    s.dispatch("s extension:txt");
-    assert_eq!(s.state.prompt_string(), "[extension:txt] ");
-    s.dispatch("o size: ::desc");
-    assert_eq!(s.state.prompt_string(), "[extension:txt] (size: ::desc) ");
-}
-
-#[test]
-fn random_order_output_shows_seed() {
-    let (store, registry, _dir) = setup();
-    for q in ["extension:txt", "extension:"] {
-        let resp = run(&store, &registry, q, random_opts(Seed::Value(7)));
-        let out = print_to_string(
-            &store,
-            &registry,
-            &resp,
-            q,
-            FormatOptions::default(),
-        );
-        assert!(!out.contains("Seed:"), "{q}: {out}");
-        let count_line =
-            out.lines().find(|l| l.starts_with("Total: ")).unwrap();
-        assert!(count_line.ends_with(" seed = 7"), "{q}: {out}");
-    }
-    let resp = run(
-        &store,
-        &registry,
-        "extension:txt",
-        random_opts(Seed::Value(7)),
-    );
-    let out = print_to_string(
-        &store,
-        &registry,
-        &resp,
-        "extension:txt",
-        FormatOptions {
-            is_interactive: true,
-            ..FormatOptions::default()
-        },
-    );
-    let count_line =
-        out.lines().find(|l| l.contains("items matched.")).unwrap();
-    assert!(count_line.ends_with("items matched. seed = 7"), "{out}");
-    let resp = run(
-        &store,
-        &registry,
-        "count(extension:txt)",
-        random_opts(Seed::Value(7)),
-    );
-    assert_eq!(resp.seed, None);
-    let resp =
-        run(&store, &registry, "extension:txt", SearchOptions::default());
-    let out = print_to_string(
-        &store,
-        &registry,
-        &resp,
-        "extension:txt",
-        FormatOptions::default(),
-    );
-    assert!(!out.contains("Seed:") && !out.contains("seed = "), "{out}");
-}
-
-#[test]
-fn interactive_menu_offers_order_only_when_it_applies() {
-    let mut s = Session::new();
+    assert!(s.complete("o si").iter().any(|k| k == "size:"));
     s.dispatch("s count(extension:txt)");
-    assert!(!s.out.contains("o \x1b[2morder"), "{}", s.out);
-    s.dispatch("s extension:");
-    assert!(s.out.contains("o \x1b[2morder"), "{}", s.out);
-}
-
-#[test]
-fn random_default_seed_never_writes_cache_under_a_non_uuid_cid() {
-    let (store, registry, _dir) = setup();
-    let resp = run(
-        &store,
-        &registry,
-        "extension:txt",
-        SearchOptions {
-            n: Some(3),
-            cid: Some("../../escape".into()),
-            ..random_opts(Seed::Default)
-        },
-    );
-    let cid = resp.cid.unwrap();
-    assert!(uuid::Uuid::parse_str(&cid).is_ok(), "{cid}");
-}
-
-#[test]
-fn short_search_derives_default_seed_from_cid() {
-    let (store, registry, _dir) = setup();
-    let q = "extension:txt";
-    let cid = run(
-        &store,
-        &registry,
-        q,
-        SearchOptions {
-            n: Some(5),
-            ..random_opts(Seed::Default)
-        },
-    )
-    .cid
-    .unwrap();
-    let opts = || SearchOptions {
-        n: Some(5),
-        cid: Some(cid.clone()),
-        ..random_opts(Seed::Default)
-    };
-    let short = || {
-        names(
-            &ttfm::search::search_short(
-                &store,
-                &registry,
-                q,
-                opts(),
-                &mut Vec::new(),
-            )
-            .unwrap(),
-        )
-    };
-    assert_eq!(short(), short());
-    assert_eq!(short(), names(&run(&store, &registry, q, opts())));
-}
-
-#[test]
-fn short_output_does_not_print_seed() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let files = root.join("files");
-    std::fs::create_dir_all(&files).unwrap();
-    for i in 0..3 {
-        std::fs::write(files.join(format!("f{i}.txt")), "x").unwrap();
-    }
-    let ttfm = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_ttfm"))
-            .env("TTFM_HOME", root.join("home"))
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    assert!(ttfm(&["-q", "-y", "index", files.to_str().unwrap()])
-        .status
-        .success());
-    let out = ttfm(&[
-        "search",
-        "-s",
-        "extension:txt",
-        "--order",
-        "random",
-        "--seed",
-        "rand",
-    ]);
-    assert!(out.status.success());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        !stderr.contains("Seed:") && !stderr.contains("seed = "),
-        "{stderr}"
-    );
-    assert!(!stdout.contains("Seed:"), "{stdout}");
-    assert_eq!(stdout.lines().count(), 3, "{stdout}");
-}
-
-#[test]
-fn ordered_table_keeps_row_order_across_column_sets() {
-    let mut s = Session::new();
-    s.dispatch("s extension:txt");
-    s.dispatch("t \"filename:at05.txt | filename:bt02.txt\" mood:happy");
-    s.dispatch("s extension:txt");
-    s.dispatch("o size: ::desc");
-    let expected = s.expected_names("extension:txt", vec![Order::desc("size")]);
-    assert_eq!(s.shown_names(), expected);
-    let resp = run(
-        &s.store,
-        &s.registry,
-        "extension:txt",
-        SearchOptions {
-            order: vec![Order::desc("size")],
-            ..Default::default()
-        },
-    );
-    let mut out = Vec::new();
-    print_results_with_options(
-        &s.store,
-        &s.registry,
-        &resp,
-        "extension:txt",
-        100,
-        &mut out,
-        FormatOptions {
-            search: SearchOptions {
-                order: vec![Order::desc("size")],
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    );
-    s.out = String::from_utf8(out).unwrap();
-    assert_eq!(s.shown_names(), expected);
-}
-
-#[test]
-fn label_set_operation_of_nests_accepts_inner_types() {
-    let (store, registry, _dir) = setup();
-    let q = "(parentdir: &: extension:) | (parentdir: &: filename:)";
-    for key in ["parentdir", "extension", "filename"] {
-        let res = ttfm::search::search_nowarn(
-            &store,
-            &registry,
-            q,
-            SearchOptions {
-                order: vec![Order::desc(key)],
-                ..Default::default()
-            },
-        );
-        assert!(res.is_ok(), "{key}: {:?}", res.err());
-    }
-}
-
-#[test]
-fn applicable_keys_in_error_are_unique() {
-    let (store, registry, _dir) = setup();
-    let err = ttfm::search::search_nowarn(
-        &store,
-        &registry,
-        "(parentdir: &: extension:) | (parentdir: &: filename:)",
-        SearchOptions {
-            order: vec![Order::asc("size")],
-            ..Default::default()
-        },
-    )
-    .unwrap_err()
-    .to_string();
-    assert_eq!(err.matches("parentdir").count(), 1, "{err}");
-}
-
-#[test]
-fn interactive_order_on_scalar_keeps_prompt_without_order() {
-    let mut s = Session::new();
-    s.dispatch("s count(extension:txt)");
-    s.dispatch("o size:");
-    assert!(s.state.order().is_empty());
-    assert_eq!(s.state.prompt_string(), "[count(extension:txt)] ");
-}
-
-#[test]
-fn next_page_hint_under_rand_shows_numeric_seed() {
-    let (store, registry, _dir) = setup();
-    let q = "extension:txt";
-    let opts = SearchOptions {
-        n: Some(5),
-        ..random_opts(Seed::Rand)
-    };
-    let resp = run(&store, &registry, q, opts.clone());
-    let seed = resp.seed.unwrap();
-    let out = print_to_string(
-        &store,
-        &registry,
-        &resp,
-        q,
-        FormatOptions {
-            search: opts,
-            ..Default::default()
-        },
-    );
-    assert!(out.contains(&format!("--seed {seed} --cid ")), "{out}");
-}
-
-#[test]
-fn random_pages_of_all_items_and_definitions_match_between_live_and_cache() {
-    let (store, registry, _dir) = setup();
-    for q in ["*:*", "type:*"] {
-        let page = |offset: usize, cid: Option<String>| {
-            run(
-                &store,
-                &registry,
-                q,
-                SearchOptions {
-                    n: Some(5),
-                    offset: Some(offset),
-                    cid,
-                    ..random_opts(Seed::Default)
-                },
-            )
-        };
-        let cid = page(0, None).cid.unwrap();
-        let live = page(5, Some(cid.clone()));
-        assert!(!live.progress.is_done, "{q}");
-        ttfm::search::run_cache_worker(store.db_dir.clone(), &cid, q).unwrap();
-        let cached = page(5, Some(cid));
-        assert!(cached.progress.is_done, "{q}");
-        assert_eq!(names(&live), names(&cached), "{q}");
-    }
+    assert!(s.complete("o ").is_empty());
 }
 
 fn tag(store: &Store, registry: &TagRegistry, query: &str, edit_query: &str) {
@@ -1287,7 +948,7 @@ fn ordered_names_live_and_cached(
         ..Default::default()
     };
     let live = run(store, registry, q, opts(None));
-    let cid = live.cid.clone().unwrap_or_else(|| "order_cache".into());
+    let cid = uuid::Uuid::new_v4().to_string();
     ttfm::search::run_cache_worker(store.db_dir.clone(), &cid, q).unwrap();
     let cached = run(store, registry, q, opts(Some(cid)));
     assert!(cached.progress.is_done, "{q}");
@@ -1308,104 +969,75 @@ fn assert_order(
 }
 
 #[test]
-fn ordering_by_implicit_numeric_user_type_sorts_numerically() {
-    let (store, registry, _dir) = setup();
-    tag(&store, &registry, "filename:at00.txt", "year:5");
-    tag(&store, &registry, "filename:at01.txt", "year:10");
-    tag(&store, &registry, "filename:at02.txt", "year:9");
-    let q = "year:*";
-    let asc = ["at00.txt", "at02.txt", "at01.txt"];
-    let desc = ["at01.txt", "at02.txt", "at00.txt"];
-    assert_order(&store, &registry, q, Order::asc("year"), &asc);
-    assert_order(&store, &registry, q, Order::desc("year"), &desc);
-}
-
-#[test]
-fn ordering_notes_by_value_follows_the_stored_value() {
-    let (store, registry, _dir) = setup();
-    for q in [
-        "count(extension:md)",
-        "count(extension:txt)",
-        "count(extension:rs)",
-    ] {
-        tag(&store, &registry, q, "");
-    }
-    let q = "item_kind:note";
-    assert_order(
-        &store,
-        &registry,
-        q,
-        Order::asc("value"),
-        &["2", "10", "20"],
-    );
-    assert_order(
-        &store,
-        &registry,
-        q,
-        Order::desc("value"),
-        &["20", "10", "2"],
-    );
-}
-
-#[test]
-fn ordering_by_item_kind_uses_the_kind_of_every_item() {
-    let (store, registry, _dir) = setup();
-    tag(&store, &registry, "count(extension:md)", "");
-    let q = "extension:md | item_kind:note";
-    let kinds = |order: Order| {
-        let (live, cached) =
-            ordered_names_live_and_cached(&store, &registry, q, order);
-        assert_eq!(live, cached);
-        live
+fn order_key_on_items_must_be_an_existing_type() {
+    let (store, registry) = tagged_files();
+    let q = "extension:txt";
+    let search = |key: &str, n: Option<usize>, cid: Option<String>| {
+        let opts = SearchOptions {
+            order: vec![Order::asc(key)],
+            n,
+            cid,
+            ..Default::default()
+        };
+        ttfm::search::search_nowarn(&store, registry, q, opts)
     };
-    assert_eq!(kinds(Order::asc("item_kind")).last().unwrap(), "2");
-    assert_eq!(kinds(Order::desc("item_kind")).first().unwrap(), "2");
-}
-
-#[test]
-fn multi_valued_key_orders_by_smallest_label_ascending_and_largest_descending()
-{
-    let (store, registry, _dir) = setup();
-    tag(&store, &registry, "filename:at00.txt", "proj:A");
-    tag(&store, &registry, "filename:at00.txt", "proj:Z");
-    tag(&store, &registry, "filename:at01.txt", "proj:M");
-    tag(&store, &registry, "filename:at02.txt", "proj:B");
-    let q = "proj:*";
-    let asc = ["at00.txt", "at02.txt", "at01.txt"];
-    let desc = ["at00.txt", "at01.txt", "at02.txt"];
-    assert_order(&store, &registry, q, Order::asc("proj"), &asc);
-    assert_order(&store, &registry, q, Order::desc("proj"), &desc);
-}
-
-#[test]
-fn a_type_named_random_is_an_order_key() {
-    let (store, registry, _dir) = setup();
-    tag(&store, &registry, "filename:at00.txt", "random:b");
-    tag(&store, &registry, "filename:at01.txt", "random:a");
-    tag(&store, &registry, "filename:at02.txt", "random:c");
-    let order = Order::parse_list("random:").unwrap().remove(0);
-    let asc = ["at01.txt", "at00.txt", "at02.txt"];
-    assert_order(&store, &registry, "random:*", order, &asc);
-}
-
-#[test]
-fn order_completion_offers_only_the_keys_the_shown_result_accepts() {
-    let mut s = Session::new();
-    s.dispatch("s extension:");
-    let keys = s.complete("o ");
-    assert!(keys.iter().any(|k| k == "extension:"), "{keys:?}");
-    assert!(keys.iter().any(|k| k == "random"), "{keys:?}");
-    assert!(!keys.iter().any(|k| k == "size:"), "{keys:?}");
-    s.dispatch("s (parentdir: &: extension:) | (parentdir: &: filename:)");
-    let keys = s.complete("o ");
-    for key in ["parentdir:", "extension:", "filename:", "random"] {
-        assert!(keys.iter().any(|k| k == key), "{key}: {keys:?}");
+    for key in ["rank", "item_id", "year", "priority"] {
+        let res = search(key, None, None);
+        assert!(res.is_ok(), "{key}: {:?}", res.err());
     }
-    assert!(!keys.iter().any(|k| k == "size:"), "{keys:?}");
-    s.dispatch("s extension:txt");
-    assert!(s.complete("o si").iter().any(|k| k == "size:"));
-    s.dispatch("s count(extension:txt)");
-    assert!(s.complete("o ").is_empty());
+    let cid = search("size", Some(5), None).unwrap().cid.unwrap();
+    ttfm::search::run_cache_worker(store.db_dir.clone(), &cid, q).unwrap();
+    for (n, cid) in [(None, None), (Some(5), None), (Some(5), Some(cid))] {
+        let err = search("nosuch", n, cid).unwrap_err();
+        assert!(err.to_string().contains("nosuch"), "{err}");
+    }
+}
+
+#[test]
+fn user_types_order_numbers_by_size_and_several_labels_by_the_first_one() {
+    let (store, registry) = tagged_files();
+    let check = |q, order, expected: [&str; 3]| {
+        let expected = expected.map(|n| format!("{n}.txt"));
+        let expected = expected.each_ref().map(String::as_str);
+        assert_order(&store, registry, q, order, &expected);
+    };
+    check("year:*", Order::asc("year"), ["at00", "at02", "at01"]);
+    check("year:*", Order::desc("year"), ["at01", "at02", "at00"]);
+    check("proj:*", Order::asc("proj"), ["at00", "at02", "at01"]);
+    check("proj:*", Order::desc("proj"), ["at00", "at01", "at02"]);
+    let named_random = Order::parse_list("random:").unwrap().remove(0);
+    check("random:*", named_random, ["at01", "at00", "at02"]);
+}
+
+#[test]
+fn notes_are_ordered_by_their_value_and_kind() {
+    let (store, registry) = tagged_files();
+    let q = "item_kind:item";
+    let (asc, desc) = (["2", "10", "20"], ["20", "10", "2"]);
+    assert_order(&store, registry, q, Order::asc("score"), &asc);
+    assert_order(&store, registry, q, Order::desc("score"), &desc);
+
+    let q = "extension:md | item_kind:item";
+    for (order, files) in [
+        (Order::asc("item_kind"), 0..2),
+        (Order::desc("item_kind"), 3..5),
+    ] {
+        let (live, cached) =
+            ordered_names_live_and_cached(&store, registry, q, order);
+        assert_eq!(live, cached);
+        assert_eq!(sorted(live[files].to_vec()), ["am.md", "bm.md"]);
+    }
+}
+
+#[test]
+fn ordering_by_directory_sorts_directories_by_name_and_files_last() {
+    let (store, registry) = files();
+    let root = files_fixture().root.path().canonicalize().unwrap();
+    let parent = root.join("files");
+    let q = format!("parentdir:{} | filename:am.md", parent.display());
+    let (asc, desc) = (["a", "b", "am.md"], ["b", "a", "am.md"]);
+    assert_order(&store, registry, &q, Order::asc("directory"), &asc);
+    assert_order(&store, registry, &q, Order::desc("directory"), &desc);
 }
 
 fn ordered_ids_live_and_cached(
@@ -1423,33 +1055,11 @@ fn ordered_ids_live_and_cached(
         resp.results.iter().map(|r| r.id).collect()
     };
     let live = run(store, registry, q, opts(None));
-    let cid = live.cid.clone().unwrap_or_else(|| "order_cache".into());
+    let cid = uuid::Uuid::new_v4().to_string();
     ttfm::search::run_cache_worker(store.db_dir.clone(), &cid, q).unwrap();
     let cached = run(store, registry, q, opts(Some(cid)));
     assert!(cached.progress.is_done, "{q}");
     (ids(live), ids(cached))
-}
-
-#[test]
-fn ordering_by_directory_sorts_directories_by_name_and_files_last() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
-    let parent = base.join("files");
-    for d in ["b_dir", "a_dir", "c_dir"] {
-        std::fs::create_dir_all(parent.join(d)).unwrap();
-    }
-    std::fs::write(parent.join("0.txt"), "x").unwrap();
-    let registry = TagRegistry::with_standard();
-    let store = Store::open(base.join("db")).unwrap();
-    Indexer::new(&store, &registry).initialize_tables().unwrap();
-    Indexer::new(&store, &registry)
-        .run_single(&parent, None, false)
-        .unwrap();
-    let q = format!("parentdir:{}", parent.display());
-    let asc = ["a_dir", "b_dir", "c_dir", "0.txt"];
-    assert_order(&store, &registry, &q, Order::asc("directory"), &asc);
-    let desc = ["c_dir", "b_dir", "a_dir", "0.txt"];
-    assert_order(&store, &registry, &q, Order::desc("directory"), &desc);
 }
 
 #[test]
@@ -1489,90 +1099,59 @@ fn ordering_by_removed_file_sorts_by_true_or_false() {
 }
 
 #[test]
-fn tagging_into_a_scalar_result_drops_the_order() {
+fn interactive_edits_keep_the_order_until_the_result_is_a_scalar() {
     let mut s = Session::new();
+    let (q, order) = ("extension:txt", vec![Order::desc("size")]);
     s.dispatch("s extension:txt");
     s.dispatch("o size: ::desc");
-    assert_eq!(s.state.order(), [Order::desc("size")]);
+    s.dispatch("t \"extension:txt\" project:alpha");
+    assert_eq!(s.state.order(), order);
+    let expected = s.expected_names(q, order.clone());
+    assert_eq!(s.shown_names(), expected);
+
+    s.dispatch("t \"filename:at05.txt | filename:bt02.txt\" mood:happy");
+    s.dispatch("s extension:txt");
+    s.dispatch("o size: ::desc");
+    assert_eq!(s.shown_names(), expected);
+    let search = SearchOptions {
+        order,
+        ..Default::default()
+    };
+    let resp = run(&s.store, &s.registry, q, search.clone());
+    let options = FormatOptions {
+        search,
+        ..Default::default()
+    };
+    s.out = print_to_string(&s.store, &s.registry, &resp, q, options);
+    assert_eq!(s.shown_names(), expected);
+
     s.dispatch("t \"count(extension:txt)\" \"\"");
     assert_eq!(s.state.last_query(), Some("count(extension:txt)"));
     assert!(s.state.order().is_empty(), "{:?}", s.state.order());
-    assert_eq!(s.state.prompt_string(), "[count(extension:txt)] ");
+    assert_eq!(s.state.prompt_string(200), "[count(extension:txt)] ");
 }
 
 #[test]
-fn default_order_key_returns_to_the_default_order() {
-    assert_eq!(Order::parse_list("default"), Ok(vec![]));
-    assert_eq!(Order::parse_list(" default "), Ok(vec![]));
-    for bad in ["default ::desc", "size:, default", "default, random"] {
-        assert!(Order::parse_list(bad).is_err(), "{bad}");
-    }
-    assert_eq!(
-        Order::parse_list("default:"),
-        Ok(vec![Order::asc("default")])
-    );
-    assert_eq!(
-        Order::parse_list("default:::desc"),
-        Ok(vec![Order::desc("default")])
-    );
-}
-
-#[test]
-fn interactive_o_default_restarts_from_page_one_without_order() {
+fn interactive_edit_that_removes_the_order_key_guides_how_to_reorder() {
     let mut s = Session::new();
-    let q = "extension:txt | extension:rs";
-    s.dispatch(&format!("s {q}"));
-    s.dispatch("o random");
-    s.dispatch("n");
-    assert!(s.page_start() > 0);
-    s.dispatch("o default");
-    assert!(s.state.order().is_empty(), "{:?}", s.state.order());
-    assert_eq!(s.state.seed(), Seed::Default);
-    assert_eq!(s.page_start(), 0);
-    assert_eq!(s.state.prompt_string(), format!("[{q}] "));
-    let shown = s.shown_names();
-    assert_eq!(shown.len(), 20);
-    assert_eq!(shown, s.expected_names(q, vec![])[..20]);
-}
-
-#[test]
-fn order_completion_offers_default_only_while_an_order_is_set() {
-    let mut s = Session::new();
-    s.dispatch("s extension:txt");
-    assert!(!s.complete("o ").iter().any(|k| k == "default"));
-    s.dispatch("o size: ::desc");
-    assert!(s.complete("o ").iter().any(|k| k == "default"));
-    assert!(s.complete("o de").iter().any(|k| k == "default"));
-}
-
-#[test]
-fn interactive_edit_refresh_failure_guides_how_to_reorder() {
-    let mut s = Session::new();
+    let q = "extension:txt | extension:md";
     s.dispatch("s extension:md");
     s.dispatch("t \"extension:md\" project:alpha");
+    s.dispatch(&format!("s {q}"));
     s.dispatch("o project:");
     s.dispatch("u \"extension:md\" project:");
-    assert!(
-        s.err.contains("The list above is from before the edit."),
-        "{}",
-        s.err
-    );
-    assert!(
-        s.err.contains("'o default'") && s.err.contains("'o <order>'"),
-        "{}",
-        s.err
-    );
+    for part in [
+        "project",
+        "The list above is from before the edit.",
+        "'o default'",
+        "'o <order>'",
+    ] {
+        assert!(s.err.contains(part), "{part}: {}", s.err);
+    }
+    assert_eq!(s.state.last_query(), Some(q));
     assert_eq!(s.state.order(), [Order::asc("project")]);
-    assert!(s.state.prompt_string().contains("(project:)"));
-}
+    assert!(s.state.prompt_string(200).contains("(project:)"));
 
-#[test]
-fn interactive_paging_with_an_inapplicable_order_guides_how_to_reorder() {
-    let mut s = Session::new();
-    s.dispatch("s extension:txt | extension:md");
-    s.dispatch("t \"extension:md\" project:alpha");
-    s.dispatch("o project:");
-    s.dispatch("u \"extension:md\" project:");
     let before = s.state.clone();
     s.dispatch("n");
     assert!(

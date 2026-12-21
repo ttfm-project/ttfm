@@ -58,9 +58,10 @@ define_cases! {
                 registry,
                 vec![ttfm::edit::write::WriteAction::Add {
                     item: ttfm::types::ItemId::Volatile(0),
+                    kind: ttfm::types::ItemKind::Type,
                     tags: vec![
                         ttfm::edit::write::TagOp::Append(ttfm::types::TypedTag::new(ttfm::types::SType::ItemKind, "type")),
-                        ttfm::edit::write::TagOp::Append(ttfm::types::TypedTag::new(ttfm::types::SType::Content, "extension")),
+                        ttfm::edit::write::TagOp::Append(ttfm::types::TypedTag::new(ttfm::types::SType::Definition, "extension")),
                         ttfm::edit::write::TagOp::Append(ttfm::types::TypedTag::new("status", "active")),
                     ],
                 }],

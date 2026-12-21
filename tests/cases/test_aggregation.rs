@@ -386,27 +386,38 @@ fn test_system_columns_aggregation() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn set_mtime(path: &std::path::Path, year: i32) -> anyhow::Result<()> {
+    let noon = chrono::NaiveDate::from_ymd_opt(year, 6, 1)
+        .and_then(|day| day.and_hms_opt(12, 0, 0))
+        .unwrap();
+    let mtime =
+        filetime::FileTime::from_unix_time(noon.and_utc().timestamp(), 0);
+    Ok(filetime::set_file_mtime(path, mtime)?)
+}
+
 /// max(mtime:) と日付文字列の比較
 #[test]
 fn test_max_mtime_date_comparison() -> anyhow::Result<()> {
     let dir = tempdir()?;
     let root = dir.path();
-    let db_dir = root.join(".ttfm/db");
+    let db = tempdir()?;
 
     std::fs::write(root.join("old.txt"), "old")?;
-    std::thread::sleep(std::time::Duration::from_secs(1));
     std::fs::write(root.join("new.txt"), "new")?;
 
     let registry = ttfm::tag::TagRegistry::with_standard();
-    let store = ttfm::db::Store::open(&db_dir)?;
+    let store = ttfm::db::Store::open(db.path())?;
     ttfm::indexing::Indexer::new(&store, &registry).initialize_tables()?;
+    for (path, year) in [("old.txt", 2023), ("new.txt", 2024), ("", 2024)] {
+        set_mtime(&root.join(path), year)?;
+    }
     ttfm::indexing::Indexer::new(&store, &registry)
         .run_single(root, None, false)?;
 
     let res2 = search::search_nowarn(
         &store,
         &registry,
-        "max(mtime:) < 2027-01-01",
+        "max(mtime:) < 2025-01-01",
         Default::default(),
     )?;
     assert_eq!(res2.results.len(), 1);
@@ -422,9 +433,10 @@ fn test_max_mtime_with_filter_date_comparison() -> anyhow::Result<()> {
     let root = dir.path();
     let db_dir = root.join(".ttfm/db");
 
-    std::fs::write(root.join("test.txt"), "content")?;
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    std::fs::write(root.join("test.rs"), "code")?;
+    for (name, year) in [("test.txt", 2023), ("test.rs", 2024)] {
+        std::fs::write(root.join(name), "content")?;
+        set_mtime(&root.join(name), year)?;
+    }
 
     let registry = ttfm::tag::TagRegistry::with_standard();
     let store = ttfm::db::Store::open(&db_dir)?;
@@ -435,7 +447,7 @@ fn test_max_mtime_with_filter_date_comparison() -> anyhow::Result<()> {
     let res = search::search_nowarn(
         &store,
         &registry,
-        "max(extension:txt & mtime:) < 2027-02-01",
+        "max(extension:txt & mtime:) < 2024-01-01",
         Default::default(),
     )?;
     assert_eq!(res.results.len(), 1);

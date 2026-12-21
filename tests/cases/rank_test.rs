@@ -166,13 +166,20 @@ fn test_rank_set_by_id_low_level() {
         .run_single(dir.path(), None, false)
         .unwrap();
 
-    let id = tagging::add_item(&store, &registry, "note", "test note").unwrap();
-    ttfm::rank::set_rank_by_id(&store, &registry, id, false, 500).unwrap();
+    let id = tagging::add_item(&store, &registry, "item", "test item").unwrap();
+    ttfm::rank::set_rank_by_id(
+        &store,
+        &registry,
+        id,
+        ttfm::types::ItemKind::Item,
+        500,
+    )
+    .unwrap();
 
     let results = search::search_nowarn(
         &store,
         &registry,
-        "item_kind:note",
+        "item_kind:item",
         Default::default(),
     )
     .unwrap();
@@ -247,13 +254,13 @@ fn test_definition_ref_rank_falls_back_to_registry_default() {
     // `filename` の type 定義行は index 時に registry のデフォルト rank を
     // ベタ書きされて eager 登録される。これを物理的に削除し、
     // 「未登録（Volatile）」な type 定義を再現する。
-    let path = store.path_for_target(ttfm::db::TargetTable::ItemReferences);
+    let path = store.path_for_target(ttfm::db::TargetTable::Definitions);
     let tmp = path.with_extension("parquet.tmp");
     store
         .conn
         .execute(
             &format!(
-                "COPY (SELECT * FROM read_parquet('{p}') WHERE NOT (item_kind = 'type' AND content = 'filename')) TO '{t}' (FORMAT PARQUET)",
+                "COPY (SELECT * FROM read_parquet('{p}') WHERE NOT (item_kind = 'type' AND definition = 'filename')) TO '{t}' (FORMAT PARQUET)",
                 p = path.to_string_lossy(),
                 t = tmp.to_string_lossy(),
             ),

@@ -45,6 +45,27 @@ impl CustomFunc {
             .into()
     }
 
+    pub fn list_distinct_non_null<E: Into<sea_query::SimpleExpr>>(
+        expr: E,
+    ) -> sea_query::SimpleExpr {
+        sea_query::Expr::cust_with_exprs(
+            "list(DISTINCT $1) FILTER (WHERE $1 IS NOT NULL)",
+            [expr.into()],
+        )
+    }
+
+    pub fn sum_distinct<E: Into<sea_query::SimpleExpr>>(
+        expr: E,
+    ) -> sea_query::SimpleExpr {
+        sea_query::Expr::cust_with_exprs("sum(DISTINCT $1)", [expr.into()])
+    }
+
+    pub fn unnest<E: Into<sea_query::SimpleExpr>>(
+        expr: E,
+    ) -> sea_query::SimpleExpr {
+        sea_query::Expr::cust_with_exprs("unnest($1)", [expr.into()])
+    }
+
     /// list(expr ORDER BY ...) を生成します。
     pub fn list_with_order<E, O>(
         expr: E,
@@ -339,7 +360,7 @@ impl CustomFunc {
     /// DuckDB `* REPLACE(value AS col)` を生成する。`*`（全列）を出しつつ
     /// 指定列 `col` だけ `value` に差し替える select 項。
     pub fn star_replace<E: Into<sea_query::SimpleExpr>>(
-        col: Col,
+        col: impl sea_query::Iden,
         value: E,
     ) -> sea_query::SimpleExpr {
         sea_query::Expr::cust_with_exprs(
@@ -437,6 +458,25 @@ impl CustomFunc {
             .collect::<Vec<_>>()
             .join(", ");
         sea_query::Expr::cust(format!("count(*) OVER (PARTITION BY {})", cols))
+    }
+
+    pub fn over_partition(
+        aggregate: sea_query::SimpleExpr,
+        partition_cols: &[sea_query::DynIden],
+    ) -> sea_query::SimpleExpr {
+        let cols = partition_cols
+            .iter()
+            .map(|c| {
+                let mut s = String::new();
+                c.unquoted(&mut s);
+                format!("\"{}\"", s)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        sea_query::Expr::cust_with_exprs(
+            &format!("$1 OVER (PARTITION BY {})", cols),
+            [aggregate],
+        )
     }
 
     /// row_number() OVER (PARTITION BY col1, col2, ... ORDER BY ...) を生成します。

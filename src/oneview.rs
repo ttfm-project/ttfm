@@ -87,8 +87,10 @@ fn carries_definitions(tbl: Tbl) -> bool {
 enum OneViewSource<'a> {
     /// タグテーブル (BaseTags, TagsByLocation, SystemTags, UserTags)
     Tag(&'a TagSource),
-    /// ItemReferences (非ファイルアイテム) の unpivot カラム
+    /// ItemReferences (素の Item) の unpivot カラム
     ItemRef(Col),
+    /// Definitions (type / tag 定義) の unpivot カラム
+    Def(Col),
     /// RemovedFiles の unpivot カラム (removed_file_* 型)。
     /// `ty` は投影する論理型 (removed_file_path 等)、`col` はその値を
     /// 保持する RemovedFiles 上の物理カラム (Path 等)。
@@ -119,6 +121,13 @@ fn spec_origin(source: &OneViewSource) -> sea_query::SimpleExpr {
             ),
         )
         .into(),
+        OneViewSource::Def(_) => sea_query::Expr::cust(
+            &crate::db::CustomFunc::item_id_origin_qualified(
+                Tbl::Definitions,
+                Col::ItemId,
+            ),
+        )
+        .into(),
         OneViewSource::Tag(_) | OneViewSource::Removed { .. } => {
             // base_tags (スキャン抽出タグ)・tags_by_location・
             // Removed (RemovedFiles) はいずれも File 由来。
@@ -133,6 +142,9 @@ fn spec_rank(source: &OneViewSource) -> sea_query::SimpleExpr {
     match source {
         OneViewSource::ItemRef(_) => {
             Expr::col((Tbl::ItemReferences, Col::Rank)).into()
+        }
+        OneViewSource::Def(_) => {
+            Expr::col((Tbl::Definitions, Col::Rank)).into()
         }
         OneViewSource::Tag(s) if carries_definitions(s.table) => {
             Expr::col((Tbl::ItemReferences, Col::Rank)).into()
@@ -165,7 +177,7 @@ fn spec_item_kind(source: &OneViewSource) -> sea_query::SimpleExpr {
                 .cast_as(BiticalType::String)
                 .into()
         }
-        OneViewSource::ItemRef(_) => {
+        OneViewSource::ItemRef(_) | OneViewSource::Def(_) => {
             Expr::col(Col::ItemKind).cast_as(BiticalType::String).into()
         }
     }
@@ -174,7 +186,7 @@ fn spec_item_kind(source: &OneViewSource) -> sea_query::SimpleExpr {
 fn spec_type(source: &OneViewSource) -> sea_query::SimpleExpr {
     let expr = match source {
         OneViewSource::Tag(s) => Expr::col((s.table, Col::Type)),
-        OneViewSource::ItemRef(col) => {
+        OneViewSource::ItemRef(col) | OneViewSource::Def(col) => {
             Expr::val(Into::<&'static str>::into(*col))
         }
         OneViewSource::Removed { ty, .. } => Expr::val(ty.as_str()),
@@ -187,7 +199,9 @@ fn spec_typed_tag(source: &OneViewSource) -> sea_query::SimpleExpr {
     let type_expr = spec_type(source);
     let val_expr: sea_query::SimpleExpr = match source {
         OneViewSource::Tag(s) => build_label_str_expr(s.table),
-        OneViewSource::ItemRef(col) => Expr::col(*col).into(),
+        OneViewSource::ItemRef(col) | OneViewSource::Def(col) => {
+            Expr::col(*col).into()
+        }
         OneViewSource::Removed { col, .. } => {
             Expr::col((Tbl::RemovedFiles, *col)).into()
         }
@@ -261,20 +275,23 @@ fn apply_label_columns(
     }
 }
 
-/// ItemReferences のカラムからクエリを生成
-fn build_item_ref_query(col: Col, items_path: &str) -> String {
+/// ItemReferences / Definitions のカラムからクエリを生成
+fn build_ref_col_query(
+    source: OneViewSource,
+    tbl: Tbl,
+    col: Col,
+    parquet_path: &str,
+) -> String {
     let label_col = BiticalType::String.to_column();
     let mut q = Query::select();
-    q.column((Tbl::ItemReferences, Col::ItemId))
-        .expr_as(Expr::col((Tbl::ItemReferences, col)), label_col);
+    q.column((tbl, Col::ItemId))
+        .expr_as(Expr::col((tbl, col)), label_col);
 
     // 【仕様の完全集約】全共通カラムをエンジンに委託
-    apply_oneview_schema(&mut q, OneViewSource::ItemRef(col));
+    apply_oneview_schema(&mut q, source);
 
-    q.from_subquery(
-        crate::util::parquet_query(items_path),
-        Tbl::ItemReferences,
-    );
+    q.from_subquery(crate::util::parquet_query(parquet_path), tbl);
+    q.and_where(Expr::col((tbl, col)).is_not_null());
 
     q.to_string(PostgresQueryBuilder)
 }
@@ -323,9 +340,25 @@ fn build_tag_query(
     q.from_subquery(crate::util::parquet_query(&path_fn(source.target)), tbl);
 
     if carries_definitions(tbl) {
+        let mut refs_union = Query::select();
+        refs_union
+            .columns([Col::ItemId, Col::Rank, Col::ItemKind])
+            .from_subquery(
+                crate::util::parquet_query(&path_fn(
+                    TargetTable::ItemReferences,
+                )),
+                Tbl::ItemReferences,
+            );
+        let mut defs = Query::select();
+        defs.columns([Col::ItemId, Col::Rank, Col::ItemKind])
+            .from_subquery(
+                crate::util::parquet_query(&path_fn(TargetTable::Definitions)),
+                Tbl::Definitions,
+            );
+        refs_union.union(sea_query::UnionType::All, defs.take());
         q.join_subquery(
             sea_query::JoinType::LeftJoin,
-            crate::util::parquet_query(&path_fn(TargetTable::ItemReferences)),
+            refs_union,
             Tbl::ItemReferences,
             Expr::col((tbl, Col::ItemId))
                 .eq(Expr::col((Tbl::ItemReferences, Col::ItemId))),
@@ -361,14 +394,30 @@ impl OneView {
             query_parts.push(build_tag_query(source, &path));
         }
 
-        // 5. ItemReferences (非ファイルアイテム) の unpivot
+        // 5. ItemReferences (素の Item) と Definitions (type/tag 定義) の unpivot
         let items_path = path(TargetTable::ItemReferences);
-
         for col in Col::item_references_columns() {
             if col == Col::ItemId || col == Col::Rank {
                 continue;
             }
-            query_parts.push(build_item_ref_query(col, &items_path));
+            query_parts.push(build_ref_col_query(
+                OneViewSource::ItemRef(col),
+                Tbl::ItemReferences,
+                col,
+                &items_path,
+            ));
+        }
+        let defs_path = path(TargetTable::Definitions);
+        for col in Col::definitions_columns() {
+            if col == Col::ItemId || col == Col::Rank {
+                continue;
+            }
+            query_parts.push(build_ref_col_query(
+                OneViewSource::Def(col),
+                Tbl::Definitions,
+                col,
+                &defs_path,
+            ));
         }
 
         // 6. RemovedFiles の unpivot (removed_file_* 型)
@@ -492,11 +541,11 @@ mod tests {
             .initialize_tables()
             .unwrap();
 
-        // Noteを作成してタグを付ける
+        // Itemを作成してタグを付ける
         let note_id = tagging::add_item(
             &store,
             &registry,
-            "note",
+            "item",
             "Consistency Test Memo",
         )
         .unwrap();

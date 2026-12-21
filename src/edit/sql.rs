@@ -8,29 +8,40 @@ use sea_query::{
     UpdateStatement, Value,
 };
 
-pub(crate) fn column_case_update(
+pub(crate) fn file_ref_rebind_update(
     tmp: Tbl,
-    col: Col,
-    bitical_type: BiticalType,
-    updates: &[(i64, Bitical)],
+    updates: &[(i64, Bitical, Option<i64>)],
 ) -> UpdateStatement {
-    let case: SimpleExpr = updates
+    let fid_case: SimpleExpr = updates
         .iter()
-        .fold(CaseStatement::new(), |acc, (id, v)| {
+        .fold(CaseStatement::new(), |acc, (id, fid, _)| {
             acc.case(
                 Expr::col(Col::ItemId).eq(*id),
-                v.to_simple_expr().cast_as(bitical_type),
+                fid.to_simple_expr().cast_as(BiticalType::Uuid),
             )
         })
-        .finally(Expr::col(col))
+        .finally(Expr::col(Col::FileId))
+        .into();
+
+    let btime_case: SimpleExpr = updates
+        .iter()
+        .fold(CaseStatement::new(), |acc, (id, _, bt)| {
+            let val = match bt {
+                Some(ns) => Expr::val(*ns).cast_as(BiticalType::Integer),
+                None => crate::util::null_as(BiticalType::Integer),
+            };
+            acc.case(Expr::col(Col::ItemId).eq(*id), val)
+        })
+        .finally(Expr::col(Col::Btime))
         .into();
 
     Query::update()
         .table(tmp)
-        .value(col, case)
+        .value(Col::FileId, fid_case)
+        .value(Col::Btime, btime_case)
         .and_where(
             Expr::col(Col::ItemId)
-                .is_in(updates.iter().map(|(id, _)| Value::from(*id))),
+                .is_in(updates.iter().map(|(id, _, _)| Value::from(*id))),
         )
         .to_owned()
 }
@@ -83,16 +94,39 @@ pub(crate) fn update_table_ranks(
 
 pub(crate) fn item_references_write(
     path: &str,
-    inserts: Vec<(i64, Option<i64>, Option<String>, String, String)>,
+    inserts: Vec<(i64, Option<i64>, String)>,
     cascade_ids: &[i64],
 ) -> SelectStatement {
     let mut q = Query::select();
     q.column(Col::ItemId)
         .column(Col::Rank)
-        .column(Col::Name)
-        .column(Col::ItemKind)
-        .column(Col::Content);
+        .column(Col::ItemKind);
     q.from_subquery(parquet_query(path), Tbl::ItemReferences);
+    if !cascade_ids.is_empty() {
+        q.and_where(Expr::col(Col::ItemId).is_not_in(cascade_ids.to_vec()));
+    }
+    if !inserts.is_empty() {
+        let values = Query::select()
+            .column(sea_query::Asterisk)
+            .from_values(inserts, crate::db::Pronoun::Sub)
+            .to_owned();
+        q.union(UnionType::All, values);
+    }
+    q.order_by(Col::ItemId, Order::Asc);
+    q
+}
+
+pub(crate) fn definitions_write(
+    path: &str,
+    inserts: Vec<(i64, Option<i64>, String, String)>,
+    cascade_ids: &[i64],
+) -> SelectStatement {
+    let mut q = Query::select();
+    q.column(Col::ItemId)
+        .column(Col::Rank)
+        .column(Col::ItemKind)
+        .column(Col::Definition);
+    q.from_subquery(parquet_query(path), Tbl::Definitions);
     if !cascade_ids.is_empty() {
         q.and_where(Expr::col(Col::ItemId).is_not_in(cascade_ids.to_vec()));
     }
@@ -226,9 +260,7 @@ mod tests {
                 "COPY (SELECT \
                     1::BIGINT AS item_id, \
                     1::BIGINT AS rank, \
-                    'x'::VARCHAR AS name, \
-                    'x'::VARCHAR AS item_kind, \
-                    'x'::VARCHAR AS content \
+                    'x'::VARCHAR AS item_kind \
                  WHERE FALSE) TO '{}' (FORMAT 'parquet')",
                 path.to_string_lossy()
             ),
@@ -246,9 +278,9 @@ mod tests {
         make_empty_item_references(&conn, &path);
 
         let inserts = vec![
-            (1i64, None, None, "note".to_string(), "a".to_string()),
-            (2i64, None, None, "note".to_string(), "b".to_string()),
-            (3i64, None, None, "note".to_string(), "c".to_string()),
+            (1i64, None, "item".to_string()),
+            (2i64, None, "item".to_string()),
+            (3i64, None, "item".to_string()),
         ];
         let q = item_references_write(&path.to_string_lossy(), inserts, &[]);
         save_parquet(&conn, &q, &path, None).unwrap();
@@ -272,14 +304,8 @@ mod tests {
     #[test]
     fn item_ref_union_all_branch_count_does_not_scale_with_insert_count() {
         fn union_all_count(n: usize) -> usize {
-            let inserts: Vec<(
-                i64,
-                Option<i64>,
-                Option<String>,
-                String,
-                String,
-            )> = (0..n as i64)
-                .map(|i| (i, None, None, "note".to_string(), format!("v{i}")))
+            let inserts: Vec<(i64, Option<i64>, String)> = (0..n as i64)
+                .map(|i| (i, None, "item".to_string()))
                 .collect();
             let q = item_references_write("dummy_path.parquet", inserts, &[]);
             let sql = q.to_string(sea_query::PostgresQueryBuilder);
@@ -405,23 +431,21 @@ mod tests {
     }
 
     #[test]
-    fn test_column_case_update_sql() {
-        let updates = vec![
-            (1i64, Bitical::String("/new/path1".into())),
-            (2i64, Bitical::String("/new/path2".into())),
-        ];
-        let stmt = column_case_update(
+    fn test_file_ref_rebind_update_sql_handles_some_and_none_btime() {
+        let u1 = uuid::Uuid::from_u64_pair(1, 2);
+        let u2 = uuid::Uuid::from_u64_pair(3, 4);
+        let stmt = file_ref_rebind_update(
             Tbl::Target,
-            Col::Path,
-            BiticalType::String,
-            &updates,
+            &[
+                (10, Bitical::Uuid(u1), Some(999)),
+                (20, Bitical::Uuid(u2), None),
+            ],
         );
         let sql = stmt.to_string(sea_query::PostgresQueryBuilder);
         assert!(sql.contains("UPDATE \"target\""));
-        assert!(sql.contains("\"path\" = (CASE"));
-        assert!(sql.contains("\"item_id\" = 1"));
-        assert!(sql.contains("'/new/path1'"));
-        assert!(sql.contains("\"item_id\" = 2"));
-        assert!(sql.contains("'/new/path2'"));
+        assert!(sql.contains("\"file_id\" = (CASE"));
+        assert!(sql.contains("\"btime\" = (CASE"));
+        assert!(sql.contains("999"));
+        assert!(sql.contains("NULL"));
     }
 }

@@ -19,6 +19,7 @@ pub mod ast;
 pub mod error;
 pub mod fetcher;
 pub mod format;
+pub(crate) mod itemfile_fetch;
 pub mod lens_builder;
 pub mod lens_optimizer;
 pub mod lens_reader;

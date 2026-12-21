@@ -9,6 +9,7 @@ TTFMのデータベースは以下の様式で定義される。
 - `item_id`: Item ID (PRIMARY KEY)
 - `rank`: 優先度 (DEFAULT 0)
 - `file_id`: OSレベルの識別子 device_id + (Inode number / File Index)
+- `btime`: 作成時刻（ナノ秒精度、取得不可環境では NULL）
 - `size`: ファイルサイズ
 - `mtime`: 最終更新日時
 - `hash`: コンテンツハッシュ (オプション)
@@ -21,14 +22,14 @@ TTFMのデータベースは以下の様式で定義される。
 - `filename`: ファイル名
 - `parentdir`: 親ディレクトリパス（検索最適化用）
 - `extension`: 拡張子
-- `scan_hash`: Path・Mtime・Size のhash
+- `scan_hash`: Path・Mtime・Size・file_id・btime のhash
 - `basename_scan_hash`: filename・Mtime・Size・Inodeのhash
 
 ### 1.3 `base_tags` テーブル (ファイル属性・自動抽出タグ)
 - **ファイルパス**: `.ttfm/db/base_tags.parquet`
-- 物理ファイル属性 (`size`, `mtime`, `is_dir`, `file_id`, `itemfile`、および Itemfile の自動解決 `name`) を事前縦持ち展開。
+- 物理ファイル属性 (`size`, `mtime`, `is_dir`, `file_id`, `itemfile`, `itemfile_type`、および Itemfile の自動解決 `name`) を事前縦持ち展開。
 - `item_id`: `file_references.item_id` への外部キー
-- `type`: タグの種類（例: `size`, `mtime`, `is_dir`, `file_id`, `itemfile` 等）
+- `type`: タグの種類（例: `size`, `mtime`, `is_dir`, `file_id`, `itemfile`, `itemfile_type` 等）
 - `label_str`, `label_int`, `label_double`, `label_bool`: タグの値（型ごとに物理カラムを持ち、適切な型で格納される）
 - `rank`: 属性・タグの優先度
 - ※ 内容やファイル実体に依存する属性・タグ。ファイル移動のみ（内容不変）の場合は再抽出をスキップする。
@@ -46,7 +47,8 @@ TTFMのデータベースは以下の様式で定義される。
 - `item_id`:  Item ID (PRIMARY KEY)
 - `rank`: 削除時点のrank
 - `file_id`: 削除時点のfile_id
-- `scan_hash`, `basename_scan_hash`: 復帰判定に用いる識別子
+- `btime`: 削除時点の`btime`(ファイル作成時刻)
+- `scan_hash`, `basename_scan_hash`: 削除時点のscan_hash
 - `path`, `size`, `mtime`, `is_dir`: 削除時点のメタデータ
 - `removed_at`: 削除を検知した日時 (epoch)
 
@@ -69,24 +71,29 @@ TTFMのデータベースは以下の様式で定義される。
 - 保存時のソート: `rank DESC, label ASC, item_id ASC`
 
 ## 2. Item Store (Definition Registry)
-タグの型(Type)や値(Label)の定義自体を管理するID台帳。
+`item` およびタグの型(Type)・値(Label)の定義を管理する。
 システム定義とユーザー定義の両方が混在するが、IDによって管理される。
 
 ### 2.1 `item_references` テーブル
 - **ファイルパス**: `.ttfm/db/item_references.parquet`
 - `item_id`: ユニークID (PRIMARY KEY)
 - `rank`: 優先度 (DEFAULT 0)
-- `name`: アイテムの名称
-- `item_kind`: アイテムの種類 (`type`, `tag`, `note` のいずれか。`label` は登録対象外＝Volatile)
-- `content`: 識別名（Type名等）または Note の本文
+- `item_kind`: アイテムの種類 (`item` のみ)
 
+### 2.2 `definitions` テーブル
+  - **ファイルパス**: `.ttfm/db/definitions.parquet`
+  - `item_id`: ユニークID (PRIMARY KEY)
+  - `rank`: 優先度 (DEFAULT 0)
+  - `item_kind`: アイテムの種類 (`type`, `tag` のいずれか。`label` は登録対象外＝Volatile)
+  - `definition`: 識別名（`Type`または `Type:Label`）
+   
 ## 3. Tag Store (Relations)
 Item（FileおよびDefinition）に対するタグ付けを管理する。
 データの由来（Origin）によってテーブルを分離することで、ユーザーデータを保護しつつ効率的な更新を実現する。
 
 ### 3.1 `system_tags` テーブル (System Tags)
 - **ファイルパス**: `.ttfm/db/system_tags.parquet`
-- `item_id`: `item_references.item_id` への外部キー
+- `item_id`: `definitions.item_id` への外部キー
 - `type`: タグの種類
 - `label_str`, `label_int`, `label_double`, `label_bool`: タグの値
 - ※ 定義アイテムの index 時登録の廃止（ITEM.md §8）に伴い、現在このテーブルへの書き手は存在しない
@@ -94,7 +101,7 @@ Item（FileおよびDefinition）に対するタグ付けを管理する。
 
 ### 3.2 `user_tags` テーブル (User Tags)
 - **ファイルパス**: `.ttfm/db/user_tags.parquet`
-- `item_id`: 対象のID (`file_references` または `item_references` のいずれか)
+- `item_id`: 対象のID (`file_references` / `item_references` / `definitions` のいずれか)
 - `type`: タグの種類
 - `label_str`, `label_int`, `label_double`, `label_bool`: タグの値
 - `tagged_at`: その行 (item×tag の関連) が付与された日時 (epoch)。oneview に現れ、行粒度で
@@ -105,7 +112,7 @@ Item（FileおよびDefinition）に対するタグ付けを管理する。
 ## 4. Unified View (`oneview`)
 全てのタグ情報を一元的に扱うための論理ビュー。検索クエリはこのビューに対して実行される。
 - `item_id`: 対象のID
-- `item_kind`: アイテムの種類 (`file`, `note`, `type`, `tag` 等。`label` は Volatile のみ)
+- `item_kind`: アイテムの種類 (`file`, `item`, `type`, `tag` 等。`label` は Volatile のみ)
 - `rank`: 対象の優先度（ソート用）
 - `origin`: タグの由来(**Origin**)
 - `type`: タグの種類
@@ -118,7 +125,7 @@ Item（FileおよびDefinition）に対するタグ付けを管理する。
 ### 4.1 Origin & Name Resolution
 - **Origin**:
   - `file_references/locations/base_tags/tags_by_location/removed_files` 由来の行は`file`(indexingでのplugin関与タグも含む)、 
-  - `item_references` 由来の行はItemIDで判定(現状は`builtin/plugin/user`)
+  - `item_references`  / `definitions` 由来の行はItemIDで判定(現状は`builtin/plugin/user`)
   - `system_tags` 由来の行は `builtin`
   - `user_tags` 由来の行は `user`
 - **Name**: ユーザー定義（`user_tags` 内の `type:name`）を優先し、存在しなければ通常ファイルは `locations.filename`、Itemfile は `base_tags` 内の `type:name`（収容時の `<filename>`）を採用する。
@@ -129,19 +136,20 @@ Item（FileおよびDefinition）に対するタグ付けを管理する。
 `OneView::recreate`（§4）で oneview を作り直す。read（検索）と write（編集）は同じ
 StorageMapping を共有し、read 方向は oneview への射影、write 方向は基底テーブルへの解決として使う。
 
-StorageMapping は3種:
+StorageMapping は4種:
 
 | マッピング | read（`oneview` 上の表現） | write（書き込み先の基底テーブル） |
 |---|---|---|
-| **Fixed(col)** | 専用カラム（`item_kind` / `content` 等） | 対象 item の物理テーブルの当該カラムを更新（`item_references` の `item_kind` / `content` は `item_references`） |
+| **Fixed(col)** | 専用カラム（`item_kind` / `definition` 等） | 対象 item の物理テーブルの当該カラムを更新（`item_references` の `item_kind`、`definitions` の `item_kind` / `definition`） |
 | **Basic{column, tag_type}** | 汎用ラベルカラム（`label_str` / `label_int` / `label_double` / `label_bool`）＋ `type` | `user_tags` に行を追加/削除（`type` = tag_type、値を型に応じた `label_*` カラムへ） |
 | **Composite** | 他タグへ展開される論理タグ（`directory:` 等）。定義アイテムについては、indexing時に展開先ソースと `implies()` から導出したラベルをtags tableに実体化する | 直接の格納先を持たず、展開先の各タグの write へ委ねる |
+| **Itemfile** | 外部 `Itemfile` 実体（`itemdata` 等）。クエリで明示されたときに対象 `Itemfile` をオンデマンド読込 | `fs_operate` の `Itemfile` 書き込み経路へ委ねる |
 
 - **書き込み先テーブルは origin で決まる**: ユーザー編集は常に `user_tags`（または Fixed の専用カラム）。
   `base_tags` / `tags_by_location` / `system_tags` は `ttfm index` 専管で、編集の write 対象外。
 - **値の型解決**（どの `label_*` カラムを使うか）は read と同じロジックを共有する。
 - **`rank` はカラムと `user_tags` の両方に載る**: ユーザーが指定した rank は `user_tags` の
-  `rank` タグとして保存し、`file_references` / `item_references` の `rank` カラムは
+  `rank` タグとして保存し、`file_references` / `item_references`  / `definitions`の `rank` カラムは
   rankタグから導出したソート用の値として保持する。カラムの値は system 既定とユーザー指定分の
   合算であり、編集時は変更前の値との差分をカラムと `user_tags` の双方へ加算する。
   index時 は行を system 既定で作り直したうえで `user_tags` の値を加算するため、
@@ -153,7 +161,7 @@ StorageMapping は3種:
     - label_int ASC
     - label_str ASC
     - item_id ASC
-- `item_references` は保存時に `item_id ASC` でソートする
+- `item_references`  / `definitions`は保存時に `item_id ASC` でソートする
     - item idは区画毎の連続値になっているため、特定の区画にアクセスする際zone mapによる最適化が期待できる
     - 書き出し経路: `tagging::add_item` / edit の write エンジン / `rank::batch_update_rank`
 - `tags` パーティション内は `rank DESC, label ASC, item_id ASC` でソートする

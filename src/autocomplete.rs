@@ -25,6 +25,7 @@ use sea_query::{PostgresQueryBuilder, Query};
 pub enum TtqlRole {
     Search,
     Edit { is_untag: bool },
+    TypeQuery,
 }
 
 pub fn is_inside_quotes(sub: &str) -> bool {
@@ -216,6 +217,7 @@ pub enum CompletionContext {
         prefix: String,
         span: (usize, usize),
     },
+    TypeQuery(Box<CompletionContext>),
     None,
 }
 
@@ -236,6 +238,8 @@ fn detect_command_and_arg_start(raw_line: &str) -> Option<(&str, usize)> {
         ("u ", "u"),
         ("replace ", "r"),
         ("r ", "r"),
+        ("decal ", "d"),
+        ("d ", "d"),
         ("index ", "i"),
         ("i ", "i"),
         ("o ", "o"),
@@ -247,6 +251,55 @@ fn detect_command_and_arg_start(raw_line: &str) -> Option<(&str, usize)> {
         }
     }
     None
+}
+
+fn quoted_arg_starts(sub: &str, arg_start: usize) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut i = arg_start;
+    while starts.len() < 2 {
+        i += sub[i..].len() - sub[i..].trim_start().len();
+        starts.push(i);
+        if !sub[i..].starts_with('"') {
+            return starts;
+        }
+        let mut in_escape = false;
+        let mut close = None;
+        for (j, c) in sub[i + 1..].char_indices() {
+            if in_escape {
+                in_escape = false;
+            } else if c == '\\' {
+                in_escape = true;
+            } else if c == '"' {
+                let after = &sub[i + 1 + j + 1..];
+                if after.starts_with(char::is_whitespace) {
+                    close = Some(i + 1 + j + 1);
+                    break;
+                }
+            }
+        }
+        match close {
+            Some(end) => i = end,
+            None => return starts,
+        }
+    }
+    i += sub[i..].len() - sub[i..].trim_start().len();
+    starts.push(i);
+    starts
+}
+
+fn parse_decal_context(
+    sub: &str,
+    arg_start: usize,
+    pos: usize,
+) -> CompletionContext {
+    let starts = quoted_arg_starts(sub, arg_start);
+    let start = *starts.last().unwrap();
+    let text = sub[start..].strip_prefix('"').unwrap_or(&sub[start..]);
+    let ctx = parse_query_context(text, pos);
+    match starts.len() {
+        2 => CompletionContext::TypeQuery(Box::new(ctx)),
+        _ => ctx,
+    }
 }
 
 fn parse_index_context(
@@ -562,6 +615,9 @@ pub fn parse_completion_context(
     }
 
     let sub = &raw_line[..pos];
+    if cmd == "d" {
+        return parse_decal_context(sub, arg_start, pos);
+    }
     if matches!(cmd, "t" | "u" | "r") {
         if let Some(ctx) = parse_edit_context(sub, arg_start, pos, cmd == "u") {
             return ctx;
@@ -585,6 +641,9 @@ pub fn parse_ttql_context(ttql: &str, role: TtqlRole) -> CompletionContext {
         TtqlRole::Edit { is_untag } => {
             parse_edit_args_context(ttql, 0, ttql.len(), is_untag)
         }
+        TtqlRole::TypeQuery => CompletionContext::TypeQuery(Box::new(
+            parse_query_context(ttql, ttql.len()),
+        )),
     }
 }
 
@@ -636,13 +695,18 @@ pub fn order_candidates(
     }
     let (words, span) = match ctx {
         CompletionContext::OrderKey { prefix, span } => {
-            let types = match shape.and_then(|s| s.label_order_types.as_ref()) {
+            let types: Vec<String> = match shape
+                .and_then(|s| s.label_order_types.as_ref())
+            {
                 Some(types) => types.iter().map(ToString::to_string).collect(),
                 None => fetch_type_names(
                     store,
                     reg,
                     prefix.strip_suffix(':').unwrap_or(prefix),
-                ),
+                )
+                .into_iter()
+                .filter(|t| t != "itemdata")
+                .collect(),
             };
             let words: Vec<String> = ordered
                 .then_some("default")
@@ -1338,10 +1402,13 @@ fn candidates_for_context(
                 {
                     return vec![];
                 }
-                let tags = fetch_tag_candidates_with_mode(
+                let tags: Vec<String> = fetch_tag_candidates_with_mode(
                     store, registry, &tag_type, &prefix, mode, offset, limit,
                 )
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| tag_type != "itemfile_type" || t != "binary")
+                .collect();
                 let kind = if registry
                     .get(&tag_type)
                     .map(|f| !f.format_suggestions().is_empty())
@@ -1388,6 +1455,16 @@ fn candidates_for_context(
                 .take(limit)
                 .collect()
         }
+        CompletionContext::TypeQuery(inner) => candidates_for_context(
+            store, registry, *inner, in_quotes, mode, offset, limit,
+        )
+        .into_iter()
+        .filter(|c| match c.kind {
+            CandidateKind::Operator => matches!(c.raw.trim(), "|" | "-"),
+            CandidateKind::Function => false,
+            _ => true,
+        })
+        .collect(),
         CompletionContext::None => vec![],
     };
     unify_candidate_quotes(&mut list, in_quotes, mode);
@@ -1903,8 +1980,8 @@ mod candidate_tests {
     #[test]
     fn test_fetch_tag_candidates_includes_unused_registered_label() {
         let (_dir, store, reg) = setup_test_store_with_files(&["main.rs"]);
-        let ir = store.path_for_target(crate::db::TargetTable::ItemReferences);
-        let path = ir.display().to_string().replace('\'', "''");
+        let def_p = store.path_for_target(crate::db::TargetTable::Definitions);
+        let path = def_p.display().to_string().replace('\'', "''");
         store
             .conn
             .execute(
@@ -1912,8 +1989,7 @@ mod candidate_tests {
                     "COPY (SELECT * FROM read_parquet('{path}') \
                      UNION ALL \
                      SELECT 99::BIGINT AS item_id, 7::BIGINT AS rank, \
-                     'project:orphan' AS name, 'tag' AS item_kind, \
-                     'project:orphan' AS content) \
+                     'tag' AS item_kind, 'project:orphan' AS definition) \
                      TO '{path}' (FORMAT PARQUET)"
                 ),
                 [],
@@ -2156,6 +2232,45 @@ mod candidate_tests {
             fetch_tag_candidates(&store, &reg, "parentdir", "alpha", 0, 10)
                 .unwrap();
         assert!(!pd.iter().any(|p| p.contains("alpha")));
+    }
+
+    #[test]
+    fn decal_arguments_have_their_own_contexts() {
+        let ctx = |line: &str| parse_completion_context(line, line.len());
+        assert_eq!(ctx("d \"ext"), parse_query_context("ext", 6));
+        assert!(matches!(
+            ctx("d \"a:b\" \"pro"),
+            CompletionContext::TypeQuery(_)
+        ));
+        assert_eq!(ctx("d \"a:b\" \"*:\" ext"), parse_query_context("ext", 16));
+    }
+
+    #[test]
+    fn type_query_offers_only_its_own_operators() {
+        let (_dir, store, reg) = setup_test_store_with_files(&["a.rs"]);
+        let raws = |ttql: &str| -> Vec<String> {
+            resolve_ttql_candidates(
+                &store,
+                &reg,
+                ttql,
+                TtqlRole::TypeQuery,
+                0,
+                100,
+            )
+            .into_iter()
+            .map(|c| c.raw)
+            .collect()
+        };
+        let ops = raws("project: ");
+        assert_eq!(
+            ops.iter().map(|r| r.trim()).collect::<Vec<_>>(),
+            ["|", "-"]
+        );
+        let types = raws("de");
+        assert!(
+            types.iter().any(|r| r.starts_with("definition"))
+                && !types.iter().any(|r| r.starts_with("count"))
+        );
     }
 
     #[test]
@@ -2511,5 +2626,40 @@ mod suffix_tests {
         } else {
             panic!("expected TypedTag, got {node:?}");
         }
+    }
+
+    #[test]
+    fn test_order_and_itemfile_type_edit_filter_unsupported_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let reg = TagRegistry::with_standard();
+        crate::indexing::Indexer::new(&store, &reg)
+            .initialize_tables()
+            .unwrap();
+
+        let order_cands = order_candidates(
+            &store,
+            &reg,
+            &CompletionContext::OrderKey {
+                prefix: "item".to_string(),
+                span: (0, 4),
+            },
+            None,
+            false,
+        );
+        assert!(
+            order_cands.iter().all(|c| c.raw != "itemdata:"),
+            "itemdata: must not appear in order candidates: {order_cands:?}"
+        );
+
+        let line = r#"t "name:a" itemfile_type:"#;
+        let edit_cands =
+            fetch_candidates(&store, &reg, line, line.len(), 0, 20);
+        assert!(
+            edit_cands.iter().any(|c| c.raw.trim() == "text")
+                && edit_cands.iter().any(|c| c.raw.trim() == "gztext")
+                && edit_cands.iter().all(|c| c.raw.trim() != "binary"),
+            "unexpected itemfile_type edit candidates: {edit_cands:?}"
+        );
     }
 }

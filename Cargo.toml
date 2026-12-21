@@ -1,6 +1,6 @@
 [package]
 name = "ttfm"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "GPL-3.0-only"
 
@@ -37,6 +37,7 @@ fs4 = "1.1"
 filetime = "0.2.27"
 reedline = { version = "0.47.0", default-features = false }
 crossterm = "0.29"
+flate2 = "1.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -48,12 +49,9 @@ rstest = "0.25"
 libc = "0.2"
 
 # Optimize dependency build times and binary size
+# DuckDB と、wasm プラグインを変換する cranelift は -O0 だと桁違いに遅く、
+# テスト時間を支配するため、依存クレートだけ最適化する（初回のみ再コンパイルが走る）
 [profile.dev.package."*"]
+opt-level = 3
 debug = 0
 strip = "debuginfo"
-
-# DuckDB (C++ bundled build) は -O0 だとクエリ実行が公式バイナリ比で約10倍遅く、
-# テスト全体を支配するため、ここだけ最適化してビルドする（初回のみ再コンパイルが走る）
-[profile.dev.package.libduckdb-sys]
-opt-level = 3
-

@@ -49,30 +49,40 @@ pub fn wrap_text_slices<'a>(
     first_width: usize,
     sub_width: usize,
 ) -> impl Iterator<Item = &'a str> {
-    let mut remaining = text;
-    let mut width = first_width;
-
-    std::iter::from_fn(move || {
-        if remaining.is_empty() {
-            return None;
+    if text.is_empty() {
+        return Vec::new().into_iter();
+    }
+    let mut parts: Vec<&'a str> = Vec::new();
+    for (line_idx, line) in text.split('\n').enumerate() {
+        let mut rem = line;
+        let mut width = if line_idx == 0 {
+            first_width
+        } else {
+            sub_width
+        };
+        if rem.is_empty() {
+            parts.push("");
+            continue;
         }
-        let target_w = width.max(1);
-        let split_at = remaining
-            .char_indices()
-            .scan(0, |acc, (idx, ch)| {
-                *acc += console::measure_text_width(&ch.to_string());
-                Some((idx, *acc, ch.len_utf8()))
-            })
-            .take_while(|&(idx, w, _)| idx == 0 || w <= target_w)
-            .last()
-            .map(|(idx, _, len)| idx + len)
-            .unwrap_or(remaining.len());
-
-        let (chunk, rest) = remaining.split_at(split_at);
-        remaining = rest;
-        width = sub_width;
-        Some(chunk)
-    })
+        while !rem.is_empty() {
+            let target_w = width.max(1);
+            let split_at = rem
+                .char_indices()
+                .scan(0, |acc, (idx, ch)| {
+                    *acc += console::measure_text_width(&ch.to_string());
+                    Some((idx, *acc, ch.len_utf8()))
+                })
+                .take_while(|&(idx, w, _)| idx == 0 || w <= target_w)
+                .last()
+                .map(|(idx, _, len)| idx + len)
+                .unwrap_or(rem.len());
+            let (chunk, rest) = rem.split_at(split_at);
+            parts.push(chunk);
+            rem = rest;
+            width = sub_width;
+        }
+    }
+    parts.into_iter()
 }
 
 pub fn get_terminal_width() -> usize {
@@ -437,16 +447,22 @@ pub fn print_results_with_options(
                 "\x1b[1;32mMore results available.\x1b[0m Type 'n' for next page."
             )
             .unwrap_or(());
-        } else if let Some(cid) = &response.cid {
+        } else if response.has_more {
             writeln!(
                 writer,
-                "\x1b[1;32mMore results available.\x1b[0m To see next page, run:"
+                "\x1b[1;32mMore results available.\x1b[0m \
+                 To see next page, run:"
             )
             .unwrap_or(());
             writeln!(
                 writer,
                 "  {}",
-                next_page_command(query, cid, response, &options)
+                next_page_command(
+                    query,
+                    response.cid.as_deref(),
+                    response,
+                    &options
+                )
             )
             .unwrap_or(());
         }
@@ -468,7 +484,7 @@ fn shell_quote(s: &str) -> String {
 
 fn next_page_command(
     query: &str,
-    cid: &str,
+    cid: Option<&str>,
     response: &SearchResponse,
     options: &FormatOptions,
 ) -> String {
@@ -493,7 +509,9 @@ fn next_page_command(
     {
         cmd.push_str(&format!(" --seed {seed}"));
     }
-    cmd.push_str(&format!(" --cid {cid}"));
+    if let Some(cid) = cid {
+        cmd.push_str(&format!(" --cid {cid}"));
+    }
     cmd
 }
 
@@ -511,13 +529,23 @@ pub fn print_compact_projections(
     };
 
     for label_item in &response.results {
+        let member_entries = label_item
+            .tags
+            .entries
+            .iter()
+            .filter(|e| e.typed_tag.tag_type().as_str() != "nvalue");
         let total_count = label_item
             .item_count
             .as_ref()
             .and_then(|l| l.as_str().parse::<usize>().ok())
-            .unwrap_or(label_item.tags.entries.len());
+            .unwrap_or_else(|| member_entries.clone().count());
 
-        let repr_display = label_item.representative.display(registry);
+        let raw_repr = label_item.representative.display(registry);
+        let repr_display = if raw_repr.contains(['\n', '\r']) {
+            crate::itemdata::escape_short_value(&raw_repr)
+        } else {
+            raw_repr
+        };
         let count_str = format!(" ({} items)", total_count);
         let full_header = format!(":{}", repr_display);
 
@@ -554,9 +582,7 @@ pub fn print_compact_projections(
 
         let mut all_items_str = String::new();
         let max_items = if options.wide { usize::MAX } else { 200 };
-        for (i, tag_entry) in
-            label_item.tags.entries.iter().take(max_items).enumerate()
-        {
+        for (i, tag_entry) in member_entries.take(max_items).enumerate() {
             if i > 0 {
                 all_items_str.push_str(", ");
             }
@@ -584,13 +610,45 @@ pub fn print_compact_projections(
         }
     }
 
-    writeln!(
-        writer,
-        "Total: {} unique labels matched the projection.{}",
-        response.results.len(),
-        seed_suffix(response)
-    )
-    .unwrap_or(());
+    if options.is_interactive {
+        let count_str = if let Some(total) = response.total_count {
+            format!("{total}")
+        } else {
+            let base_count =
+                options.current_offset.unwrap_or(response.results.len());
+            if response.has_more {
+                format!("{base_count}+")
+            } else {
+                format!("{base_count}")
+            }
+        };
+        writeln!(
+            writer,
+            "{count_str} unique labels matched the projection.{}",
+            seed_suffix(response)
+        )
+        .unwrap_or(());
+    } else if response.has_more
+        || options
+            .current_offset
+            .is_some_and(|off| off > response.results.len())
+    {
+        writeln!(
+            writer,
+            "Total: {} unique labels displayed.{}",
+            response.results.len(),
+            seed_suffix(response)
+        )
+        .unwrap_or(());
+    } else {
+        writeln!(
+            writer,
+            "Total: {} unique labels matched the projection.{}",
+            response.results.len(),
+            seed_suffix(response)
+        )
+        .unwrap_or(());
+    }
 
     if response.has_more {
         if options.is_interactive {
@@ -599,16 +657,22 @@ pub fn print_compact_projections(
                 "\x1b[1;32mMore results available.\x1b[0m Type 'n' for next page."
             )
             .unwrap_or(());
-        } else if let Some(cid) = &response.cid {
+        } else if response.has_more {
             writeln!(
                 writer,
-                "\n\x1b[1;32mMore items available.\x1b[0m To see next page, run:"
+                "\n\x1b[1;32mMore items available.\x1b[0m \
+                 To see next page, run:"
             )
             .unwrap_or(());
             writeln!(
                 writer,
                 "  {}",
-                next_page_command(query, cid, response, options)
+                next_page_command(
+                    query,
+                    response.cid.as_deref(),
+                    response,
+                    options
+                )
             )
             .unwrap_or(());
         }
@@ -644,12 +708,19 @@ pub fn print_simple_results_to_writer(
     Ok(())
 }
 
+fn push_renumbered(msg: &mut String, resp: &EditResponse) {
+    for (old, new) in &resp.renumbered {
+        msg.push_str(&format!(", {old} → {new}"));
+    }
+}
+
 pub fn format_tag_result(resp: &EditResponse) -> String {
     let mut msg =
         format!("Updated tags: {}, files: {}", resp.updated, resp.fs_ops);
     if resp.new_items > 0 {
         msg.push_str(&format!(", Add Items: {}", resp.new_items));
     }
+    push_renumbered(&mut msg, resp);
     msg.push('.');
     if resp.has_skipped {
         msg.push_str(" (Some items skipped)");
@@ -666,6 +737,12 @@ pub fn format_untag_result(resp: &EditResponse) -> String {
     if !resp.housed_items.is_empty() {
         msg.push_str(&format!(", Housed (files: {})", resp.housed_items.len()));
     }
+    if resp.cleared_itemdata > 0 {
+        msg.push_str(&format!(
+            ", Cleared (itemdata: {})",
+            resp.cleared_itemdata
+        ));
+    }
     msg.push('.');
     if resp.has_skipped {
         msg.push_str(" (Some items skipped)");
@@ -681,6 +758,7 @@ pub fn format_replace_result(resp: &EditResponse) -> String {
     if resp.new_items > 0 {
         msg.push_str(&format!(", Add Items: {}", resp.new_items));
     }
+    push_renumbered(&mut msg, resp);
     msg.push('.');
     if resp.has_skipped {
         msg.push_str(" (Some items skipped)");
@@ -690,6 +768,26 @@ pub fn format_replace_result(resp: &EditResponse) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tag_and_replace_results_show_the_old_and_new_id_of_a_note() {
+        use crate::types::{ItemId, Origin};
+        let renumbered = vec![(
+            ItemId::Stored(0),
+            ItemId::Stored(Origin::File.block_lo() + 4),
+        )];
+        let resp = EditResponse {
+            updated: 1,
+            fs_ops: 1,
+            renumbered,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_tag_result(&resp),
+            "Updated tags: 1, files: 1, User(0) → File(4)."
+        );
+        assert!(format_replace_result(&resp).ends_with(", User(0) → File(4)."));
+    }
+
     use super::*;
     use crate::response::Representative;
     use crate::types::{ItemId, ItemKind, Origin, SType, TypedTag};
@@ -1043,6 +1141,69 @@ mod tests {
             "Deleted (tags: 3, files: 1), Housed (files: 2). \
              (Some items skipped)"
         );
+
+        let cleared_resp = EditResponse {
+            fs_ops: 2,
+            cleared_itemdata: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_untag_result(&cleared_resp),
+            "Deleted (tags: 0, files: 0), Cleared (itemdata: 2)."
+        );
+    }
+
+    #[test]
+    fn test_print_results_has_more_without_cid_shows_offset_hint_only() {
+        let _guard = COLUMNS_MUTEX.lock().unwrap();
+        std::env::set_var("COLUMNS", "500");
+        let dir = tempfile::tempdir().unwrap();
+        let db_dir = dir.path().join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let (store, registry) = make_store_and_registry(&db_dir);
+        let raw = crate::search::search_nowarn(
+            &store,
+            &registry,
+            "type:*",
+            crate::SearchOptions::default(),
+        )
+        .unwrap();
+        let response = SearchResponse::from_results(
+            raw.results.into_iter().take(2).collect(),
+            None,
+            true,
+            2,
+            0,
+            "itemdata:*",
+        );
+        let mut out = Vec::<u8>::new();
+        print_results(
+            &store,
+            &registry,
+            &response,
+            "itemdata:*",
+            2,
+            &mut out,
+            false,
+        );
+        std::env::remove_var("COLUMNS");
+        let output = String::from_utf8(out).unwrap();
+        assert!(
+            !output.contains("Background cache generating"),
+            "unexpected generating message:\n{output}"
+        );
+        assert!(
+            output.contains("More results available."),
+            "missing paging hint:\n{output}"
+        );
+        assert!(
+            output.contains("--offset 2"),
+            "missing --offset hint:\n{output}"
+        );
+        assert!(
+            !output.contains("--cid"),
+            "should omit --cid when cid is None:\n{output}"
+        );
     }
 
     #[test]
@@ -1280,6 +1441,138 @@ mod tests {
         assert!(!s.contains("..."));
     }
 
+    #[test]
+    fn test_print_compact_projections_omits_nvalue_from_member_line() {
+        let registry = TagRegistry::with_standard();
+        let mut resp = SearchResponse::default();
+        let mut item =
+            Item::new_empty(ItemId::new_volatile(), ItemKind::Volatile);
+        item.representative = vec![
+            crate::types::TypedTag::new("score", "10.0"),
+            crate::types::TypedTag::new("nvalue", "2"),
+        ]
+        .into();
+        item.item_count = Some(crate::types::Label::from("2"));
+        item.tags.push(
+            crate::types::TypedTag::new("item", "a.png#File(1)"),
+            crate::types::Origin::Builtin,
+        );
+        item.tags.push(
+            crate::types::TypedTag::new("item", "b.png#File(2)"),
+            crate::types::Origin::Builtin,
+        );
+        item.tags.push(
+            crate::types::TypedTag::new("nvalue", "2"),
+            crate::types::Origin::Builtin,
+        );
+        resp.results.push(item);
+        let mut out = Vec::new();
+        print_compact_projections(
+            &registry,
+            &resp,
+            "score: &: count()",
+            &mut out,
+            &FormatOptions {
+                wide: true,
+                ..Default::default()
+            },
+        );
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("a.png#File(1), b.png#File(2)"), "got: {s}");
+        assert!(!s.contains("File(2), 2"), "nvalue leaked: {s}");
+    }
+
+    #[test]
+    fn test_print_compact_projections_escapes_multiline_header() {
+        let registry = TagRegistry::with_standard();
+        let mut resp = SearchResponse::default();
+        let mut item =
+            Item::new_empty(ItemId::new_volatile(), ItemKind::Volatile);
+        item.representative =
+            vec![crate::types::TypedTag::new("itemdata", "line1\n  line2")]
+                .into();
+        item.item_count = Some(crate::types::Label::from("1"));
+        item.tags.push(
+            crate::types::TypedTag::new("item", "a.txt#File(1)"),
+            crate::types::Origin::Builtin,
+        );
+        resp.results.push(item);
+        let mut out = Vec::new();
+        print_compact_projections(
+            &registry,
+            &resp,
+            "itemdata:",
+            &mut out,
+            &FormatOptions {
+                wide: true,
+                ..Default::default()
+            },
+        );
+        let s = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 lines, got: {s:?}");
+        assert!(lines[0].contains(r"line1\n  line2"), "got: {:?}", lines[0]);
+        assert!(lines[0].contains("(1 items)"), "got: {:?}", lines[0]);
+        assert_eq!(lines[1], "  a.txt#File(1)");
+    }
+
+    #[test]
+    fn test_print_compact_projections_paging_total_line() {
+        let registry = TagRegistry::with_standard();
+        let make_resp = |n: usize, has_more: bool| SearchResponse {
+            results: (0..n)
+                .map(|_| {
+                    Item::new_empty(ItemId::new_volatile(), ItemKind::Volatile)
+                })
+                .collect(),
+            has_more,
+            ..SearchResponse::default()
+        };
+        let render = |resp: &SearchResponse, opts: FormatOptions| {
+            let mut out = Vec::new();
+            print_compact_projections(
+                &registry, resp, "project:", &mut out, &opts,
+            );
+            String::from_utf8(out).unwrap()
+        };
+        assert!(render(&make_resp(3, false), FormatOptions::default())
+            .contains("Total: 3 unique labels matched the projection."));
+        assert!(render(
+            &make_resp(5, true),
+            FormatOptions {
+                current_offset: Some(5),
+                ..Default::default()
+            },
+        )
+        .contains("Total: 5 unique labels displayed."));
+        assert!(render(
+            &make_resp(3, false),
+            FormatOptions {
+                current_offset: Some(28),
+                ..Default::default()
+            },
+        )
+        .contains("Total: 3 unique labels displayed."));
+        assert!(render(
+            &make_resp(20, true),
+            FormatOptions {
+                is_interactive: true,
+                current_offset: Some(20),
+                ..Default::default()
+            },
+        )
+        .contains("20+ unique labels matched the projection."));
+        assert!(render(
+            &make_resp(8, false),
+            FormatOptions {
+                is_interactive: true,
+                current_offset: Some(28),
+                ..Default::default()
+            },
+        )
+        .contains("28 unique labels matched the projection."));
+    }
+
     fn print_to_string(
         store: &Store,
         registry: &TagRegistry,
@@ -1412,5 +1705,15 @@ mod tests {
             out.contains("ttfm search 'extension:' --offset 15 --cid c1"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn test_wrap_text_slices_resets_width_on_newline() {
+        let chunks: Vec<&str> = wrap_text_slices("ab\ncdefg", 4, 3).collect();
+        assert_eq!(chunks, vec!["ab", "cde", "fg"]);
+        let empty: Vec<&str> = wrap_text_slices("", 4, 3).collect();
+        assert!(empty.is_empty());
+        let blank_mid: Vec<&str> = wrap_text_slices("a\n\nb", 4, 4).collect();
+        assert_eq!(blank_mid, vec!["a", "", "b"]);
     }
 }

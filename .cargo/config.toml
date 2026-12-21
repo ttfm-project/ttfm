@@ -1,2 +1,5 @@
 [env]
-RUST_TEST_THREADS = "8"
+RUST_TEST_THREADS = "16"
+# DuckDB はメモリの確保と解放が多く、並列実行では glibc malloc のロック待ちが時間の多くを占める。
+# スレッドごとのキャッシュを広げて、ロックを取る回数を減らす。
+GLIBC_TUNABLES = "glibc.malloc.tcache_count=60000:glibc.malloc.tcache_max=4194304"
