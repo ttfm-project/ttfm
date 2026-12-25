@@ -1405,10 +1405,7 @@ fn candidates_for_context(
                 let tags: Vec<String> = fetch_tag_candidates_with_mode(
                     store, registry, &tag_type, &prefix, mode, offset, limit,
                 )
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| tag_type != "itemfile_type" || t != "binary")
-                .collect();
+                .unwrap_or_default();
                 let kind = if registry
                     .get(&tag_type)
                     .map(|f| !f.format_suggestions().is_empty())
@@ -2629,7 +2626,7 @@ mod suffix_tests {
     }
 
     #[test]
-    fn test_order_and_itemfile_type_edit_filter_unsupported_candidates() {
+    fn order_and_itemfile_type_candidates() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("db")).unwrap();
         let reg = TagRegistry::with_standard();
@@ -2658,7 +2655,7 @@ mod suffix_tests {
         assert!(
             edit_cands.iter().any(|c| c.raw.trim() == "text")
                 && edit_cands.iter().any(|c| c.raw.trim() == "gztext")
-                && edit_cands.iter().all(|c| c.raw.trim() != "binary"),
+                && edit_cands.iter().any(|c| c.raw.trim() == "binary"),
             "unexpected itemfile_type edit candidates: {edit_cands:?}"
         );
     }

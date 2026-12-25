@@ -157,8 +157,8 @@ fn a_note_is_named_by_its_user_or_else_automatically() {
     let (store, registry, _d, root) = setup(&["a.txt"]);
     let tag = |q: &str, e: &str| tag(&store, &registry, q, e).unwrap();
     create_note(&store, &registry, "body").unwrap();
-    let unnamed = one(&store, &registry, "itemfile_type:text");
-    assert_eq!(unnamed.raw_repr(), NEW_NAME);
+    let unnamed = one(&store, &registry, "itemfile_type:gztext");
+    assert_eq!(unnamed.raw_repr(), format!("{NEW_NAME}.gz"));
 
     let id = one(&store, &registry, "filename:a.txt").id.to_string();
     tag("item_id:", "memo:saved");

@@ -57,6 +57,16 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use strum::IntoEnumIterator;
 
+/// 集約がまとめ直す group と、その group ごとの値。
+pub struct AggregatedGroups<'a> {
+    pub keys: &'a [ResolvedOperand],
+    /// `|` で並ぶ投影のように、値が決まらない group なら None。
+    pub nvalue: Option<&'a ResolvedOperand>,
+    pub context: Option<&'a ResolvedNode>,
+    /// nvalue が全て満たすべき比較。
+    pub conditions: Vec<(ComparisonOp, NvalueRhs)>,
+}
+
 /// 物理マッピングが解決された後のクエリノード。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResolvedNode {
@@ -126,9 +136,7 @@ pub enum ResolvedNode {
     },
     /// タグと算術演算の比較 (例: size: > (1000 + 500))
     TagCalculationMatch {
-        tag_type: TagType,
-        storage: StorageMapping,
-        bitical_type: BiticalType,
+        tag: ResolvedOperand,
         op: ComparisonOp,
         calc: ResolvedCalculationNode,
     },
@@ -147,17 +155,13 @@ pub enum ResolvedNode {
     AggregationTagMatch {
         agg: ResolvedAggregationNode,
         op: ComparisonOp,
-        tag_type: TagType,
-        storage: StorageMapping,
-        bitical_type: BiticalType,
+        tag: ResolvedOperand,
     },
     /// タグ同士の比較 (例: width: > height:)
     TagTagMatch {
-        left_storage: StorageMapping,
-        left_sql_type: BiticalType,
+        left: ResolvedOperand,
         op: ComparisonOp,
-        right_storage: StorageMapping,
-        right_sql_type: BiticalType,
+        right: ResolvedOperand,
     },
     /// 算術演算同士の比較 (例: (size: - 100) :> (size: * 0.1))
     CalculationCalculationMatch {
@@ -199,17 +203,9 @@ pub enum ResolvedNode {
         right_nvalue: ResolvedOperand,
         right_context: Option<Box<ResolvedNode>>,
     },
-    /// マージされた nvalue 付き Nest マッチ。
-    /// 共通の GROUP BY キー（operand）に対して複数の条件を AND/OR で適用する。
-    MergedNestMatch {
-        keys: Vec<ResolvedOperand>,
-        matches: Vec<NestMatchCondition>,
-        is_or: bool,
-    },
+    /// 同じキーの比較を、同じ group で全て満たすかどうかで判定する連鎖比較。
+    ChainedComparison(Vec<ResolvedNode>),
     /// 日付の絞り込み（区間 or 周期的なスロット制約）への物理マッチ。
-    /// `Match` から独立した変種にしている理由は `sql/nest.rs` の
-    /// `resolve_simple_filter_condition` 参照（フィールド追加だと `op`/`range` を
-    /// 無視した誤った SQL が高速経路で作られてしまう）。
     DateTimeMatch {
         tag_type: TagType,
         storage: StorageMapping,
@@ -242,15 +238,6 @@ pub enum NestMatchOp {
     Comparison(ComparisonOp),
 }
 
-/// 同一 operand（GROUP BY キー）に対する検索条件。
-#[derive(Debug, Clone, PartialEq)]
-pub struct NestMatchCondition {
-    pub nvalue: ResolvedOperand,
-    pub op: NestMatchOp,
-    pub right: NestMatchRhs,
-    pub context: Option<Box<ResolvedNode>>,
-}
-
 /// nvalue 比較の右辺制約。ラベルの等値/順序比較、または日付の区間・スロット制約。
 #[derive(Debug, Clone, PartialEq)]
 pub enum NvalueRhs {
@@ -258,13 +245,6 @@ pub enum NvalueRhs {
     DateTime(crate::types::DateTimeRange),
 }
 
-/// `NestMatchCondition` の右辺。他の nvalue オペランドとの比較（同士比較の合流）も
-/// 起こりうるため `NvalueRhs` とは別に `ResolvedOperand` も保持できる。
-#[derive(Debug, Clone, PartialEq)]
-pub enum NestMatchRhs {
-    Operand(ResolvedOperand),
-    DateTime(crate::types::DateTimeRange),
-}
 #[derive(Debug, PartialEq, Clone)]
 pub enum ResolvedAggregationNode {
     Count(Box<ResolvedNode>),
@@ -283,12 +263,42 @@ impl ResolvedAggregationNode {
         }
     }
 
+    /// 表示されるラベルの集合をそのまま数える `count` なら、その集合演算を返す。
+    pub fn counted_label_set(
+        &self,
+    ) -> Option<(&LabelSetOpKind, &[ResolvedNode])> {
+        let ResolvedAggregationNode::Count(inner) = self else {
+            return None;
+        };
+        let ResolvedNode::LabelSetOp { op, operands } =
+            inner.get_label_set_op()?
+        else {
+            return None;
+        };
+        // キーが2つ以上の差集合は、ラベルではなくアイテムを除く
+        let removes_items = matches!(op, LabelSetOpKind::Except)
+            && operands[0]
+                .get_projection_operands()
+                .is_some_and(|keys| keys.len() > 1);
+        (!removes_items
+            && !inner.has_definition_branch()
+            && operands.iter().all(|n| n.has_selectable_labels()))
+        .then_some((op, operands.as_slice()))
+    }
+
+    pub fn aggregated_groups(&self) -> Option<AggregatedGroups<'_>> {
+        match self.counted_label_set() {
+            Some(_) => None,
+            None => self.inner_node().aggregated_groups(),
+        }
+    }
+
     pub fn is_string_type(&self) -> bool {
         match self {
             ResolvedAggregationNode::Count(_) => false,
             ResolvedAggregationNode::Arithmetic { inner, .. } => {
                 // nvalue が付与されている場合は、nvalue 自体の型をチェックする
-                if let Some(nvalue) = inner.get_nvalue() {
+                if let Some(nvalue) = inner.aggregated_nvalue() {
                     let res = nvalue.is_string_type();
                     if std::env::var("TTFM_DEBUG").is_ok() {
                         println!("DEBUG: ResolvedAggregationNode::is_string_type: derived from nvalue={:?} -> {}", nvalue, res);
@@ -543,6 +553,9 @@ impl ResolvedNode {
                 result.extend(left.inner_node().walk());
                 result.extend(right.inner_node().walk());
             }
+            ResolvedNode::ChainedComparison(nodes) => {
+                result.extend(nodes.iter().flat_map(Self::walk));
+            }
             _ => {}
         }
         result
@@ -554,7 +567,7 @@ impl ResolvedNode {
             ResolvedNode::Nest { .. }
             | ResolvedNode::NestMatch { .. }
             | ResolvedNode::NestNestMatch { .. }
-            | ResolvedNode::MergedNestMatch { .. }
+            | ResolvedNode::ChainedComparison(_)
             | ResolvedNode::LabelSetOp { .. }
             | ResolvedNode::ItemfileProjection { .. } => true,
             ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
@@ -579,6 +592,9 @@ impl ResolvedNode {
             ResolvedNode::Difference(l, r) => {
                 l.uses_external_storage() || r.uses_external_storage()
             }
+            ResolvedNode::ChainedComparison(nodes) => {
+                nodes.iter().any(Self::uses_external_storage)
+            }
             ResolvedNode::LabelSetOp { operands, .. } => {
                 operands.iter().any(Self::uses_external_storage)
             }
@@ -599,13 +615,6 @@ impl ResolvedNode {
                     || right_context
                         .as_deref()
                         .is_some_and(Self::uses_external_storage)
-            }
-            ResolvedNode::MergedNestMatch { matches, .. } => {
-                matches.iter().any(|m| {
-                    m.context
-                        .as_deref()
-                        .is_some_and(Self::uses_external_storage)
-                })
             }
             ResolvedNode::Aggregation(agg)
             | ResolvedNode::AggregationMatch { agg, .. }
@@ -655,14 +664,12 @@ impl ResolvedNode {
         }
     }
 
-    /// 自身、または入れ子の全ての Projection / NestMatch にコンテキストを注入します。
+    /// 自身、または入れ子の全ての Projection にコンテキストを注入します。
+    /// group ごとの値や比較は括弧の内側で決まるので、集計範囲は狭めません。
     pub fn inject_context(&mut self, context: ResolvedNode) {
         match self {
             ResolvedNode::Nest {
-                context: ref mut ctx,
-                ..
-            }
-            | ResolvedNode::NestMatch {
+                nvalue: None,
                 context: ref mut ctx,
                 ..
             }
@@ -677,36 +684,13 @@ impl ResolvedNode {
                     *ctx = Some(Box::new(context));
                 }
             }
-            ResolvedNode::NestNestMatch {
-                left_context: ref mut l_ctx,
-                right_context: ref mut r_ctx,
-                ..
+            ResolvedNode::And(nodes)
+            | ResolvedNode::Or(nodes)
+            | ResolvedNode::LabelSetOp {
+                operands: nodes, ..
             } => {
-                // 両方に注入
-                if let Some(old) = l_ctx.take() {
-                    *l_ctx = Some(Box::new(ResolvedNode::And(vec![
-                        *old,
-                        context.clone(),
-                    ])));
-                } else {
-                    *l_ctx = Some(Box::new(context.clone()));
-                }
-
-                if let Some(old) = r_ctx.take() {
-                    *r_ctx =
-                        Some(Box::new(ResolvedNode::And(vec![*old, context])));
-                } else {
-                    *r_ctx = Some(Box::new(context));
-                }
-            }
-            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
                 for n in nodes {
                     n.inject_context(context.clone());
-                }
-            }
-            ResolvedNode::LabelSetOp { operands, .. } => {
-                for op in operands {
-                    op.inject_context(context.clone());
                 }
             }
             ResolvedNode::Difference(l, r) => {
@@ -717,10 +701,40 @@ impl ResolvedNode {
         }
     }
 
+    /// 同じ group の集約を比べる比較かどうかを返します。
+    fn compares_aggregates(&self) -> bool {
+        match self {
+            ResolvedNode::NestMatch { nvalue, .. } => {
+                nvalue.contains_aggregation()
+            }
+            ResolvedNode::NestNestMatch {
+                left_keys,
+                left_nvalue,
+                right_keys,
+                ..
+            } => left_keys == right_keys && left_nvalue.contains_aggregation(),
+            _ => false,
+        }
+    }
+
+    fn compared_keys(&self) -> Option<&[ResolvedOperand]> {
+        match self {
+            ResolvedNode::NestMatch { keys, .. }
+            | ResolvedNode::NestNestMatch {
+                left_keys: keys, ..
+            } => Some(keys),
+            ResolvedNode::ChainedComparison(nodes) => {
+                nodes.first()?.compared_keys()
+            }
+            _ => None,
+        }
+    }
+
     /// このノードを sea_query::Condition に変換します。
     pub fn to_condition(&self) -> Condition {
         match self {
-            ResolvedNode::And(nodes) => cond_and(nodes),
+            ResolvedNode::And(nodes)
+            | ResolvedNode::ChainedComparison(nodes) => cond_and(nodes),
             ResolvedNode::Or(nodes) => cond_or(nodes),
             ResolvedNode::Difference(l, _r) => {
                 // DIFFERENCE は WHERE 句単体では表現しきれない（通常 EXCEPT を使用）
@@ -811,7 +825,6 @@ impl ResolvedNode {
             | ResolvedNode::TagTagMatch { .. }
             | ResolvedNode::CalculationCalculationMatch { .. }
             | ResolvedNode::NestNestMatch { .. }
-            | ResolvedNode::MergedNestMatch { .. }
             | ResolvedNode::ScalarMatch { .. }
             | ResolvedNode::LabelSetOp { .. }
             | ResolvedNode::DateTimeMatch { .. }
@@ -820,9 +833,6 @@ impl ResolvedNode {
                 // 算術演算や集約比較は、単一の WHERE 句の Condition だけでは不十分な場合が多いため、
                 // build_pick_sql 側で完全に SelectStatement を構築する。
                 // 連結用には Condition::any() を返しておく。
-                // DateTimeMatch も同様: Match の高速経路（sql/nest.rs の
-                // resolve_simple_filter_condition）を通さず専用ビルダーで扱うため、
-                // ここでは条件を作らない。
                 Condition::any()
             }
         }
@@ -838,9 +848,6 @@ impl ResolvedNode {
                 extract_tag_type_from_operand(keys.first().unwrap())
             }
             ResolvedNode::NestNestMatch { .. } => None, // 比較演算子 → フラットリスト (Lv.1)
-            ResolvedNode::MergedNestMatch { keys, .. } => {
-                extract_tag_type_from_operand(keys.first().unwrap())
-            }
             ResolvedNode::ItemfileProjection { .. } => {
                 Some(TagType::Base(SType::Itemdata))
             }
@@ -884,7 +891,8 @@ impl ResolvedNode {
                 op: LabelSetOpKind::Except,
                 operands,
             } => operands.first().and_then(|n| n.get_projection()),
-            ResolvedNode::And(nodes) => {
+            ResolvedNode::And(nodes)
+            | ResolvedNode::ChainedComparison(nodes) => {
                 nodes.iter().find_map(|n| n.get_projection())
             }
             ResolvedNode::Or(nodes) => {
@@ -1010,6 +1018,11 @@ impl ResolvedNode {
             | ResolvedNode::AggregationTagMatch { .. }
             | ResolvedNode::ScalarMatch { .. } => true,
             ResolvedNode::CalculationMatch { calc, .. } => !calc.contains_tag(),
+            ResolvedNode::CalculationCalculationMatch {
+                left_calc,
+                right_calc,
+                ..
+            } => !left_calc.contains_tag() && !right_calc.contains_tag(),
             _ => false,
         }
     }
@@ -1022,12 +1035,16 @@ impl ResolvedNode {
             | ResolvedNode::AggregationCalculationMatch { .. }
             | ResolvedNode::AggregationTagMatch { .. }
             | ResolvedNode::ScalarMatch { .. }
-            | ResolvedNode::NestMatch { .. }
-            | ResolvedNode::MergedNestMatch { .. } => true,
+            | ResolvedNode::NestMatch { .. } => true,
             ResolvedNode::Nest { keys, .. } => keys.first().is_some_and(|k| {
                 k.contains_aggregation() || k.is_pure_scalar()
             }),
             ResolvedNode::CalculationMatch { calc, .. } => !calc.contains_tag(),
+            ResolvedNode::CalculationCalculationMatch {
+                left_calc,
+                right_calc,
+                ..
+            } => !left_calc.contains_tag() && !right_calc.contains_tag(),
             ResolvedNode::NestNestMatch {
                 op: NestMatchOp::Comparison(_),
                 right_nvalue: ResolvedOperand::Literal(_),
@@ -1064,13 +1081,12 @@ impl ResolvedNode {
             ResolvedNode::NestNestMatch { left_nvalue, .. } => {
                 Some(left_nvalue)
             }
-            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
-                nodes.iter().find_map(|n| n.get_nvalue())
+            ResolvedNode::And(nodes)
+            | ResolvedNode::Or(nodes)
+            | ResolvedNode::ChainedComparison(nodes) => {
+                Self::projecting_first(nodes).find_map(|n| n.get_nvalue())
             }
             ResolvedNode::Difference(l, _) => l.get_nvalue(),
-            ResolvedNode::MergedNestMatch { matches, .. } => {
-                matches.first().map(|m| &m.nvalue)
-            }
             _ => None,
         }
     }
@@ -1085,13 +1101,13 @@ impl ResolvedNode {
             ResolvedNode::NestNestMatch { left_nvalue, .. } => {
                 Some(left_nvalue.clone())
             }
-            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
-                nodes.iter().find_map(|n| n.get_nvalue_combined())
+            ResolvedNode::And(nodes)
+            | ResolvedNode::Or(nodes)
+            | ResolvedNode::ChainedComparison(nodes) => {
+                Self::projecting_first(nodes)
+                    .find_map(|n| n.get_nvalue_combined())
             }
             ResolvedNode::Difference(l, _) => l.get_nvalue_combined(),
-            ResolvedNode::MergedNestMatch { matches, .. } => {
-                matches.first().map(|m| m.nvalue.clone())
-            }
             _ => None,
         }
     }
@@ -1102,9 +1118,11 @@ impl ResolvedNode {
             ResolvedNode::Nest { keys, .. } => keys.first(),
             ResolvedNode::NestMatch { keys, .. } => keys.first(),
             ResolvedNode::NestNestMatch { left_keys, .. } => left_keys.first(),
-            ResolvedNode::MergedNestMatch { keys, .. } => keys.first(),
-            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
-                nodes.iter().find_map(|n| n.get_projection_operand())
+            ResolvedNode::And(nodes)
+            | ResolvedNode::Or(nodes)
+            | ResolvedNode::ChainedComparison(nodes) => {
+                Self::projecting_first(nodes)
+                    .find_map(|n| n.get_projection_operand())
             }
             ResolvedNode::Difference(l, _) => l.get_projection_operand(),
             ResolvedNode::DefinitionRef { operand, .. } => Some(operand),
@@ -1115,12 +1133,12 @@ impl ResolvedNode {
     pub fn get_projection_operands(&self) -> Option<&[ResolvedOperand]> {
         match self {
             ResolvedNode::Nest { keys, .. }
-            | ResolvedNode::NestMatch { keys, .. }
-            | ResolvedNode::MergedNestMatch { keys, .. } => {
-                Some(keys.as_slice())
-            }
-            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
-                nodes.iter().find_map(|n| n.get_projection_operands())
+            | ResolvedNode::NestMatch { keys, .. } => Some(keys.as_slice()),
+            ResolvedNode::And(nodes)
+            | ResolvedNode::Or(nodes)
+            | ResolvedNode::ChainedComparison(nodes) => {
+                Self::projecting_first(nodes)
+                    .find_map(|n| n.get_projection_operands())
             }
             ResolvedNode::Difference(l, _) => l.get_projection_operands(),
             node => node
@@ -1129,7 +1147,7 @@ impl ResolvedNode {
         }
     }
 
-    /// ノードからコンテキスト（フィルタ）を取得します。
+    /// nvalue の集計範囲を取得します。
     pub fn get_context(&self) -> Option<&ResolvedNode> {
         match self {
             ResolvedNode::Nest { context, .. }
@@ -1137,41 +1155,254 @@ impl ResolvedNode {
             ResolvedNode::NestNestMatch { left_context, .. } => {
                 left_context.as_deref()
             }
-            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
-                // Nest を含まず、単にフィルタとして機能する要素をコンテキストとしてみなす
-                // ※現在は簡略化のため、最初のノードを返すか、さらなるロジックが必要
-                // issue #4 の解決のためには、ここを適切に処理する必要がある
-                nodes.iter().find_map(|n| n.get_context())
+            ResolvedNode::And(nodes)
+            | ResolvedNode::Or(nodes)
+            | ResolvedNode::ChainedComparison(nodes) => {
+                Self::projecting_first(nodes)
+                    .find(|n| n.get_nvalue().is_some())?
+                    .get_context()
             }
+            ResolvedNode::Difference(l, _) => l.get_context(),
             _ => None,
         }
     }
 
-    /// 集約 inner ノードとして見たときのフィルタコンテキストを返します。
-    /// `And([filter, Nest])` ラッパーでは And の filter 側ノードを返します。
-    /// 通常の Nest / NestMatch では .context フィールドを返します。
-    pub fn get_agg_context(&self) -> Option<&ResolvedNode> {
+    /// `&` などで並ぶノードを、投影として表示されるものから順に返します。
+    fn projecting_first(
+        nodes: &[ResolvedNode],
+    ) -> impl Iterator<Item = &ResolvedNode> + Clone {
+        let (projecting, others): (Vec<_>, Vec<_>) =
+            nodes.iter().partition(|n| n.get_projection().is_some());
+        projecting.into_iter().chain(others)
+    }
+
+    /// nvalue を持たない投影を返します。nvalue 付きの投影や比較と組み合わされて、
+    /// 集約の対象がそちらになるときは None。
+    pub fn bare_projection(&self) -> Option<&ResolvedOperand> {
         match self {
-            ResolvedNode::Nest { context, .. }
-            | ResolvedNode::NestMatch { context, .. } => context.as_deref(),
+            ResolvedNode::Nest {
+                keys, nvalue: None, ..
+            } => keys.first(),
+            ResolvedNode::And(nodes) if self.projected_groups().is_none() => {
+                nodes.iter().find_map(|n| n.bare_projection())
+            }
+            ResolvedNode::Or(nodes) if !self.has_group_values() => {
+                nodes.iter().find_map(|n| n.bare_projection())
+            }
+            ResolvedNode::Difference(l, _) => l.bare_projection(),
+            _ => None,
+        }
+    }
+
+    /// group ごとの値や、その比較を含むかどうかを返します。
+    fn has_group_values(&self) -> bool {
+        match self {
+            ResolvedNode::Nest { nvalue, .. } => nvalue.is_some(),
+            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
+                nodes.iter().any(Self::has_group_values)
+            }
+            ResolvedNode::Difference(l, _) => l.has_group_values(),
+            _ => self.compared_keys().is_some(),
+        }
+    }
+
+    /// このノードを表示したときに並ぶ投影を返します。比較の結果はフラットリストなので含めません。
+    fn projections(&self) -> Vec<&ResolvedNode> {
+        match self {
+            ResolvedNode::Nest { .. } => vec![self],
             ResolvedNode::And(nodes) => {
-                nodes.iter().find_map(|n| n.get_agg_context())
+                nodes.iter().flat_map(Self::projections).collect()
             }
+            ResolvedNode::Or(nodes)
+                if self.get_projection().is_some()
+                    && self.get_nvalue_condition().is_none() =>
+            {
+                nodes.iter().flat_map(Self::projections).collect()
+            }
+            ResolvedNode::Difference(l, _) => l.projections(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 集約がまとめ直す group を返します。
+    pub fn aggregated_groups(&self) -> Option<AggregatedGroups<'_>> {
+        self.projected_groups().or_else(|| self.compared_groups())
+    }
+
+    /// nvalue 付きの投影として表示される group を返します。
+    fn projected_groups(&self) -> Option<AggregatedGroups<'_>> {
+        let projections = self.projections();
+        let keys = projections.first()?.get_projection_operands()?;
+        let nvalue =
+            projections
+                .iter()
+                .find_map(|n| n.get_nvalue())
+                .or_else(|| match self.get_nvalue_condition() {
+                    Some(_) => None,
+                    None => self.get_nvalue(),
+                })?;
+        // `|` で並ぶ投影は、条件も枝ごとに違う
+        let has_nvalue = !self.joins_nvalues();
+        Some(AggregatedGroups {
+            keys,
+            nvalue: has_nvalue.then_some(nvalue),
+            context: self.get_context().filter(|_| has_nvalue),
+            conditions: Vec::new(),
+        })
+    }
+
+    /// 表示される nvalue が、`|` で並ぶ投影から来ているかどうかを返します。
+    fn joins_nvalues(&self) -> bool {
+        match self {
+            ResolvedNode::Or(_) => true,
+            ResolvedNode::And(nodes) => nodes
+                .iter()
+                .find(|n| {
+                    n.projections().iter().any(|p| p.get_nvalue().is_some())
+                })
+                .is_some_and(Self::joins_nvalues),
+            ResolvedNode::Difference(l, _) => l.joins_nvalues(),
+            _ => false,
+        }
+    }
+
+    /// nvalue の比較を満たす group を返します。複数の比較を組み合わせた結果は、
+    /// どの group にも属しません。
+    fn compared_groups(&self) -> Option<AggregatedGroups<'_>> {
+        match self {
+            ResolvedNode::NestMatch {
+                keys,
+                nvalue,
+                op,
+                rhs,
+                context,
+            } => Some(AggregatedGroups {
+                keys,
+                nvalue: Some(nvalue),
+                context: context.as_deref(),
+                conditions: vec![(*op, rhs.clone())],
+            }),
+            ResolvedNode::ChainedComparison(nodes) => {
+                let mut all = nodes.iter().map(Self::compared_groups);
+                let mut groups = all.next()??;
+                for other in all {
+                    let other = other.filter(|o| o.nvalue == groups.nvalue)?;
+                    groups.conditions.extend(other.conditions);
+                }
+                Some(groups)
+            }
+            ResolvedNode::And(nodes) if self.projections().is_empty() => {
+                let mut compared =
+                    nodes.iter().filter(|n| n.has_group_values());
+                let groups = compared.next()?.compared_groups()?;
+                compared.next().is_none().then_some(groups)
+            }
+            ResolvedNode::Difference(l, _) => l.compared_groups(),
             _ => None,
         }
     }
 
-    /// ネストされた Nest を再帰的に探索して返します。
-    pub fn get_nested_projection(&self) -> Option<&ResolvedOperand> {
+    /// `aggregated_groups` を `aggregated_group_items` で絞り込む必要があるかどうかを返します。
+    pub fn narrows_aggregated_groups(&self) -> bool {
+        !matches!(
+            self,
+            ResolvedNode::Nest { .. }
+                | ResolvedNode::NestMatch { .. }
+                | ResolvedNode::ChainedComparison(_)
+        )
+    }
+
+    /// 別の Type を引く差集合が除くのはラベルなので、左辺のアイテムを残す。
+    fn items_keeping_labels(&self) -> ResolvedNode {
         match self {
-            ResolvedNode::Nest { keys, .. } => keys.first(),
-            ResolvedNode::NestMatch { keys, .. } => keys.first(),
-            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
-                nodes.iter().find_map(|n| n.get_nested_projection())
+            ResolvedNode::And(nodes) => ResolvedNode::And(
+                nodes.iter().map(|n| n.items_keeping_labels()).collect(),
+            ),
+            ResolvedNode::LabelSetOp {
+                op: LabelSetOpKind::Except,
+                operands,
+            } => {
+                let kept = operands[0].items_keeping_labels();
+                let removed = &operands[1];
+                let keys = kept.projection_key_types();
+                if keys.len() == 1
+                    && keys.first() != removed.projection_key_types().first()
+                {
+                    return kept;
+                }
+                ResolvedNode::LabelSetOp {
+                    op: LabelSetOpKind::Except,
+                    operands: vec![kept, removed.clone()],
+                }
             }
-            ResolvedNode::Difference(l, _) => l.get_nested_projection(),
-            _ => None,
+            _ => self.clone(),
         }
+    }
+
+    /// `aggregated_groups` を絞り込むアイテムを返します。
+    /// group の値や比較は外側の group ごとに変わるので、キーを持つかどうかに置き換えます。
+    pub fn aggregated_group_items(&self) -> ResolvedNode {
+        match self {
+            ResolvedNode::Nest { .. }
+            | ResolvedNode::NestMatch { .. }
+            | ResolvedNode::ChainedComparison(_) => ResolvedNode::Nest {
+                keys: self
+                    .get_projection_operands()
+                    .unwrap_or_default()
+                    .to_vec(),
+                nvalue: None,
+                context: None,
+            },
+            ResolvedNode::And(nodes) => {
+                let source = nodes
+                    .iter()
+                    .position(|n| !n.projections().is_empty())
+                    .or_else(|| {
+                        nodes.iter().position(|n| n.compared_groups().is_some())
+                    });
+                let items = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| {
+                        if Some(i) == source {
+                            n.aggregated_group_items()
+                        } else {
+                            n.items_keeping_labels()
+                        }
+                    })
+                    .collect();
+                ResolvedNode::And(items)
+            }
+            ResolvedNode::Difference(l, r) => ResolvedNode::Difference(
+                Box::new(l.aggregated_group_items()),
+                r.clone(),
+            ),
+            _ => self.clone(),
+        }
+    }
+
+    fn all_required(nodes: &[ResolvedNode], condition: &ResolvedNode) -> bool {
+        nodes.iter().any(|n| n.requires(condition))
+            || matches!(condition, ResolvedNode::And(parts)
+                if parts.iter().all(|part| Self::all_required(nodes, part)))
+    }
+
+    fn requires(&self, condition: &ResolvedNode) -> bool {
+        self == condition
+            || matches!(self, ResolvedNode::And(nodes)
+                if nodes.iter().any(|n| n.requires(condition)))
+    }
+
+    /// 集約が group ごとの nvalue をまとめ直すものなら、その nvalue を返します。
+    pub fn aggregated_nvalue(&self) -> Option<&ResolvedOperand> {
+        self.aggregated_groups()?.nvalue
+    }
+
+    /// 比較や nvalue 付きの投影を組み合わせた結果、集計する値が決まらないかどうかを返します。
+    fn has_no_value_to_aggregate(&self) -> bool {
+        self.has_group_values()
+            && self.aggregated_nvalue().is_none()
+            && self.bare_projection().is_none()
     }
 
     /// 集約のために、このノードから投影（集計対象）とフィルタ条件を分離して返します。
@@ -1182,34 +1413,30 @@ impl ResolvedNode {
         Option<ResolvedNode>,
         Option<&ResolvedOperand>,
     ) {
-        if let Some(op) =
-            self.get_nvalue().or_else(|| self.get_nested_projection())
-        {
+        if let Some(nvalue) = self.aggregated_nvalue() {
+            return (extract_storage_from_operand(nvalue), None, Some(nvalue));
+        }
+        if let Some(op) = self.bare_projection() {
             let storage = extract_storage_from_operand(op);
 
-            // 1. 自身が Nest/NestMatch の場合はフィルタなし
-            if matches!(
-                self,
-                ResolvedNode::Nest { .. } | ResolvedNode::NestMatch { .. }
-            ) {
-                return (storage, None, Some(op));
+            // 1. 自身が Nest の場合は、その集計範囲だけがフィルタになる
+            if let ResolvedNode::Nest { context, .. } = self {
+                return (storage, context.as_deref().cloned(), Some(op));
             }
 
             // 2. And ノードの場合は、プロジェクションを含むノードを除外または部分的に除外
             if let ResolvedNode::And(nodes) = self {
-                let mut filter_nodes = Vec::with_capacity(nodes.len());
-                let mut extracted = false;
-
-                for n in nodes {
-                    if !extracted && n.get_nested_projection().is_some() {
-                        // このノード内にプロジェクションがある
-                        let (_, inner_filter, _) = n.extract_agg_parts();
-                        if let Some(f) = inner_filter {
-                            filter_nodes.push(f);
-                        }
-                        extracted = true;
-                    } else {
-                        filter_nodes.push(n.clone());
+                let mut filter_nodes = nodes.clone();
+                if let Some(i) =
+                    nodes.iter().position(|n| n.bare_projection().is_some())
+                {
+                    let projection = filter_nodes.remove(i);
+                    let (_, inner_filter, _) = projection.extract_agg_parts();
+                    // `&` で並ぶ条件は、集計範囲にも含まれている
+                    if let Some(f) = inner_filter
+                        .filter(|f| !Self::all_required(&filter_nodes, f))
+                    {
+                        filter_nodes.insert(i, f);
                     }
                 }
 
@@ -1232,24 +1459,12 @@ impl ResolvedNode {
     pub fn get_nvalue_condition(&self) -> Option<(ComparisonOp, NvalueRhs)> {
         match self {
             ResolvedNode::NestMatch { op, rhs, .. } => Some((*op, rhs.clone())),
-            ResolvedNode::And(nodes) | ResolvedNode::Or(nodes) => {
+            ResolvedNode::And(nodes)
+            | ResolvedNode::Or(nodes)
+            | ResolvedNode::ChainedComparison(nodes) => {
                 nodes.iter().find_map(|n| n.get_nvalue_condition())
             }
             ResolvedNode::Difference(l, _) => l.get_nvalue_condition(),
-            ResolvedNode::MergedNestMatch { matches, .. } => {
-                matches.iter().find_map(|m| {
-                    let NestMatchOp::Comparison(op) = &m.op;
-                    match &m.right {
-                        NestMatchRhs::DateTime(range) => {
-                            Some((*op, NvalueRhs::DateTime(range.clone())))
-                        }
-                        NestMatchRhs::Operand(ResolvedOperand::Literal(
-                            label,
-                        )) => Some((*op, NvalueRhs::Label(label.clone()))),
-                        NestMatchRhs::Operand(_) => None,
-                    }
-                })
-            }
             _ => None,
         }
     }
@@ -1327,6 +1542,30 @@ impl ResolvedNode {
                 .iter()
                 .map(extract_tag_type_from_operand)
                 .collect(),
+        }
+    }
+
+    fn has_selectable_labels(&self) -> bool {
+        let is_stored = |key: &ResolvedOperand| {
+            matches!(
+                key,
+                ResolvedOperand::TagRef { storage, .. }
+                | ResolvedOperand::LabelGrouping { storage, .. }
+                    if matches!(
+                        storage,
+                        StorageMapping::Basic { .. } | StorageMapping::Fixed(_)
+                    )
+            )
+        };
+        match self {
+            ResolvedNode::Nest { keys, .. } => match keys.as_slice() {
+                [ResolvedOperand::Calculation(_)] => true,
+                [ResolvedOperand::TagRef { .. }, ..] => {
+                    keys.iter().all(is_stored)
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
 
@@ -1556,8 +1795,7 @@ fn validate_external_storage(node: &ResolvedNode) -> Result<()> {
                 keys.len() > 1 || nvalue.is_some()
             }
             ResolvedNode::NestMatch { .. }
-            | ResolvedNode::NestNestMatch { .. }
-            | ResolvedNode::MergedNestMatch { .. } => true,
+            | ResolvedNode::NestNestMatch { .. } => true,
             _ => false,
         });
         if has_nest {
@@ -1634,7 +1872,7 @@ pub(crate) fn resolve_operand(
             Ok(ResolvedOperand::Calculation(Box::new(resolved_calc)))
         }
         Operand::Aggregation(agg) => {
-            let resolved_agg = resolve_aggregation_node(lens, agg)?;
+            let resolved_agg = resolve_aggregation(lens, *agg.clone())?;
             Ok(ResolvedOperand::Aggregation(resolved_agg))
         }
         Operand::Query(_) => {
@@ -1723,32 +1961,40 @@ fn validate_calculation_types(
     Ok(())
 }
 
-fn resolve_aggregation_node(
-    lens: &Lens,
-    agg: &crate::query::ast::AggregationNode,
-) -> Result<ResolvedAggregationNode> {
-    use crate::query::ast::AggregationNode;
-    match agg {
-        AggregationNode::Count(node) => {
-            // Count Aggregation wraps a QueryNode
-            let resolved_inner = resolve_query_node(lens, *node.clone())?;
-            if resolved_inner.uses_external_storage() {
-                bail!("'itemdata:' is not supported in aggregation queries");
+/// 同じキーの集約の比較をまとめます。まとめる比較が2つ以上無いときは None。
+fn chain_nvalue_comparisons(nodes: Vec<ResolvedNode>) -> Option<ResolvedNode> {
+    let mut result: Vec<ResolvedNode> = Vec::new();
+    let mut chains: Vec<Vec<ResolvedNode>> = Vec::new();
+    for node in nodes {
+        let parts = match node {
+            ResolvedNode::And(parts) => parts,
+            node => vec![node],
+        };
+        for part in parts {
+            if part.compares_aggregates() {
+                let same_keys = chains
+                    .iter_mut()
+                    .find(|c| c[0].compared_keys() == part.compared_keys());
+                match same_keys {
+                    Some(chain) => chain.push(part),
+                    None => chains.push(vec![part]),
+                }
+            } else if !result.contains(&part) {
+                result.push(part);
             }
-            Ok(ResolvedAggregationNode::Count(Box::new(resolved_inner)))
-        }
-        AggregationNode::Arithmetic { op, inner } => {
-            // Arithmetic Aggregation wraps a QueryNode (typically Projection)
-            let resolved_inner = resolve_query_node(lens, *inner.clone())?;
-            if resolved_inner.uses_external_storage() {
-                bail!("'itemdata:' is not supported in aggregation queries");
-            }
-            Ok(ResolvedAggregationNode::Arithmetic {
-                op: *op,
-                inner: Box::new(resolved_inner),
-            })
         }
     }
+    if chains.iter().all(|chain| chain.len() < 2) {
+        return None;
+    }
+    result.extend(chains.into_iter().map(|mut chain| match chain.len() {
+        1 => chain.remove(0),
+        _ => ResolvedNode::ChainedComparison(chain),
+    }));
+    Some(match result.len() {
+        1 => result.remove(0),
+        _ => ResolvedNode::And(result),
+    })
 }
 
 /// 定義アイテム参照の解決に要る材料（投影先・候補・予約名・既定 rank）を集める。
@@ -1880,8 +2126,8 @@ pub(crate) fn resolve_query_node(
                     ResolvedNode::And(filters)
                 };
 
-                for &idx in &projections {
-                    resolved[idx].inject_context(context.clone());
+                for node in &mut resolved {
+                    node.inject_context(context.clone());
                 }
 
                 // Phase 2（フィルタ付きケース）: コンテキスト注入後も 2+ Projection →
@@ -1903,6 +2149,16 @@ pub(crate) fn resolve_query_node(
             }
 
             Ok(ResolvedNode::And(resolved))
+        }
+        QueryNode::ChainedComparison(nodes) => {
+            let resolved = nodes
+                .iter()
+                .map(|n| resolve_query_node(lens, n.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            match chain_nvalue_comparisons(resolved) {
+                Some(chained) => Ok(chained),
+                None => resolve_query_node(lens, QueryNode::And(nodes)),
+            }
         }
         QueryNode::Or(nodes) => {
             let mut resolved = Vec::new();
@@ -2144,6 +2400,11 @@ fn resolve_aggregation(
             let resolved_inner = resolve_query_node(lens, *inner)?;
             if resolved_inner.uses_external_storage() {
                 bail!("'itemdata:' is not supported in aggregation queries");
+            }
+            if resolved_inner.has_no_value_to_aggregate() {
+                return Err(
+                    crate::query::error::invalid_aggregation_inner_item_set(),
+                );
             }
             Ok(ResolvedAggregationNode::Arithmetic {
                 op,
@@ -2682,20 +2943,9 @@ pub(crate) fn extract_nvalue_projection_parts(
             context,
             ..
         } => Ok((keys, nvalue, context)),
-        ResolvedNode::MergedNestMatch { keys, matches, .. } => {
-            if let Some(first_match) = matches.first() {
-                Ok((
-                    keys,
-                    first_match.nvalue.clone(),
-                    first_match.context.clone(),
-                ))
-            } else {
-                bail!("MergedNestMatch is empty")
-            }
-        }
         ResolvedNode::And(mut nodes) => {
             // nvalue 付き Nest または NestMatch の位置を探す。
-            // NestMatch / Nest{nvalue:Some} / MergedNestMatch を優先し、
+            // NestMatch / Nest{nvalue:Some} を優先し、
             // Nest{nvalue:None} はフォールバックとする。
             let proj_idx = nodes
                 .iter()
@@ -2703,7 +2953,6 @@ pub(crate) fn extract_nvalue_projection_parts(
                     matches!(
                         n,
                         ResolvedNode::NestMatch { .. }
-                            | ResolvedNode::MergedNestMatch { .. }
                             | ResolvedNode::Nest { nvalue: Some(_), .. }
                     )
                 })
@@ -2729,14 +2978,6 @@ pub(crate) fn extract_nvalue_projection_parts(
                         context,
                         ..
                     } => (keys, nv, context),
-                    ResolvedNode::MergedNestMatch {
-                        keys,
-                        mut matches,
-                        ..
-                    } => {
-                        let first = matches.remove(0);
-                        (keys, first.nvalue, first.context)
-                    }
                     _ => unreachable!(),
                 };
 
@@ -2815,14 +3056,7 @@ fn resolve_operand_for_calc(
 ) -> Result<ResolvedOperand> {
     match operand {
         Operand::Literal(lab) => Ok(ResolvedOperand::Literal(lab)),
-        Operand::TypeRef(tt) => {
-            let (storage, bitical_type) = get_storage_and_type(lens, &tt);
-            Ok(ResolvedOperand::TagRef {
-                tag_type: tt,
-                storage,
-                bitical_type,
-            })
-        }
+        Operand::TypeRef(tt) => Ok(resolve_tag_ref(lens, tt)),
         Operand::LabelGrouping { tag_type, pattern } => {
             let (storage, bitical_type) = get_storage_and_type(lens, &tag_type);
             Ok(ResolvedOperand::LabelGrouping {
@@ -3164,12 +3398,9 @@ fn resolve_single_match(
             if is_external_storage(lens, &tt) {
                 bail!("'itemdata:' is not supported in this comparison");
             }
-            let (storage, bitical_type) = get_storage_and_type(lens, &tt);
             let res_calc = resolve_calculation(lens, *calc)?;
             Ok(ResolvedNode::TagCalculationMatch {
-                tag_type: tt,
-                storage,
-                bitical_type,
+                tag: resolve_tag_ref(lens, tt),
                 op,
                 calc: res_calc,
             })
@@ -3181,12 +3412,9 @@ fn resolve_single_match(
             if is_external_storage(lens, &tt) {
                 bail!("'itemdata:' is not supported in this comparison");
             }
-            let (storage, bitical_type) = get_storage_and_type(lens, &tt);
             let res_calc = resolve_calculation(lens, *calc)?;
             Ok(ResolvedNode::TagCalculationMatch {
-                tag_type: tt,
-                storage,
-                bitical_type,
+                tag: resolve_tag_ref(lens, tt),
                 op: flip_op(op),
                 calc: res_calc,
             })
@@ -3226,14 +3454,11 @@ fn resolve_single_match(
             if is_external_storage(lens, &tt) {
                 bail!("'itemdata:' is not supported in this comparison");
             }
-            let (storage, bitical_type) = get_storage_and_type(lens, &tt);
             let res_agg = resolve_aggregation(lens, *agg)?;
             Ok(ResolvedNode::AggregationTagMatch {
                 agg: res_agg,
                 op,
-                tag_type: tt,
-                storage,
-                bitical_type,
+                tag: resolve_tag_ref(lens, tt),
             })
         }
         // size: == max(size:)
@@ -3241,14 +3466,11 @@ fn resolve_single_match(
             if is_external_storage(lens, &tt) {
                 bail!("'itemdata:' is not supported in this comparison");
             }
-            let (storage, bitical_type) = get_storage_and_type(lens, &tt);
             let res_agg = resolve_aggregation(lens, *agg)?;
             Ok(ResolvedNode::AggregationTagMatch {
                 agg: res_agg,
                 op: flip_op(op),
-                tag_type: tt,
-                storage,
-                bitical_type,
+                tag: resolve_tag_ref(lens, tt),
             })
         }
         // 100 :< (nest_calc) → Nest 算術演算子の NestMatch に変換（flip）
@@ -3312,14 +3534,10 @@ fn resolve_single_match(
             {
                 bail!("'itemdata:' is not supported in this comparison");
             }
-            let (sl, tl) = get_storage_and_type(lens, &tt_l);
-            let (sr, tr) = get_storage_and_type(lens, &tt_r);
             Ok(ResolvedNode::TagTagMatch {
-                left_storage: sl,
-                left_sql_type: tl,
+                left: resolve_tag_ref(lens, tt_l),
                 op,
-                right_storage: sr,
-                right_sql_type: tr,
+                right: resolve_tag_ref(lens, tt_r),
             })
         }
         // 10 > 2 (リテラル同士のスカラー比較)
@@ -3514,6 +3732,15 @@ fn get_storage_and_type(
             },
             BiticalType::String,
         ),
+    }
+}
+
+fn resolve_tag_ref(lens: &Lens, tag_type: TagType) -> ResolvedOperand {
+    let (storage, bitical_type) = get_storage_and_type(lens, &tag_type);
+    ResolvedOperand::TagRef {
+        tag_type,
+        storage,
+        bitical_type,
     }
 }
 
@@ -4987,14 +5214,13 @@ mod tests {
         )
         .expect("Query-vs-Query comparison (nested) should now resolve");
 
-        // 解析結果が NestNestMatch または MergedNestMatch であることを確認
+        // 解析結果が NestNestMatch であることを確認
         assert!(
             matches!(
                 resolver.resolved_query,
                 ResolvedNode::NestNestMatch { .. }
-                    | ResolvedNode::MergedNestMatch { .. }
             ),
-            "Expected NestNestMatch or MergedNestMatch, got: {:?}",
+            "Expected NestNestMatch, got: {:?}",
             resolver.resolved_query
         );
     }
@@ -5046,36 +5272,28 @@ mod tests {
         );
     }
 
-    /// 右辺 Calculation (集約を含む) → nvalue: Some(Calculation(...))
-    /// `parentdir: &: (sum(size:) * 2)` も深さ1の算術式 nvalue
     #[test]
-    fn test_resolve_and_context_injection() {
-        // クエリ: extension:html & parentdir: &: count(extension:jpg)
-        // extension:html が parentdir: の context に注入されるべき
+    fn test_condition_beside_nest_with_nvalue_stays_outside() {
         let query = "extension:html & parentdir: &: count(extension:jpg)";
         let result = Resolver::new_nowarn(query, &TagRegistry::with_standard())
             .expect("Should resolve query");
-        let node = &result.resolved_query;
-
-        if let ResolvedNode::And(nodes) = node {
-            // nodes[0] は Match (extension:html)
-            // nodes[1] は Nest (parentdir: &: count(ext:jpg))
-            let filter = &nodes[0];
-            let proj = &nodes[1];
-
-            if let ResolvedNode::Nest { context, .. } = proj {
-                assert!(context.is_some(), "Context should be injected");
-                assert_eq!(
-                    context.as_deref().unwrap(),
-                    filter,
-                    "Context should be the adjacent filter"
-                );
-            } else {
-                panic!("Expected Nest node at index 1, got {:?}", proj);
-            }
-        } else {
+        let ResolvedNode::And(nodes) = &result.resolved_query else {
             panic!("Expected And node, got {:?}", result.resolved_query);
-        }
+        };
+        assert!(
+            matches!(
+                nodes.as_slice(),
+                [
+                    _,
+                    ResolvedNode::Nest {
+                        nvalue: Some(_),
+                        context: None,
+                        ..
+                    },
+                ]
+            ),
+            "got {nodes:?}"
+        );
     }
 
     #[test]
@@ -5086,12 +5304,8 @@ mod tests {
         let result = Resolver::new_nowarn(query, &TagRegistry::with_standard())
             .expect("Should resolve Query vs Query comparison");
         assert!(
-            matches!(
-                result.resolved_query,
-                ResolvedNode::NestNestMatch { .. }
-                    | ResolvedNode::MergedNestMatch { .. }
-            ),
-            "Expected NestNestMatch or MergedNestMatch, got: {:?}",
+            matches!(result.resolved_query, ResolvedNode::NestNestMatch { .. }),
+            "Expected NestNestMatch, got: {:?}",
             result.resolved_query
         );
     }
@@ -5280,19 +5494,15 @@ mod tests_integration {
 
     #[test]
     fn test_resolver_new_applies_optimization() {
-        // 同一キーのマージが最適化によって行われるクエリ
-        let query =
-            "parentdir: &: count(ext:rs) > 0 & parentdir: &: sum(size:) > 1000";
-        let resolver =
-            Resolver::new_nowarn(query, &TagRegistry::with_standard()).unwrap();
+        let resolver = Resolver::new_nowarn(
+            "project:a | project:b",
+            &TagRegistry::with_standard(),
+        )
+        .unwrap();
 
-        // 最適化が適用されていれば、ルートは MergedNestMatch になっているはず
         assert!(
-            matches!(
-                resolver.resolved_query,
-                crate::query::ResolvedNode::MergedNestMatch { .. }
-            ),
-            "Resolved query should be optimized (merged). Got: {:?}",
+            matches!(resolver.resolved_query, ResolvedNode::MatchIn { .. }),
+            "Resolved query should be optimized (collapsed). Got: {:?}",
             resolver.resolved_query
         );
     }

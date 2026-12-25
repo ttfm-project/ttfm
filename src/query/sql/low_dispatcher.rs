@@ -84,20 +84,9 @@ pub(super) fn try_dispatch_common(
             *target_col,
             labels,
         )),
-        ResolvedNode::TagTagMatch {
-            left_storage,
-            left_sql_type,
-            op,
-            right_storage,
-            right_sql_type,
-        } => Ok(build_resolved_tag_tag_match_sql(
-            src,
-            left_storage,
-            *left_sql_type,
-            *op,
-            right_storage,
-            *right_sql_type,
-        )),
+        ResolvedNode::TagTagMatch { left, op, right } => {
+            Ok(build_resolved_tag_tag_match_sql(src, left, *op, right))
+        }
         ResolvedNode::ScalarMatch { left, op, right } => {
             Ok(build_scalar_match_sql(src, left, *op, right))
         }

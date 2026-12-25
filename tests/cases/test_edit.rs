@@ -1019,7 +1019,7 @@ fn test_cli_note_creates_note_item() -> anyhow::Result<()> {
     let notes = ttfm::search::search_nowarn(
         &store,
         &registry,
-        "itemfile_type:text",
+        "itemfile_type:gztext",
         SearchOptions::default(),
     )?
     .results;
@@ -1030,7 +1030,7 @@ fn test_cli_note_creates_note_item() -> anyhow::Result<()> {
     assert_eq!(
         ttfm::itemdata::read_itemdata(
             &ip,
-            false,
+            true,
             ttfm::itemdata::MAX_ITEMDATA_BYTES
         )?,
         "memo A"
@@ -1166,7 +1166,7 @@ fn tag_pattern_finds_tag_of_numeric_type_when_no_other_type_exists(
     let store = Store::open(dir.path().join("db"))?;
     Indexer::new(&store, &registry).initialize_tables()?;
     ttfm::edit::create_note(&store, &registry, "hello")?;
-    tag(&store, &registry, "itemfile_type:text", "2024:x")?;
+    tag(&store, &registry, "itemfile_type:gztext", "2024:x")?;
 
     assert_eq!(
         table_and_short_names(&store, &registry, "tag:\"2024:*\"")?,

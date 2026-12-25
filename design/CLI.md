@@ -35,6 +35,12 @@ ttfm search --short "extension:rs & path:" | head -n 5
 - `si`: 10進接頭辞（KB, MB, GB 等）
 - プラグイン/組み込み定義フォーマット: `display().formats().options` に定義されたカスタムフォーマット
 
+### 2.3 `itemdata` の表示
+テーブル表示では、クエリに `itemdata:` が無くても `Itemfile` の `itemdata` カラムを表示する。
+- 本文の先頭20文字を1行で表示する
+- `itemfile_type:binary` の場合は `(binary)` と表示する
+- 本文を読めない場合は `(unreadable)` と表示する
+
 ## 3. データベースの初期化 (`ttfm clear`)
 索引データを削除し、再構築可能な状態に戻すためのコマンド。
 - `ttfm clear`: File Reference 関連のテーブル（`file_references` / `locations` / `base_tags` / `tags_by_location`）、`tags` の `origin=file`、`.index_complete` (STORE.md §1参照)を削除する。`tags` のその他の origin は残す。

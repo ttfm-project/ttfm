@@ -16,6 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::db::{BiticalType, TargetTable};
+use crate::itemdata::ItemfileType;
 use crate::query::ast::{
     BasicOp, ComparisonNode, ComparisonOp, Operand, QueryNode,
 };
@@ -1767,18 +1768,13 @@ impl Edit for ItemfileTypeFn {
         false
     }
     fn validate(&self, raw: &str, _quoted: bool) -> Result<Label> {
-        match raw {
-            "text" | "gztext" => Ok(Label::other(Bitical::String(raw.into()))),
-            "binary" => {
-                bail!(
-                    "cannot manually set 'itemfile_type:binary'; \
-                     only 'text' or 'gztext' is allowed"
-                )
-            }
-            _ => bail!(
-                "invalid itemfile_type {raw:?}; expected 'text' or 'gztext'"
-            ),
-        }
+        let Ok(itemfile_type) = raw.parse::<ItemfileType>() else {
+            bail!(
+                "invalid itemfile_type {raw:?}; \
+                 expected 'text', 'gztext' or 'binary'"
+            );
+        };
+        Ok(Label::from(itemfile_type.as_str()))
     }
 }
 impl Query for ItemfileTypeFn {
@@ -1798,6 +1794,9 @@ impl TagFunction for ItemdataFn {
     }
     fn edit(&self) -> Option<&dyn Edit> {
         Some(self)
+    }
+    fn default_rank(&self) -> Rank {
+        crate::rank::SystemRank::ITEMDATA
     }
     fn exclude_in_tags_table(&self) -> bool {
         true
@@ -1854,6 +1853,15 @@ impl Query for QueryFn {
 
 // --- FileIdFn ---
 pub struct FileIdFn;
+impl FileIdFn {
+    /// 取得できないファイルは None。すでに無いファイルはエラーのまま返す。
+    fn file_ref(path: &Path) -> Result<Option<crate::types::FileRef>> {
+        match crate::get_file_ref(path) {
+            Err(e) if !crate::util::is_not_found(&e) => Ok(None),
+            found => found.map(Some),
+        }
+    }
+}
 impl TagFunction for FileIdFn {
     fn name(&self) -> &str {
         SType::FileId.into()
@@ -1869,10 +1877,10 @@ impl Scan for FileIdFn {
     fn name() -> &'static str {
         "file_id"
     }
-    type Value = crate::types::FileRef;
+    type Value = Option<crate::types::FileRef>;
     const SCAN_ROLE: ScanRole = ScanRole::ScanId;
-    fn scan(path: &Path, _: &SafeMetadata) -> Result<crate::types::FileRef> {
-        crate::get_file_ref(path)
+    fn scan(path: &Path, _: &SafeMetadata) -> Result<Self::Value> {
+        Self::file_ref(path)
     }
 }
 impl Index for FileIdFn {
@@ -1880,7 +1888,7 @@ impl Index for FileIdFn {
         ScanRole::ScanId
     }
     fn extract(&self, path: &Path) -> Result<Option<Bitical>> {
-        Ok(Some(Bitical::Uuid(crate::get_file_ref(path)?)))
+        Ok(Self::file_ref(path)?.map(Bitical::Uuid))
     }
     fn sql_type(&self) -> BiticalType {
         BiticalType::Uuid

@@ -115,7 +115,7 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
         - `base_tags`
           - `<filename>` 由来の `name`, `itemfile`, `itemfile_type`, プラグインタグ
       - `itemfile_type` は`itemfile`の対象ファイルを UTF-8 検証し、`binary` / `text` に分類。
-        - `user_tags` に`itemfile_type:gztext` がある間は `base_tags` 側へ`itemfile_type`を書かない。
+        - `user_tags` に`itemfile_type` がある間は `base_tags` 側へ`itemfile_type`を書かない。
 
 4.  **Merge Phase (Integration)**:
     - 既存データ、新規抽出データ、および更新された場所情報をDuckDB上で統合し、最終的な `removed_files`, `file_references`, `locations`, `base_tags`, `tags_by_location` 等のParquetファイルを更新・保存する。
@@ -220,6 +220,7 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
 - 6: `parentdir`
 - 5: `item_kind`
 - 4: `definition`
+- 3: `itemdata`
 - 2: `filename`
 - 0: 未指定（デフォルト。その他システムタグ・ユーザータグ）
 - -1: `path`, `itemfile`
@@ -275,6 +276,22 @@ mimetype = true   # mimetypeプラグインは明示的に有効
 ```toml
 [villa]
 paths = ["/mnt/data/.ttfm_villa_fa5f004c"]
+```
+
+### 7.5 エディタ設定
+`[edit]` セクションにて、`itemdata:` / `itemdata::` での編集に使うエディタのコマンドを指定できる。
+
+- `text_editor` (string): `itemdata:` で開くテキストエディタ
+  - 未設定の場合は、環境変数 `VISUAL`、`EDITOR`、OSごとの既定の順に探す
+    - 既定は Linux / macOS が `nano`、`vim`、`vi` の順、Windows が `notepad`
+- `binary_editor` (string): `itemdata::` で開くバイナリエディタ
+  - 未設定の場合は、中身を16進数のテキストに変換してテキストエディタで開く
+    
+**設定例 (`ttfm.toml`)**:
+```toml
+ [edit]
+ text_editor = "code --wait"
+ binary_editor = "hexedit"
 ```
 
 ## 8. Directory Structure (ディレクトリ構成)

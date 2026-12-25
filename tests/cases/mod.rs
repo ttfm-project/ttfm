@@ -534,6 +534,7 @@ pub mod test_installer;
 pub mod test_interactive;
 pub mod test_item_refactoring;
 pub mod test_itemdata;
+pub mod test_itemdata_sources;
 pub mod test_itemfile;
 pub mod test_label_calc;
 pub mod test_literal_ops;

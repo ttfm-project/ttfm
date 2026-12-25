@@ -16,8 +16,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::query::lens_resolver::{
-    NestMatchCondition, NestMatchOp, NestMatchRhs, NvalueRhs,
-    ResolvedAggregationNode,
+    NestMatchOp, NvalueRhs, ResolvedAggregationNode,
 };
 use crate::query::{ResolvedNode, ResolvedOperand};
 
@@ -27,7 +26,6 @@ pub fn optimize(node: ResolvedNode) -> ResolvedNode {
         ResolvedNode::And(children) => {
             let mut optimized_children: Vec<ResolvedNode> =
                 children.into_iter().map(optimize).collect();
-            merge_nest_matches(&mut optimized_children, false);
             if optimized_children.len() == 1 {
                 optimized_children.pop().unwrap()
             } else {
@@ -37,15 +35,17 @@ pub fn optimize(node: ResolvedNode) -> ResolvedNode {
         ResolvedNode::Or(children) => {
             let mut optimized_children: Vec<ResolvedNode> =
                 children.into_iter().map(optimize).collect();
-            // DuckDB has a bug evaluating `HAVING A OR B` when A or B contains an `IN` subquery with `INTERSECT`.
-            // By NOT merging ORs, it falls back to UNION which works perfectly.
-            // merge_nest_matches(&mut optimized_children, true);
             collapse_same_column_matches(&mut optimized_children);
             if optimized_children.len() == 1 {
                 optimized_children.pop().unwrap()
             } else {
                 ResolvedNode::Or(optimized_children)
             }
+        }
+        ResolvedNode::ChainedComparison(nodes) => {
+            ResolvedNode::ChainedComparison(
+                nodes.into_iter().map(optimize).collect(),
+            )
         }
         ResolvedNode::Difference(l, r) => ResolvedNode::Difference(
             Box::new(optimize(*l)),
@@ -55,32 +55,17 @@ pub fn optimize(node: ResolvedNode) -> ResolvedNode {
             left_keys,
             left_nvalue,
             left_context,
-            op,
+            op: NestMatchOp::Comparison(op),
             right_keys,
-            right_nvalue,
+            right_nvalue: ResolvedOperand::Literal(label),
             right_context,
-        } if left_keys == right_keys
-            && left_context == right_context
-            && matches!(op, NestMatchOp::Comparison(_))
-            // right が Literal の場合のみ MergedNestMatch に変換する。
-            // Aggregation や Calculation の場合はフラットリスト比較なので NestNestMatch を保持する。
-            && matches!(right_nvalue, ResolvedOperand::Literal(_)) =>
-        {
-            // Convert self-comparing NestNestMatch into a MergedNestMatch
-            let ResolvedOperand::Literal(right_label) = right_nvalue else {
-                unreachable!("right_nvalue はガード節で Literal に限定済み")
-            };
-            ResolvedNode::MergedNestMatch {
+        } if left_keys == right_keys && left_context == right_context => {
+            ResolvedNode::NestMatch {
                 keys: left_keys,
-                matches: vec![NestMatchCondition {
-                    nvalue: left_nvalue,
-                    op,
-                    right: NestMatchRhs::Operand(ResolvedOperand::Literal(
-                        right_label,
-                    )),
-                    context: left_context,
-                }],
-                is_or: false,
+                nvalue: left_nvalue,
+                op,
+                rhs: NvalueRhs::Label(label),
+                context: left_context,
             }
         }
         ResolvedNode::AggregationMatch { agg, op, rhs } => {
@@ -104,45 +89,16 @@ pub fn optimize(node: ResolvedNode) -> ResolvedNode {
                 right: flatten_aggregation(right),
             }
         }
-        ResolvedNode::AggregationTagMatch {
-            agg,
-            op,
-            tag_type,
-            storage,
-            bitical_type,
-        } => ResolvedNode::AggregationTagMatch {
-            agg: flatten_aggregation(agg),
-            op,
-            tag_type,
-            storage,
-            bitical_type,
-        },
-        ResolvedNode::NestMatch {
-            keys,
-            nvalue,
-            op,
-            rhs,
-            context,
-        } if nvalue.contains_aggregation() => ResolvedNode::MergedNestMatch {
-            keys: keys.clone(),
-            matches: vec![NestMatchCondition {
-                nvalue,
-                op: NestMatchOp::Comparison(op),
-                right: match rhs {
-                    NvalueRhs::Label(label) => {
-                        NestMatchRhs::Operand(ResolvedOperand::Literal(label))
-                    }
-                    NvalueRhs::DateTime(range) => NestMatchRhs::DateTime(range),
-                },
-                context,
-            }],
-            is_or: false,
-        },
+        ResolvedNode::AggregationTagMatch { agg, op, tag } => {
+            ResolvedNode::AggregationTagMatch {
+                agg: flatten_aggregation(agg),
+                op,
+                tag,
+            }
+        }
         _ => node,
     }
 }
-
-// (Moved import to the top)
 
 fn flatten_aggregation(
     agg: ResolvedAggregationNode,
@@ -190,183 +146,6 @@ fn flatten_aggregation(
         op: *outer,
         inner: inner_inner.clone(),
     }
-}
-
-fn merge_nest_matches(children: &mut Vec<ResolvedNode>, is_or: bool) {
-    // We will group NestMatch nodes by (operand, context)
-    // To use them as hash keys, we could derive Hash or just use a O(N^2) search since N is usually small.
-    // Let's use a simple O(N^2) grouping approach to avoid requiring Hash trait on AST.
-    let mut groups: Vec<(
-        Vec<crate::query::ResolvedOperand>,
-        Option<Box<ResolvedNode>>,
-        Vec<NestMatchCondition>,
-    )> = Vec::new();
-
-    let mut remaining = Vec::new();
-
-    for child in children.drain(..) {
-        match child {
-            ResolvedNode::NestNestMatch {
-                left_keys,
-                left_nvalue,
-                left_context,
-                op,
-                right_keys,
-                right_nvalue,
-                right_context,
-            } => {
-                // Convert NestNestMatch into a MergedNestMatch if it's not self-comparing
-                // (Self-comparing ones are handled in optimize function)
-                // Here we assume left_keys == right_keys and left_context == right_context
-                // If not, they cannot be merged into a single MergedNestMatch condition.
-                if left_keys == right_keys && left_context == right_context {
-                    let cond = NestMatchCondition {
-                        nvalue: left_nvalue,
-                        op,
-                        right: NestMatchRhs::Operand(right_nvalue),
-                        context: left_context.clone(),
-                    };
-
-                    let mut found = false;
-                    for group in &mut groups {
-                        if group.0 == left_keys && group.1 == left_context {
-                            group.2.push(cond.clone());
-                            found = true;
-                            break;
-                        }
-                    }
-
-                    if !found {
-                        groups.push((left_keys, left_context, vec![cond]));
-                    }
-                } else {
-                    // If keys or context don't match, it cannot be merged into a single MergedNestMatch
-                    // so we add it to remaining.
-                    remaining.push(ResolvedNode::NestNestMatch {
-                        left_keys,
-                        left_nvalue,
-                        left_context,
-                        op,
-                        right_keys,
-                        right_nvalue,
-                        right_context,
-                    });
-                }
-            }
-            ResolvedNode::NestMatch {
-                keys,
-                nvalue,
-                op,
-                rhs,
-                context,
-            } if keys.last() != Some(&nvalue) => {
-                let right = match rhs {
-                    NvalueRhs::Label(label) => NestMatchRhs::Operand(
-                        crate::query::ResolvedOperand::Literal(label),
-                    ),
-                    NvalueRhs::DateTime(range) => NestMatchRhs::DateTime(range),
-                };
-                let cond = NestMatchCondition {
-                    nvalue,
-                    op: NestMatchOp::Comparison(op),
-                    right,
-                    context: context.clone(),
-                };
-
-                let mut found = false;
-                for group in &mut groups {
-                    if group.0 == keys && group.1 == context {
-                        group.2.push(cond.clone());
-                        found = true;
-                        break;
-                    }
-                }
-
-                if !found {
-                    groups.push((keys, context, vec![cond]));
-                }
-            }
-            ResolvedNode::MergedNestMatch {
-                keys,
-                matches,
-                is_or: child_is_or,
-            } if child_is_or == is_or || matches.len() == 1 => {
-                // すでにマージされているが、同じレベル (AND/OR) かつ operand が同じならさらにマージ可能
-                // MergedNestMatch の各 condition は自身の context を持つが、
-                let mut found = false;
-                // Contextが同じ場合のみマージ可能
-                let matches_context =
-                    matches.first().and_then(|m| m.context.clone());
-                for group in &mut groups {
-                    if group.0 == keys && group.1 == matches_context {
-                        group.2.extend(matches.clone());
-                        found = true;
-                        break;
-                    }
-                }
-
-                if !found {
-                    groups.push((keys, matches_context, matches));
-                }
-            }
-            _ => remaining.push(child),
-        }
-    }
-
-    // Now reconstruct the children vector
-    for (operand, _context, matches) in groups {
-        if matches.len() > 1 {
-            remaining.push(ResolvedNode::MergedNestMatch {
-                keys: operand,
-                matches,
-                is_or,
-            });
-        } else {
-            // Just one match; convert back to NestMatch if right is Literal,
-            // otherwise keep as NestNestMatch (e.g., right is Calculation).
-            let cond = matches
-                .into_iter()
-                .next()
-                .expect("matches should have at least one element");
-            let NestMatchOp::Comparison(op) = cond.op;
-            match cond.right {
-                NestMatchRhs::DateTime(range) => {
-                    remaining.push(ResolvedNode::NestMatch {
-                        keys: operand.clone(),
-                        nvalue: cond.nvalue,
-                        op,
-                        rhs: NvalueRhs::DateTime(range),
-                        context: cond.context,
-                    });
-                }
-                NestMatchRhs::Operand(
-                    crate::query::ResolvedOperand::Literal(label),
-                ) => {
-                    remaining.push(ResolvedNode::NestMatch {
-                        keys: operand.clone(),
-                        nvalue: cond.nvalue,
-                        op,
-                        rhs: NvalueRhs::Label(label),
-                        context: cond.context,
-                    });
-                }
-                NestMatchRhs::Operand(right_nvalue) => {
-                    // right is Calculation or other non-Literal: keep as NestNestMatch
-                    remaining.push(ResolvedNode::NestNestMatch {
-                        left_keys: operand.clone(),
-                        left_nvalue: cond.nvalue,
-                        left_context: cond.context.clone(),
-                        op: NestMatchOp::Comparison(op),
-                        right_keys: operand,
-                        right_nvalue,
-                        right_context: cond.context,
-                    });
-                }
-            }
-        }
-    }
-
-    *children = remaining;
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -566,128 +345,52 @@ mod tests {
     }
 
     #[test]
-    fn test_optimize_same_key_merge_logical() {
-        let query_str = "parentdir: &: (count(ext:rs) > 0) & parentdir: &: (sum(size:) > 1000)";
-        let resolved =
-            Resolver::new_nowarn(query_str, &TagRegistry::with_standard())
-                .unwrap()
-                .resolved_query;
-
-        // At this point `resolved` is an `And` node containing two NestMatches.
-        let optimized = optimize(resolved);
-
-        match optimized {
-            ResolvedNode::MergedNestMatch {
-                keys,
-                matches,
-                is_or,
-            } => {
-                assert!(!is_or, "Should be an AND merge");
-                assert_eq!(matches.len(), 2, "Should have 2 merged conditions");
-
-                // operand (GROUP BY x) が parentdir であることを確認
-                match &keys[0] {
-                    ResolvedOperand::TagRef { tag_type, .. } => {
-                        assert_eq!(tag_type.as_str(), "parentdir");
-                    }
-                    _ => panic!(
-                        "Expected TagRef(parentdir) as keys, got: {:?}",
-                        keys
-                    ),
-                }
-            }
-            _ => {
-                panic!("Expected MergedNestMatch as root, got: {:?}", optimized)
-            }
+    fn test_optimize_keeps_nest_comparisons_independent() {
+        for query in [
+            "parentdir: &: (count(ext:rs) > 0) & parentdir: &: (sum(size:) > 1000)",
+            "parentdir: &: (count(ext:rs) > 0) | parentdir: &: (sum(size:) > 1000)",
+            "parentdir: &: (sum(size:) > 0) & project: &: (sum(size:) > 0)",
+        ] {
+            let resolved =
+                Resolver::new_nowarn(query, &TagRegistry::with_standard())
+                    .unwrap()
+                    .resolved_query;
+            let (ResolvedNode::And(children) | ResolvedNode::Or(children)) =
+                optimize(resolved)
+            else {
+                panic!("Expected And or Or as root: {query}");
+            };
+            assert!(
+                children.len() == 2
+                    && children
+                        .iter()
+                        .all(|c| matches!(c, ResolvedNode::NestMatch { .. })),
+                "{query}: {children:?}"
+            );
         }
     }
 
     #[test]
-    fn test_optimize_same_key_merge_or() {
-        let query_str = "parentdir: &: (count(ext:rs) > 0) | parentdir: &: (sum(size:) > 1000)";
-        let resolved =
-            Resolver::new_nowarn(query_str, &TagRegistry::with_standard())
-                .unwrap()
-                .resolved_query;
-
-        let optimized = optimize(resolved);
-
-        match optimized {
-            ResolvedNode::Or(children) => {
-                assert_eq!(
-                    children.len(),
-                    2,
-                    "Should remain an Or node with 2 children"
-                );
-                for child in children {
-                    match child {
-                        ResolvedNode::MergedNestMatch {
-                            keys,
-                            matches,
-                            is_or,
-                        } => {
-                            assert!(!is_or, "Child projection match should not be OR");
-                            assert_eq!(matches.len(), 1, "Child should have 1 condition");
-                            match &keys[0] {
-                                ResolvedOperand::TagRef { tag_type, .. } => {
-                                    assert_eq!(tag_type.as_str(), "parentdir");
-                                }
-                                _ => panic!(
-                                    "Expected TagRef(parentdir) as keys, got: {:?}",
-                                    keys
-                                ),
-                            }
-                        }
-                        _ => panic!("Expected children to be MergedNestMatch, got: {:?}", child),
-                    }
-                }
-            }
-            _ => panic!("Expected Or as root, got: {:?}", optimized),
-        }
-    }
-
-    #[test]
-    fn test_optimize_filter_pushdown() {
-        // フィルタ（非 Projection ノード）が nest context に押し込まれることを確認する。
-        // 旧 `type:file` は定義参照になったため、`X:*` ルールに従い `file:*` を使用する。
+    fn test_condition_beside_nest_match_stays_outside() {
         let query_str = "parentdir: &: (count(*:*) > 0) & file:*";
         let resolved =
             Resolver::new_nowarn(query_str, &TagRegistry::with_standard())
                 .unwrap()
                 .resolved_query;
-        let optimized = optimize(resolved);
-
-        let ResolvedNode::And(nodes) = optimized else {
-            panic!("Expected And node, got: {:?}", optimized);
+        let ResolvedNode::And(nodes) = optimize(resolved) else {
+            panic!("Expected And node");
         };
 
-        let proj_match = nodes
-            .into_iter()
-            .find(|n| matches!(n, ResolvedNode::NestMatch { .. }))
-            .expect("Should contain a NestMatch");
-
-        let ResolvedNode::NestMatch {
-            context: Some(ctx), ..
-        } = proj_match
-        else {
-            panic!("Context should be populated with file:*");
-        };
-
-        fn is_file_star(n: &ResolvedNode) -> bool {
-            match n {
-                ResolvedNode::ColumnMatch { tag, .. } => tag.as_str() == "file",
-                ResolvedNode::Match { tag_type, .. } => {
-                    tag_type.as_str() == "file"
-                }
-                ResolvedNode::And(nodes) => nodes.iter().any(is_file_star),
-                _ => false,
-            }
-        }
-
+        let context = nodes.iter().find_map(|n| match n {
+            ResolvedNode::NestMatch { context, .. } => Some(context),
+            _ => None,
+        });
+        assert_eq!(context, Some(&None));
         assert!(
-            is_file_star(&ctx),
-            "Context should contain file:*: {:?}",
-            ctx
+            nodes.iter().any(|n| matches!(n,
+                ResolvedNode::Match { tag_type, .. }
+                    if tag_type.as_str() == "file")),
+            "file:* should filter the result: {nodes:?}"
         );
     }
 
@@ -724,10 +427,9 @@ mod tests {
     }
 
     #[test]
-    fn test_optimize_same_key_merge_comparison() {
+    fn test_optimize_same_key_comparison() {
         // ((parentdir: &: count(size:))) := ((parentdir: &: sum(size:)))
         // agg vs agg の比較: right が Aggregation なので NestNestMatch のまま保持される
-        // (フラットリストを返すべき比較演算のため、MergedNestMatch には変換しない)
         let query_str =
             "((parentdir: &: count(size:))) := ((parentdir: &: sum(size:)))";
         let resolved =
@@ -772,9 +474,9 @@ mod tests {
     }
 
     #[test]
-    fn test_optimize_same_key_merge_arithmetic() {
+    fn test_optimize_same_key_arithmetic() {
         // (parentdir: &: count(ext:rs)) / (parentdir: &: count()) :> 100
-        // 同一キーの算術演算 nvalue → Calculation を持つ MergedNestMatch に変換されること
+        // 同一キーの算術演算 nvalue → Calculation を持つ NestMatch に変換されること
         let query_str =
             "((parentdir: &: count(ext:rs)) / (parentdir: &: count())) :> 100";
         let resolved =
@@ -784,13 +486,7 @@ mod tests {
         let optimized = optimize(resolved);
 
         match optimized {
-            ResolvedNode::MergedNestMatch {
-                keys,
-                matches,
-                is_or,
-            } => {
-                assert!(!is_or, "Should be AND (is_or=false)");
-                assert_eq!(matches.len(), 1, "Should have 1 merged condition");
+            ResolvedNode::NestMatch { keys, nvalue, .. } => {
                 match &keys[0] {
                     ResolvedOperand::TagRef { tag_type, .. } => {
                         assert_eq!(tag_type.as_str(), "parentdir");
@@ -801,94 +497,13 @@ mod tests {
                 }
                 // nvalue は Calculation (count / count の算術式) であること
                 assert!(
-                    matches!(
-                        matches[0].nvalue,
-                        ResolvedOperand::Calculation(_)
-                    ),
+                    matches!(nvalue, ResolvedOperand::Calculation(_)),
                     "nvalue should be Calculation, got: {:?}",
-                    matches[0].nvalue
+                    nvalue
                 );
             }
-            _ => panic!("Expected MergedNestMatch, got: {:?}", optimized),
+            _ => panic!("Expected NestMatch, got: {:?}", optimized),
         }
-    }
-
-    #[test]
-    fn test_optimize_same_key_merge_with_shared_context() {
-        // 同じ context (path:) を持つ2条件は、他の And 兄弟があってもマージされること
-        let query_str = "(parentdir: &: (count(cat:rs) > 0) & parentdir: &: (count(dog:rs) > 0)) & path:/tmp/foo/*";
-        let resolved =
-            Resolver::new_nowarn(query_str, &TagRegistry::with_standard())
-                .unwrap()
-                .resolved_query;
-        let optimized = optimize(resolved);
-
-        let ResolvedNode::And(children) = &optimized else {
-            panic!("Expected And as root, got: {:?}", optimized)
-        };
-        let merged = children
-            .iter()
-            .find(|c| matches!(c, ResolvedNode::MergedNestMatch { .. }))
-            .unwrap_or_else(|| {
-                panic!("Expected a MergedNestMatch child, got: {:?}", optimized)
-            });
-        match merged {
-            ResolvedNode::MergedNestMatch { matches, .. } => {
-                assert_eq!(
-                    matches.len(),
-                    2,
-                    "Same key + same context should merge into 2 conditions, got: {:?}",
-                    optimized
-                );
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn test_optimize_different_key_no_merge() {
-        // parentdir と extension は異なるキーなのでマージされないこと
-        let query_str =
-            "parentdir: &: (count(ext:rs) > 0) & extension: &: (count(*:*) > 0)";
-        let resolved =
-            Resolver::new_nowarn(query_str, &TagRegistry::with_standard())
-                .unwrap()
-                .resolved_query;
-        let optimized = optimize(resolved);
-
-        // MergedNestMatch にはなってはいけない
-        assert!(
-            !matches!(optimized, ResolvedNode::MergedNestMatch { .. }),
-            "Different keys should NOT be merged into MergedNestMatch"
-        );
-        // And として維持されること
-        assert!(
-            matches!(optimized, ResolvedNode::And(_)),
-            "Different keys should remain as And, got: {:?}",
-            optimized
-        );
-    }
-
-    #[test]
-    fn test_optimize_different_simple_key_no_merge() {
-        // extension: の And ラッパーなしのシンプルな異なるキー同士はマージされないこと
-        let query_str =
-            "parentdir: &: (sum(size:) > 0) & stem: &: (count(*:*) > 0)";
-        let resolved =
-            Resolver::new_nowarn(query_str, &TagRegistry::with_standard())
-                .unwrap()
-                .resolved_query;
-        let optimized = optimize(resolved);
-
-        assert!(
-            !matches!(optimized, ResolvedNode::MergedNestMatch { .. }),
-            "Different simple keys (parentdir vs stem) should NOT be merged"
-        );
-        assert!(
-            matches!(optimized, ResolvedNode::And(_)),
-            "Should remain as And, got: {:?}",
-            optimized
-        );
     }
 
     #[test]

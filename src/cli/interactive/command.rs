@@ -28,6 +28,7 @@ use crate::cli::interactive::state::State;
 use crate::cli::progress::MultiStageProgressView;
 use crate::config::Config;
 use crate::db::Store;
+use crate::edit::error::ApplyError;
 use crate::edit::new_target::NewTarget;
 use crate::edit::EditResponse;
 use crate::edit::{edit_with_io, refresh_query, EditOp, WriteOptions};
@@ -508,6 +509,26 @@ fn edited_items_query<W: Write>(
     )))
 }
 
+fn report_edit_error<W: Write, E: Write>(
+    err: &anyhow::Error,
+    state: &mut State,
+    output: &mut W,
+    err_out: &mut E,
+) -> std::io::Result<()> {
+    if err
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(is_prompt_cancelled)
+    {
+        writeln!(output, "Cancelled.")?;
+    } else {
+        writeln!(err_out, "Error: {err:#}")?;
+        if err.is::<ApplyError>() {
+            state.clear();
+        }
+    }
+    print_menu(output, state)
+}
+
 fn report_refresh_error<W: Write, E: Write>(
     err: &(dyn std::error::Error + 'static),
     state: &mut State,
@@ -781,18 +802,8 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                 output,
             ) {
                 Ok(r) => r,
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(is_prompt_cancelled) =>
-                {
-                    writeln!(output, "Cancelled.")?;
-                    print_menu(output, state)?;
-                    return Ok(true);
-                }
                 Err(e) => {
-                    writeln!(err_out, "Error: {e}")?;
-                    state.clear();
-                    print_menu(output, state)?;
+                    report_edit_error(&e, state, output, err_out)?;
                     return Ok(true);
                 }
             };
@@ -839,18 +850,8 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                 output,
             ) {
                 Ok(r) => r,
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(is_prompt_cancelled) =>
-                {
-                    writeln!(output, "Cancelled.")?;
-                    print_menu(output, state)?;
-                    return Ok(true);
-                }
                 Err(e) => {
-                    writeln!(err_out, "Error: {e}")?;
-                    state.clear();
-                    print_menu(output, state)?;
+                    report_edit_error(&e, state, output, err_out)?;
                     return Ok(true);
                 }
             };
@@ -883,18 +884,8 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                 output,
             ) {
                 Ok(r) => r,
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(is_prompt_cancelled) =>
-                {
-                    writeln!(output, "Cancelled.")?;
-                    print_menu(output, state)?;
-                    return Ok(true);
-                }
                 Err(e) => {
-                    writeln!(err_out, "Error: {e}")?;
-                    state.clear();
-                    print_menu(output, state)?;
+                    report_edit_error(&e, state, output, err_out)?;
                     return Ok(true);
                 }
             };
@@ -936,18 +927,8 @@ pub fn dispatch_command<R: BufRead, W: Write, E: Write>(
                 output,
             ) {
                 Ok(r) => r,
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(is_prompt_cancelled) =>
-                {
-                    writeln!(output, "Cancelled.")?;
-                    print_menu(output, state)?;
-                    return Ok(true);
-                }
                 Err(e) => {
-                    writeln!(err_out, "Error: {e}")?;
-                    state.clear();
-                    print_menu(output, state)?;
+                    report_edit_error(&e, state, output, err_out)?;
                     return Ok(true);
                 }
             };

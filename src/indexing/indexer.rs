@@ -293,11 +293,14 @@ impl<'a> Indexer<'a> {
             on_progress,
         )?;
         if !itemfile_scan.to_process.is_empty() {
-            let gztext_ids = triage::load_user_gztext_item_ids(&self.store)?;
+            let user_typed_ids =
+                triage::load_user_itemfile_type_ids(&self.store)?;
             let triager = triage::ItemTriager::new(self.registry);
             results.extend(
-                triager
-                    .triage_itemfiles(itemfile_scan.to_process, &gztext_ids)?,
+                triager.triage_itemfiles(
+                    itemfile_scan.to_process,
+                    &user_typed_ids,
+                )?,
             );
         }
 
@@ -463,7 +466,6 @@ impl<'a> Indexer<'a> {
             let path_str = path.to_slash_lossy().to_string();
             let size = meta.len();
             let mtime = meta.modified();
-            // file_id 取得失敗時は None として再抽出側へ回す
             let file_id =
                 crate::get_file_ref(&path).ok().map(|f| f.to_string());
             let btime = meta.btime();
@@ -1106,13 +1108,20 @@ pub(crate) fn calc_scanhash(
     path: &str,
     mtime: i64,
     size: i64,
-    file_id: crate::types::FileRef,
+    file_id: Option<crate::types::FileRef>,
     btime: Option<i64>,
 ) -> ScanHash {
     use rustc_hash::FxHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = FxHasher::default();
-    (path, mtime, size, file_id.as_u64_pair(), btime).hash(&mut hasher);
+    (
+        path,
+        mtime,
+        size,
+        file_id.unwrap_or_default().as_u64_pair(),
+        btime,
+    )
+        .hash(&mut hasher);
     ScanHash(hasher.finish() as i64)
 }
 
@@ -1122,7 +1131,7 @@ pub(crate) fn calc_basename_scan_hash(
     path: &str,
     mtime: i64,
     size: i64,
-    inode: crate::types::FileRef,
+    inode: Option<crate::types::FileRef>,
 ) -> ScanHash {
     use crate::types::PathComponents;
     use rustc_hash::FxHasher;
@@ -1135,7 +1144,8 @@ pub(crate) fn calc_basename_scan_hash(
         .to_string_lossy()
         .into_owned();
     let mut hasher = FxHasher::default();
-    (base.as_str(), mtime, size, inode.as_u64_pair().1).hash(&mut hasher);
+    let inode = inode.unwrap_or_default().as_u64_pair().1;
+    (base.as_str(), mtime, size, inode).hash(&mut hasher);
     ScanHash(hasher.finish() as i64)
 }
 
@@ -1248,8 +1258,8 @@ mod tests {
     #[test]
     fn test_calc_scanhash() {
         use crate::types::FileRef;
-        let f1 = FileRef::from_u64_pair(1, 10);
-        let f2 = FileRef::from_u64_pair(1, 20);
+        let f1 = Some(FileRef::from_u64_pair(1, 10));
+        let f2 = Some(FileRef::from_u64_pair(1, 20));
         let h1 = calc_scanhash("test.txt", 100, 500, f1, Some(1000));
         let h2 = calc_scanhash("test.txt", 100, 500, f1, Some(1000));
         let h3 = calc_scanhash("test.txt", 101, 500, f1, Some(1000));
@@ -1317,8 +1327,8 @@ mod tests {
     fn test_calc_basename_scan_hash() {
         use crate::types::FileRef;
 
-        let inode_a = FileRef::from_u64_pair(0, 1);
-        let inode_b = FileRef::from_u64_pair(0, 2);
+        let inode_a = Some(FileRef::from_u64_pair(0, 1));
+        let inode_b = Some(FileRef::from_u64_pair(0, 2));
 
         let h1 = calc_basename_scan_hash("/one/dir/a.txt", 100, 500, inode_a);
         let h2 =

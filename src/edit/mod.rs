@@ -1,11 +1,15 @@
 pub(crate) mod cast;
 pub mod confirm;
+mod data_source;
 mod decal;
+mod editor;
 pub mod error;
 pub(crate) mod fs_operate;
 pub(crate) mod glob_capture;
+mod hex_text;
 mod lens_schema;
 pub mod modify;
+mod new_data;
 mod new_item;
 pub(crate) mod new_target;
 pub mod parse;
@@ -18,18 +22,21 @@ pub(crate) mod type_query;
 pub mod write;
 
 use crate::db::Store;
-use crate::query::error::WarningSink;
+use crate::itemdata::ItemfileType;
+use crate::query::error::{Warning, WarningSink};
 use crate::response::Item;
 use crate::tag::TagRegistry;
 use crate::types::{
     Bitical, BiticalType, ItemId, ItemKind, Origin, SType, TagType, TypedTag,
 };
 use anyhow::{bail, Result};
+use data_source::{Current, DataSource, Supply};
 
 pub use crate::config::{
     ConfirmMode, ConflictPolicy, HardlinkPolicy, IncludeDirPolicy, SkipScope,
 };
 pub use crate::tag::{Edit, EditStrategy};
+pub use data_source::{DataInput, ProcessInput};
 pub use fs_operate::FsMove;
 pub use replace::refresh_query;
 
@@ -84,6 +91,8 @@ pub struct WriteOptions {
     pub on_hardlink: Option<HardlinkPolicy>,
     pub skip_scope: SkipScope,
     pub on_include_dir: Option<IncludeDirPolicy>,
+    pub text_editor: Option<String>,
+    pub binary_editor: Option<String>,
 }
 
 impl Default for WriteOptions {
@@ -100,6 +109,8 @@ impl WriteOptions {
             on_hardlink: Some(HardlinkPolicy::Abort),
             skip_scope: SkipScope::Item,
             on_include_dir: Some(IncludeDirPolicy::Abort),
+            text_editor: None,
+            binary_editor: None,
         }
     }
 
@@ -110,6 +121,8 @@ impl WriteOptions {
             on_hardlink: None,
             skip_scope: SkipScope::Item,
             on_include_dir: None,
+            text_editor: None,
+            binary_editor: None,
         }
     }
 
@@ -323,9 +336,12 @@ pub fn edit(
     options: WriteOptions,
     sink: &mut dyn WarningSink,
 ) -> Result<EditResponse> {
-    let mut input = confirm::StdinLines::default();
-    let mut output = std::io::stderr();
-    edit_with_io(store, registry, op, options, sink, &mut input, &mut output)
+    let mut prompt = confirm::IoConfirmPrompt {
+        input: &mut confirm::StdinLines::default(),
+        output: &mut std::io::stderr(),
+    };
+    let mut input = ProcessInput { reads_stdin: true };
+    edit_with_input(store, registry, op, options, sink, &mut prompt, &mut input)
 }
 
 pub fn edit_with_io<R: std::io::BufRead, W: std::io::Write>(
@@ -339,6 +355,35 @@ pub fn edit_with_io<R: std::io::BufRead, W: std::io::Write>(
 ) -> Result<EditResponse> {
     let mut prompt = confirm::IoConfirmPrompt { input, output };
     edit_with_prompt(store, registry, op, options, sink, &mut prompt)
+}
+
+/// Edits without reading the standard input, which `prompt` may be using.
+pub fn edit_with_prompt(
+    store: &Store,
+    registry: &TagRegistry,
+    op: EditOp<'_>,
+    options: WriteOptions,
+    sink: &mut dyn WarningSink,
+    prompt: &mut dyn confirm::ConfirmPrompt,
+) -> Result<EditResponse> {
+    let mut input = ProcessInput { reads_stdin: false };
+    edit_with_input(store, registry, op, options, sink, prompt, &mut input)
+}
+
+pub fn edit_with_input(
+    store: &Store,
+    registry: &TagRegistry,
+    op: EditOp<'_>,
+    options: WriteOptions,
+    sink: &mut dyn WarningSink,
+    prompt: &mut dyn confirm::ConfirmPrompt,
+    input: &mut dyn DataInput,
+) -> Result<EditResponse> {
+    let mut supply = Supply::new(&options, input);
+    let result =
+        run_edit(store, registry, op, options, sink, prompt, &mut supply);
+    supply.finish(result.as_ref().is_ok_and(|r| r.fs_ops > 0), sink);
+    result
 }
 
 fn retain_untaggable<T>(
@@ -367,6 +412,87 @@ fn retain_untaggable<T>(
         .collect())
 }
 
+type ItemEdit = (Item, Option<parse::EditQuery>);
+
+/// Finds what is wrong with an edit before its contents are read.
+fn check_plan(
+    store: &Store,
+    registry: &TagRegistry,
+    item_edits: Vec<ItemEdit>,
+) -> Result<()> {
+    let (mut fs_plan, ..) =
+        plan(store, registry, item_edits, QueryType::Tag, None)?;
+    fs_plan.warn_unsupported_split(&mut Vec::new());
+    confirm::check_fatal_issues(&fs_plan.issues)
+}
+
+/// Reads the contents that the edits of `found` ask for. `None` means that
+/// they were left as they are.
+fn supply_found(
+    store: &Store,
+    registry: &TagRegistry,
+    found: Vec<ItemEdit>,
+    supply: &mut Supply,
+    prompt: &mut dyn confirm::ConfirmPrompt,
+) -> Result<Option<Vec<ItemEdit>>> {
+    let mut queries = found.iter().filter_map(|(_, q)| q.as_ref());
+    let Some(source) = queries.find_map(|q| q.pending_source().cloned()) else {
+        return Ok(Some(found));
+    };
+    let with_read = |read: &DataSource| -> Vec<ItemEdit> {
+        let edits = found.iter().cloned();
+        edits
+            .map(|(item, q)| (item, q.map(|q| q.with_read(read))))
+            .collect()
+    };
+    check_plan(store, registry, with_read(&DataSource::empty()))?;
+    let read = supply.read(store, &source, prompt, || {
+        let [(item, _)] = found.as_slice() else {
+            bail!(
+                "an editor opens one item, but the query matches {} items; \
+                 narrow it down to one",
+                found.len()
+            );
+        };
+        Current::of(item, &source)
+    })?;
+    Ok(read.map(|read| with_read(&read)))
+}
+
+fn prepare_new_item(
+    store: &Store,
+    registry: &TagRegistry,
+    target: new_target::NewTarget,
+    parsed: Option<parse::EditQuery>,
+    supply: &mut Supply,
+    prompt: &mut dyn confirm::ConfirmPrompt,
+) -> Result<Option<(ItemEdit, fs_operate::FsPlan)>> {
+    let pending = parsed.as_ref().and_then(|q| q.pending_source()).cloned();
+    let Some(source) = pending else {
+        return new_item::prepare(store, registry, target, parsed).map(Some);
+    };
+    let prepare = |read: &DataSource| {
+        let parsed = parsed.clone().map(|q| q.with_read(read));
+        new_item::prepare(store, registry, target.clone(), parsed)
+    };
+    let (item_edit, created) = prepare(&DataSource::empty())?;
+    confirm::check_fatal_issues(&created.issues)?;
+    check_plan(store, registry, vec![item_edit])?;
+    let read = supply.read(store, &source, prompt, || {
+        let created = created.creates.first();
+        let name = created.and_then(|c| c.to.file_name()).unwrap_or_default();
+        Ok(Current::blank(&name.to_string_lossy()))
+    })?;
+    read.map(|read| prepare(&read)).transpose()
+}
+
+fn left_unchanged(sink: &mut dyn WarningSink) -> PlanOutcome {
+    sink.warn(Warning(
+        "the contents were not changed, so nothing was edited".to_string(),
+    ));
+    PlanOutcome::Done(EditResponse::default())
+}
+
 fn prepare_plan(
     store: &Store,
     registry: &TagRegistry,
@@ -374,6 +500,7 @@ fn prepare_plan(
     options: &WriteOptions,
     sink: &mut dyn WarningSink,
     prompt: &mut dyn confirm::ConfirmPrompt,
+    supply: &mut Supply,
 ) -> Result<PlanOutcome> {
     match op {
         EditOp::Tag {
@@ -387,6 +514,8 @@ fn prepare_plan(
             QueryType::Tag,
             None,
             sink,
+            prompt,
+            supply,
         ),
         EditOp::Untag {
             search_query,
@@ -400,9 +529,11 @@ fn prepare_plan(
             QueryType::Untag,
             tag_condition,
             sink,
+            prompt,
+            supply,
         ),
         EditOp::Replace { old, new } => {
-            replace::prepare(store, registry, old, new, sink)
+            replace::prepare(store, registry, old, new, sink, prompt, supply)
         }
         EditOp::Decal {
             from,
@@ -414,6 +545,7 @@ fn prepare_plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_tag_or_untag(
     store: &Store,
     registry: &TagRegistry,
@@ -422,6 +554,8 @@ fn prepare_tag_or_untag(
     query_type: QueryType,
     tag_condition: Option<&str>,
     sink: &mut dyn WarningSink,
+    prompt: &mut dyn confirm::ConfirmPrompt,
+    supply: &mut Supply,
 ) -> Result<PlanOutcome> {
     let new_target = match query_type {
         QueryType::Tag => new_target::NewTarget::parse(search_query)?,
@@ -444,11 +578,18 @@ fn prepare_tag_or_untag(
             registry,
         )?;
     }
+    if let Some(source) = parsed.as_ref().and_then(|q| q.pending_source()) {
+        supply.check(source)?;
+    }
     let is_new_target = new_target.is_some();
     let (item_edits, created) = match new_target {
         Some(target) => {
-            let (item_edit, created) =
-                new_item::prepare(store, registry, target, parsed)?;
+            let prepared = prepare_new_item(
+                store, registry, target, parsed, supply, prompt,
+            )?;
+            let Some((item_edit, created)) = prepared else {
+                return Ok(left_unchanged(sink));
+            };
             (vec![item_edit], created)
         }
         None => {
@@ -471,6 +612,11 @@ fn prepare_tag_or_untag(
         prepare_result_snapshots(item_edits, search_query, registry)?
     } else {
         item_edits
+    };
+    let Some(item_edits) =
+        supply_found(store, registry, item_edits, supply, prompt)?
+    else {
+        return Ok(left_unchanged(sink));
     };
     let confirm_items = item_edits.clone();
     let (fs_plan, actions, cast_summary) =
@@ -500,20 +646,22 @@ fn take_late_fs_plan(fs_plan: &mut fs_operate::FsPlan) -> fs_operate::FsPlan {
     }
 }
 
-pub fn edit_with_prompt(
+fn run_edit(
     store: &Store,
     registry: &TagRegistry,
     op: EditOp<'_>,
     options: WriteOptions,
     sink: &mut dyn WarningSink,
     prompt: &mut dyn confirm::ConfirmPrompt,
+    supply: &mut Supply,
 ) -> Result<EditResponse> {
     registry.load_type_configs(store)?;
-    let mut plan =
-        match prepare_plan(store, registry, op, &options, sink, prompt)? {
-            PlanOutcome::Done(resp) => return Ok(resp),
-            PlanOutcome::Ready(p) => p,
-        };
+    let mut plan = match prepare_plan(
+        store, registry, op, &options, sink, prompt, supply,
+    )? {
+        PlanOutcome::Done(resp) => return Ok(resp),
+        PlanOutcome::Ready(p) => p,
+    };
     let options = if plan.force_item_skip_scope {
         options.skip_scope(SkipScope::Item)
     } else {
@@ -591,6 +739,7 @@ pub fn edit_with_prompt(
         plan.confirm_items.len(),
         has_skipped,
     )
+    .map_err(|e| error::ApplyError(e).into())
 }
 
 fn unindexed_paths(
@@ -1012,15 +1161,16 @@ where
                 .first()
                 .map(|t| t.as_str())
                 .unwrap_or_default();
-            let bytes = crate::itemdata::compress_gz(&body)?;
-            snapshot_creates.push(fs_operate::CreateRequest {
-                item: item.id,
-                source: fs_operate::CreateSource::Bytes(bytes),
-                place: fs_operate::Place::Itemfile(filename),
-                members: vec![],
-                carried: vec![],
-                is_gztext: true,
-            });
+            let stored = new_data::store_new(
+                Some(new_data::NewData::text(body)),
+                Some(ItemfileType::Gztext),
+                &filename,
+            )?;
+            snapshot_creates.push(fs_operate::CreateRequest::itemfile(
+                item.id,
+                stored,
+                vec![],
+            ));
         }
         if !is_snapshot && !filtered_fs.is_empty() {
             fs_inputs.push((item.clone(), filtered_fs));
@@ -1357,6 +1507,8 @@ mod tests {
             input: &mut input,
             output: &mut output,
         };
+        let mut data_input = ProcessInput { reads_stdin: false };
+        let mut supply = Supply::new(&opts, &mut data_input);
         let tag_out = prepare_plan(
             &store,
             &reg,
@@ -1367,6 +1519,7 @@ mod tests {
             &opts,
             &mut Vec::new(),
             &mut prompt,
+            &mut supply,
         )
         .unwrap();
         assert!(matches!(tag_out, PlanOutcome::Ready(_)));
@@ -1382,6 +1535,7 @@ mod tests {
             &opts,
             &mut Vec::new(),
             &mut prompt,
+            &mut supply,
         )
         .unwrap();
         assert!(matches!(untag_out, PlanOutcome::Ready(_)));
@@ -1396,6 +1550,7 @@ mod tests {
             &opts,
             &mut Vec::new(),
             &mut prompt,
+            &mut supply,
         )
         .unwrap();
         match replace_out {
@@ -1416,6 +1571,7 @@ mod tests {
             &opts,
             &mut Vec::new(),
             &mut prompt,
+            &mut supply,
         )
         .unwrap();
         assert!(matches!(decal_out, PlanOutcome::Done(_)));

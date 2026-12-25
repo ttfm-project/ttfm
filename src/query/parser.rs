@@ -293,11 +293,6 @@ fn build_typed_tag(pair: Pair<Rule>) -> Result<QueryNode> {
         .ok_or_else(|| anyhow!(error::MISSING_TAG_LABEL))?;
     let label = build_label(label_pair)?;
 
-    // Empty label implies projection (e.g. "extension:")
-    if label.as_str().is_empty() {
-        return Ok(QueryNode::base_nest(Operand::from(tagtype)));
-    }
-
     Ok(QueryNode::TypedTag(TypedTag::retag(tagtype, &label)))
 }
 

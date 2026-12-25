@@ -696,6 +696,26 @@ fn builtin_type_stored_via_sys_id_still_gets_synthetic_tags(
         hash_item.tags
     );
 
+    edit(
+        &store,
+        &registry,
+        EditOp::Tag {
+            search_query: "type:hash",
+            edit_query: Some("memo:x"),
+        },
+        WriteOptions::default(),
+        &mut Vec::new(),
+    )?;
+    let edited = ttfm::search::search_nowarn(
+        &store,
+        &registry,
+        "type:hash",
+        SearchOptions::default(),
+    )?;
+    let edited = &edited.results[0];
+    assert_eq!(edited.get_all_values("memo"), ["x"]);
+    assert_eq!(edited.get_all_values("type"), ["type"]);
+
     Ok(())
 }
 

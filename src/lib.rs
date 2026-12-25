@@ -57,36 +57,27 @@ pub use tagging::{add_item, get_or_create_item};
 
 /// ファイルの一意識別子を 128ビット数値(FileRef)として取得します。
 pub fn get_file_ref(path: &Path) -> Result<FileRef> {
-    // 1. Inode 取得を試みる
-    if let Ok(id) = get_file_id(path) {
-        let (upper, lower) = match id {
-            // Unix/Linux: device_id (64bit) + inode_number (64bit)
-            file_id::FileId::Inode {
-                device_id,
-                inode_number,
-            } => (device_id, inode_number),
-            // Windows (Standard): volume_serial_number (32bit) + file_index (64bit)
-            file_id::FileId::LowRes {
-                volume_serial_number,
-                file_index,
-            } => (volume_serial_number as u64, file_index),
-            // Windows (High Precision / ReFS): volume_serial_number (64bit) + file_id (128bit)
-            file_id::FileId::HighRes {
-                volume_serial_number,
-                file_id,
-            } => (
-                (file_id >> 64) as u64 ^ volume_serial_number,
-                file_id as u64,
-            ),
-        };
-        return Ok(uuid::Uuid::from_u64_pair(upper, lower));
-    }
-
-    // 2. 失敗した場合（ELOOP, EIO等）はパス名から決定論的な UUID を生成
-    Ok(uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_DNS,
-        path.to_string_lossy().as_bytes(),
-    ))
+    let (upper, lower) = match get_file_id(path)? {
+        // Unix/Linux: device_id (64bit) + inode_number (64bit)
+        file_id::FileId::Inode {
+            device_id,
+            inode_number,
+        } => (device_id, inode_number),
+        // Windows (Standard): volume_serial_number (32bit) + file_index (64bit)
+        file_id::FileId::LowRes {
+            volume_serial_number,
+            file_index,
+        } => (volume_serial_number as u64, file_index),
+        // Windows (High Precision / ReFS): volume_serial_number (64bit) + file_id (128bit)
+        file_id::FileId::HighRes {
+            volume_serial_number,
+            file_id,
+        } => (
+            (file_id >> 64) as u64 ^ volume_serial_number,
+            file_id as u64,
+        ),
+    };
+    Ok(uuid::Uuid::from_u64_pair(upper, lower))
 }
 
 /// TTFMのホームディレクトリを取得します。
@@ -106,4 +97,26 @@ pub fn get_ttfm_home() -> Result<std::path::PathBuf> {
 /// TTFMのプラグインディレクトリを取得します。
 pub fn get_ttfm_plugins_dir() -> Result<std::path::PathBuf> {
     Ok(get_ttfm_home()?.join("plugins"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_file_ref_fails_instead_of_inventing_an_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert!(get_file_ref(&file).is_ok());
+
+        assert!(get_file_ref(&dir.path().join("missing")).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("loop");
+            std::os::unix::fs::symlink(&link, &link).unwrap();
+            assert!(get_file_ref(&link).is_err());
+        }
+    }
 }

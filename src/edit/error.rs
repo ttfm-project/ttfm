@@ -24,6 +24,22 @@ pub fn label_grouping_in_capture_editing_err() -> anyhow::Error {
     anyhow::anyhow!(LABEL_GROUPING_IN_CAPTURE_EDITING)
 }
 
+/// An edit that failed after it had started to change files or the DB.
+#[derive(Debug)]
+pub struct ApplyError(pub(super) anyhow::Error);
+
+impl std::fmt::Display for ApplyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for ApplyError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

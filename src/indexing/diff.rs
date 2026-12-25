@@ -17,7 +17,9 @@
 
 use super::append_to_target;
 use super::indexer::{ScanEntryLoader, TempScanEntry};
-use crate::db::{Col, DuckDbFunc, Pronoun, Store, TargetTable, Tbl};
+use crate::db::{
+    BiticalType, Col, DuckDbFunc, Pronoun, Store, TargetTable, Tbl,
+};
 use crate::types::ItemId;
 use crate::util::{self, CustomExpr, IdenExt, ParquetExt, SelectExt};
 use anyhow::Result;
@@ -119,10 +121,22 @@ fn rediscover_match_expr() -> SimpleExpr {
         )
         .and(Expr::col((Tbl::RemovedFiles, Col::BasenameScanHash)).ne(0i64));
 
-    by_btime.or(fallback)
+    Expr::col((Tbl::Scan, Col::FileId))
+        .is_not_null()
+        .and(by_btime.or(fallback))
 }
 
-fn partition_count(col: Col) -> SimpleExpr {
+/// 走査した実体を区別する値。識別子を取得できないファイルはパスで区別する。
+fn scanned_file_key(tbl: impl Iden + Copy + 'static) -> SimpleExpr {
+    Func::cust(DuckDbFunc::Coalesce)
+        .args([
+            Expr::col((tbl, Col::FileId)).cast_as(BiticalType::String),
+            Expr::col((tbl, Col::Path)).into(),
+        ])
+        .into()
+}
+
+fn partition_count(col: impl Iden + 'static) -> SimpleExpr {
     Expr::cust_with_exprs(
         "COUNT(*) OVER (PARTITION BY $1)",
         [Expr::col(col).into()],
@@ -511,7 +525,7 @@ impl DiffAuditor {
 
         let distinct_pairs = Query::select()
             .distinct()
-            .column((Pronoun::Stage1, Col::FileId))
+            .expr_as(scanned_file_key(Pronoun::Stage1), Pronoun::Key)
             .column((Tbl::Locations, Col::ItemId))
             .from(Pronoun::Stage1)
             .join_subquery(
@@ -541,13 +555,14 @@ impl DiffAuditor {
 
         let counted = Query::select()
             .column(sea_query::Asterisk)
-            .expr_as(partition_count(Col::FileId), Pronoun::L)
+            .expr_as(partition_count(Pronoun::Key), Pronoun::L)
             .expr_as(partition_count(Col::ItemId), Pronoun::R)
             .from_subquery(distinct_pairs, Pronoun::Deduped)
             .to_owned();
 
         Query::select()
-            .columns([Col::FileId, Col::ItemId])
+            .column(Pronoun::Key)
+            .column(Col::ItemId)
             .from_subquery(counted, Pronoun::Sub)
             .and_where(Expr::col(Pronoun::L).eq(1i64))
             .and_where(Expr::col(Pronoun::R).eq(1i64))
@@ -622,8 +637,8 @@ impl DiffAuditor {
             .join(
                 JoinType::LeftJoin,
                 Pronoun::Pairs,
-                Expr::col((Pronoun::Stage1, Col::FileId))
-                    .eq(Expr::col((Pronoun::Pairs, Col::FileId))),
+                scanned_file_key(Pronoun::Stage1)
+                    .eq(Expr::col((Pronoun::Pairs, Pronoun::Key))),
             )
             .and_where(Expr::col((Pronoun::Stage1, Col::ItemId)).is_null())
             .to_owned();

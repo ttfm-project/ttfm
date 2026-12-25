@@ -90,6 +90,12 @@ pub struct EditConfig {
     pub on_hardlink: Option<HardlinkPolicy>,
     #[serde(default)]
     pub on_include_dir: Option<IncludeDirPolicy>,
+    /// `itemdata:` で開くテキストエディタのコマンド
+    #[serde(default)]
+    pub text_editor: Option<String>,
+    /// `itemdata::` で開くバイナリエディタのコマンド
+    #[serde(default)]
+    pub binary_editor: Option<String>,
     #[serde(default = "default_skip_scope")]
     pub skip_scope: SkipScope,
 }
@@ -109,6 +115,8 @@ impl Default for EditConfig {
             on_conflict: None,
             on_hardlink: None,
             on_include_dir: None,
+            text_editor: None,
+            binary_editor: None,
             skip_scope: default_skip_scope(),
         }
     }
@@ -728,6 +736,8 @@ mimetype = true"#;
         assert_eq!(config.edit.on_conflict, None);
         assert_eq!(config.edit.on_hardlink, None);
         assert_eq!(config.edit.skip_scope, SkipScope::Item);
+        assert_eq!(config.edit.text_editor, None);
+        assert_eq!(config.edit.binary_editor, None);
     }
 
     #[test]
@@ -745,13 +755,18 @@ skip_scope = "fs_only""#;
     }
 
     #[test]
-    fn on_include_dir_is_read_from_the_edit_table() {
-        let config: Config =
-            toml::from_str("[edit]\non_include_dir = \"recursive\"\n").unwrap();
+    fn directory_policy_and_editors_are_read_from_the_edit_table() {
+        let config: Config = toml::from_str(
+            "[edit]\non_include_dir = \"recursive\"\n\
+             text_editor = \"code -w\"\nbinary_editor = \"hexedit\"\n",
+        )
+        .unwrap();
         assert_eq!(
             config.edit.on_include_dir,
             Some(IncludeDirPolicy::Recursive)
         );
+        assert_eq!(config.edit.text_editor.as_deref(), Some("code -w"));
+        assert_eq!(config.edit.binary_editor.as_deref(), Some("hexedit"));
     }
 
     #[test]

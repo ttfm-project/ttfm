@@ -1,6 +1,15 @@
 edit_query = ${ SOI ~ WHITESPACE* ~ tag_tpl ~ (separator ~ tag_tpl)* ~ WHITESPACE* ~ EOI }
 separator  = _{ WHITESPACE+ ~ ("|" ~ WHITESPACE+)? }
-tag_tpl    = ${ type_tpl ~ ":" ~ label_tpl? }
+tag_tpl    = ${ itemdata_tpl | type_tpl ~ ":" ~ label_tpl? }
+
+itemdata_tpl  = ${ itemdata_type ~ (file_mark ~ label_tpl? | data_mark ~ (encoded | label_tpl)?) }
+itemdata_type = { "itemdata" }
+file_mark     = { ":::" }
+data_mark     = { "::" }
+encoded       = ${ encoding ~ "(" ~ encoded_body ~ ")" }
+encoding      = @{ ASCII_ALPHANUMERIC+ }
+encoded_body  = @{ (!")" ~ ANY)* }
+
 type_tpl   = ${ quoted_tpl | (braced | identifier)+ }
 label_tpl  = ${ quoted_tpl | (item_id_literal ~ &(WHITESPACE | ")" | EOI)) | (braced | unquoted_tag_string)+ }
 

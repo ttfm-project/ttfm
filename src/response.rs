@@ -585,6 +585,12 @@ impl Item {
                 if !type_values.is_empty() {
                     return type_values;
                 }
+                if matches!(self.item_kind, ItemKind::Type | ItemKind::Tag) {
+                    return vec![of(
+                        SType::Type,
+                        Bitical::String(self.item_kind.as_str().to_string()),
+                    )];
+                }
 
                 // 2. なければ従来の挙動（存在する全てのタグ種を返す）
                 let mut lab_vals = Vec::new();

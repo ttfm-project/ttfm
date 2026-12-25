@@ -21,6 +21,7 @@ use super::fs_operate::{
     CreateSource, Place,
 };
 use super::modify::{self, ResolvedNode};
+use super::new_data::{itemfile_type_of, Slot, UserType};
 use super::new_item::{blank, node_of};
 use super::new_target::{provisional_name, NewTarget};
 use super::parse::{EditQuery, EditQueryLeaf};
@@ -183,7 +184,7 @@ fn copy_request(
         place,
         members,
         carried: vec![],
-        is_gztext: false,
+        user_type: UserType::Unchanged,
     }
 }
 
@@ -198,6 +199,7 @@ fn stored_nodes(
                 tag_type: t.tag_type(),
                 label: Some(t.label.clone()),
                 strategy,
+                source: None,
             })
         })
         .collect()
@@ -464,12 +466,10 @@ impl Decal<'_> {
                 .to_string_lossy()
                 .into_owned();
             let item = blank(Origin::File);
-            let is_gztext =
-                giver.item.get_tag_value("itemfile_type").as_deref()
-                    == Some("gztext");
             let mut req =
                 copy_request(&item, path, Place::Itemfile(filename), vec![]);
-            req.is_gztext = is_gztext;
+            req.user_type =
+                Slot::of(&giver.item, path.to_path_buf()).inherited_type();
             draft.creates.push(req);
             draft.push(item, tags_for([*giver], false));
         }
@@ -605,22 +605,14 @@ impl Decal<'_> {
                 }
                 file_targets.push(to.clone());
                 let item = blank(Origin::File);
-                let is_gztext =
-                    s.item.get_tag_value("itemfile_type").as_deref()
-                        == Some("gztext");
-                if is_gztext && !to.to_string_lossy().ends_with(".gz") {
-                    bail!(
-                        "copying gztext itemfile to a path requires \
-                         a '.gz' extension: {}",
-                        to.display()
-                    );
+                let mut request =
+                    copy_request(&item, from, Place::Path(to.clone()), vec![]);
+                if itemfile_type_of(&s.item).is_some() {
+                    let recode =
+                        Slot::of(&s.item, from.clone()).recode_to(&to)?;
+                    request.source = CreateSource::recoded(from, recode);
                 }
-                draft.creates.push(copy_request(
-                    &item,
-                    from,
-                    Place::Path(to),
-                    vec![],
-                ));
+                draft.creates.push(request);
                 draft.push(item, tags_for([s], false));
             }
         }

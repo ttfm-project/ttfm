@@ -21,17 +21,11 @@ use crate::indexing::indexer::{
 };
 use crate::tag::TagRegistry;
 use crate::types::{Bitical, Biticals, FileRef, ItemId, Origin};
-use crate::util::DotOk;
+use crate::util::{is_not_found, DotOk};
 use anyhow::Result;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::path::Path;
-
-/// 指定されたエラーが「ファイルが見つからない」ことに起因するか判定します。
-fn is_not_found(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<std::io::Error>()
-        .map_or(false, |io_e| io_e.kind() == std::io::ErrorKind::NotFound)
-}
 
 // ========================================================
 // Triage Phase Orchestrator
@@ -57,22 +51,22 @@ pub(crate) fn run_triage(
     let raw_values =
         triager.extract_all(to_process, &counter, total, on_progress)?;
 
-    // 2. 新規（既存 ID 無し）の分だけ、file_ref（inode）単位で重複排除してから
-    //    db に一括採番を依頼する。同じ file_ref（ハードリンク）には同じ id を渡す。
-    let mut new_refs: Vec<FileRef> = raw_values
+    // 2. 新規（既存 ID 無し）の分だけ、FileKey 単位で重複排除してから
+    //    db に一括採番を依頼する。ハードリンクどうしには同じ id を渡す。
+    let mut new_keys: Vec<FileKey> = raw_values
         .iter()
         .filter(|r| r.existing_id.is_none())
-        .map(|r| r.file_ref)
+        .map(|r| r.file_key.clone())
         .collect();
-    new_refs.sort();
-    new_refs.dedup();
+    new_keys.sort();
+    new_keys.dedup();
     let new_ids =
-        allocate_file_ids(store, new_refs.len(), reserved_max_itemfile_id)?;
-    let by_file_ref: FxHashMap<FileRef, i64> =
-        new_refs.into_iter().zip(new_ids).collect();
+        allocate_file_ids(store, new_keys.len(), reserved_max_itemfile_id)?;
+    let by_file_key: FxHashMap<FileKey, i64> =
+        new_keys.into_iter().zip(new_ids).collect();
 
     // 3. ID の割当
-    let results = triager.assemble_records(raw_values, &by_file_ref)?;
+    let results = triager.assemble_records(raw_values, &by_file_key)?;
 
     // 4. 移動のみ (DirChanged) のエントリからパス依存メタデータのみを抽出 (base_tags をスキップ)
     let raw_dir_changed = triager.extract_all_dir_changed(
@@ -188,7 +182,7 @@ impl<'a> ItemTriager<'a> {
         )
     }
 
-    /// ファイルからタグを抽出し、元のハッシュ値・inode（file_ref）・ID をセットにして返します。
+    /// ファイルからタグを抽出し、元のハッシュ値・FileKey・ID をセットにして返します。
     fn extract_with_hash(
         &self,
         existing_id: Option<ItemId>,
@@ -196,7 +190,7 @@ impl<'a> ItemTriager<'a> {
     ) -> Result<Option<ExtractedRow>> {
         let path = &entry.entry.path.value;
         let hashes = Hashes(entry.hash, entry.basename_hash);
-        let file_ref = entry.entry.inode.value;
+        let file_key = FileKey::of(&entry.entry);
         let btime = entry.btime;
 
         match self.extract_single_file(path)? {
@@ -204,7 +198,7 @@ impl<'a> ItemTriager<'a> {
                 existing_id,
                 values,
                 hashes,
-                file_ref,
+                file_key,
                 btime,
             })),
             None => Ok(None),
@@ -250,7 +244,7 @@ impl<'a> ItemTriager<'a> {
     ) -> Result<Option<ExtractedRow>> {
         let path = &entry.entry.path.value;
         let hashes = Hashes(entry.hash, entry.basename_hash);
-        let file_ref = entry.entry.inode.value;
+        let file_key = FileKey::of(&entry.entry);
         let btime = entry.btime;
 
         match self.extract_single_file_location_only(path)? {
@@ -258,7 +252,7 @@ impl<'a> ItemTriager<'a> {
                 existing_id,
                 values,
                 hashes,
-                file_ref,
+                file_key,
                 btime,
             })),
             None => Ok(None),
@@ -288,7 +282,7 @@ impl<'a> ItemTriager<'a> {
     pub(crate) fn assemble_records(
         &self,
         all_values: Vec<ExtractedRow>,
-        by_file_ref: &FxHashMap<FileRef, i64>,
+        by_file_key: &FxHashMap<FileKey, i64>,
     ) -> Result<Vec<TaggingResult>> {
         let columns = self.registry.get_all_columns();
 
@@ -297,7 +291,7 @@ impl<'a> ItemTriager<'a> {
             .map(|r| {
                 let id = match r.existing_id {
                     Some(id) => id,
-                    None => ItemId::from(by_file_ref[&r.file_ref]),
+                    None => ItemId::from(by_file_key[&r.file_key]),
                 };
                 self.triage_item(id, r.values, r.hashes, r.btime, &columns)
             })
@@ -329,7 +323,7 @@ impl<'a> ItemTriager<'a> {
     pub(crate) fn triage_itemfiles(
         &self,
         entries: Vec<(ItemId, std::path::PathBuf)>,
-        user_gztext_ids: &rustc_hash::FxHashSet<i64>,
+        user_typed_ids: &rustc_hash::FxHashSet<i64>,
     ) -> Result<Vec<TaggingResult>> {
         use path_slash::PathExt as _;
         let columns = self.registry.get_all_columns();
@@ -361,7 +355,7 @@ impl<'a> ItemTriager<'a> {
                 tag_type: crate::types::SType::Itemfile.as_str().to_string(),
                 value: Bitical::String(path.to_slash_lossy().to_string()),
             });
-            if !user_gztext_ids.contains(&id.as_i64()) {
+            if !user_typed_ids.contains(&id.as_i64()) {
                 let ft = match crate::itemdata::detect_itemfile_type(&path) {
                     Ok(ft) => ft,
                     Err(err) if is_not_found(&err) => continue,
@@ -381,8 +375,8 @@ impl<'a> ItemTriager<'a> {
     }
 }
 
-/// Loads `item_id`s that have a user-origin `itemfile_type:gztext` tag.
-pub(crate) fn load_user_gztext_item_ids(
+/// Loads `item_id`s that have a user-origin `itemfile_type:` tag.
+pub(crate) fn load_user_itemfile_type_ids(
     store: &Store,
 ) -> Result<rustc_hash::FxHashSet<i64>> {
     use crate::db::{Col, Tbl};
@@ -399,7 +393,6 @@ pub(crate) fn load_user_gztext_item_ids(
             Tbl::UserTags,
         )
         .and_where(Expr::col(Col::Type).eq("itemfile_type"))
-        .and_where(Expr::col(Col::LabelStr).eq("gztext"))
         .to_string(PostgresQueryBuilder);
     let mut stmt = store.conn.prepare(&sql)?;
     let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
@@ -416,11 +409,27 @@ pub(crate) fn load_user_gztext_item_ids(
 
 pub(crate) struct Hashes(pub(crate) ScanHash, pub(crate) ScanHash);
 
+/// 新規ファイルを同じアイテムとみなす単位。識別子を取得できないファイルはパスごとに分ける。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum FileKey {
+    Ref(FileRef),
+    Path(String),
+}
+
+impl FileKey {
+    fn of(entry: &crate::indexing::ScanEntry) -> Self {
+        match entry.inode.value {
+            Some(file_ref) => Self::Ref(file_ref),
+            None => Self::Path(entry.path.value.clone()),
+        }
+    }
+}
+
 pub(crate) struct ExtractedRow {
     pub(crate) existing_id: Option<ItemId>,
     pub(crate) values: Biticals,
     pub(crate) hashes: Hashes,
-    pub(crate) file_ref: FileRef,
+    pub(crate) file_key: FileKey,
     pub(crate) btime: Option<i64>,
 }
 
@@ -677,28 +686,28 @@ mod tests {
     fn test_assemble_records_id_reuse() {
         let registry = TagRegistry::new();
         let triager = ItemTriager::new(&registry);
-        let new_file_ref = FileRef::from_u64_pair(0, 2);
+        let new_file_key = FileKey::Ref(FileRef::from_u64_pair(0, 2));
         let input = vec![
             ExtractedRow {
                 existing_id: Some(ItemId::from(100)),
                 values: vec![],
                 hashes: Hashes(ScanHash(1), ScanHash(11)),
-                file_ref: FileRef::from_u64_pair(0, 1),
+                file_key: FileKey::Ref(FileRef::from_u64_pair(0, 1)),
                 btime: Some(10),
             },
             ExtractedRow {
                 existing_id: None,
                 values: vec![],
                 hashes: Hashes(ScanHash(2), ScanHash(22)),
-                file_ref: new_file_ref,
+                file_key: new_file_key.clone(),
                 btime: Some(20),
             },
         ];
-        let by_file_ref: FxHashMap<FileRef, i64> =
-            [(new_file_ref, 501)].into_iter().collect();
+        let by_file_key: FxHashMap<FileKey, i64> =
+            [(new_file_key, 501)].into_iter().collect();
 
-        // 採番済み id（db 役割）を渡すと、新規エントリへ file_ref 経由で配られる。
-        let results = triager.assemble_records(input, &by_file_ref).unwrap();
+        // 採番済み id（db 役割）を渡すと、新規エントリへ file_key 経由で配られる。
+        let results = triager.assemble_records(input, &by_file_key).unwrap();
 
         assert_eq!(results[0].entity_row.id, 100, "Should reuse existing ID");
         assert_eq!(results[1].entity_row.id, 501, "Should use allocated ID");

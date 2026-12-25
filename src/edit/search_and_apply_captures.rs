@@ -449,7 +449,11 @@ fn materialise(parsed: &EditQuery, bindings: &Captured) -> Vec<EditQueryNode> {
             },
             None => None,
         };
-        out.push(EditQueryNode { tag_type, label });
+        out.push(EditQueryNode {
+            tag_type,
+            label,
+            source: n.source.clone(),
+        });
     }
     out
 }

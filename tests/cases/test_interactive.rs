@@ -160,6 +160,53 @@ fn test_interactive_tag_requires_quotes_and_error_message() {
 }
 
 #[test]
+fn an_edit_error_shows_its_cause_and_keeps_the_results_until_writing_starts() {
+    let (store, registry, _dir, root) = setup_env(&["sample.txt"]);
+    let missing = root.join("missing.txt");
+    let cause = std::fs::File::open(&missing).unwrap_err().to_string();
+    let missing = missing.display();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".gitignore"), "*.log").unwrap();
+    let ignored = repo.join("x.log");
+    let run = |edits: &str| {
+        let input = Cursor::new(format!("s extension:txt\n{edits}\nn\nq\nq\n"));
+        let mut err_out = Vec::new();
+        run_interactive_stream(
+            &store,
+            &registry,
+            &Config::default(),
+            WriteOptions::default(),
+            None,
+            input,
+            &mut Vec::new(),
+            &mut err_out,
+            true,
+        )
+        .unwrap();
+        String::from_utf8(err_out).unwrap()
+    };
+
+    let err = run(&format!(
+        "t \"new::\" itemdata:::\"{missing}\"\n\
+         u \"extension:txt\" size:\n\
+         r \"filename:sample.txt\" size:5\n\
+         d \"filename:sample.txt\" \"*:\" project:"
+    ));
+    assert!(
+        err.contains(&format!("Error: cannot read {missing}: {cause}")),
+        "{err}"
+    );
+    assert_eq!(err.matches("Error: ").count(), 4, "{err}");
+    assert!(!err.contains("unavailable before searching"), "{err}");
+
+    let err = run(&format!("t \"new:::{}\" project:A", ignored.display()));
+    assert!(ignored.exists(), "{err}");
+    assert_eq!(err.matches("Error: created").count(), 1, "{err}");
+    assert!(err.contains("unavailable before searching"), "{err}");
+}
+
+#[test]
 fn test_interactive_untag_rejects_empty_quotes() {
     let (store, registry, _dir, _root) = setup_env(&["sample.txt"]);
     let input = Cursor::new(b"s extension:txt\nu \"extension:txt\" \"\"\nq\n");

@@ -740,6 +740,49 @@ mod tests {
         Ok(())
     }
 
+    fn assert_cache_matches_live(
+        store: &Store,
+        registry: &TagRegistry,
+        query: &str,
+    ) -> Result<SearchResponse> {
+        let live =
+            search_nowarn(store, registry, query, SearchOptions::default())?;
+        let cid = uuid::Uuid::new_v4().to_string();
+        run_cache_worker(store.db_dir.clone(), &cid, query)?;
+        let cached = search_nowarn(
+            store,
+            registry,
+            query,
+            SearchOptions {
+                cid: Some(cid.clone()),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(cached.cid, Some(cid), "{query}: cache was not used");
+
+        let rows = |res: &SearchResponse| -> Vec<_> {
+            res.results
+                .iter()
+                .map(|r| {
+                    let has_item_tag = r.tags.entries.iter().any(|e| {
+                        e.typed_tag.tag_type()
+                            == crate::types::TagType::from("item")
+                    });
+                    (
+                        (!r.id.is_volatile()).then_some(r.id),
+                        r.item_kind.clone(),
+                        r.raw_repr(),
+                        r.representative.display_nvalue(),
+                        has_item_tag,
+                    )
+                })
+                .collect()
+        };
+        assert!(!live.results.is_empty(), "{query}: no results to compare");
+        assert_eq!(rows(&cached), rows(&live), "{query}");
+        Ok(live)
+    }
+
     #[test]
     fn test_projection_cache_consistency() -> Result<()> {
         use crate::types::ItemKind;
@@ -747,97 +790,32 @@ mod tests {
         let dir = tempdir()?;
         let root = dir.path();
         let db_dir = root.join("db");
-        std::fs::create_dir(&db_dir)?;
+        std::fs::create_dir_all(&db_dir)?;
+        std::fs::create_dir(root.join("sub"))?;
 
-        File::create(root.join("main.rs"))?;
-        File::create(root.join("another.rs"))?;
-        File::create(root.join("test.txt"))?;
+        std::fs::write(root.join("main.rs"), "1")?;
+        std::fs::write(root.join("another.rs"), "22")?;
+        std::fs::write(root.join("test.txt"), "333")?;
+        std::fs::write(root.join("sub/note.txt"), "4444")?;
 
-        let (store, registry, cache) = setup(&db_dir)?;
+        let (store, registry, _cache) = setup(&db_dir)?;
         Indexer::new(&store, &registry).run_single(root, None, false)?;
 
-        let query = "extension:";
+        let live = assert_cache_matches_live(&store, &registry, "extension:")?;
+        assert!(live.results.iter().all(|r| {
+            r.item_kind == ItemKind::Volatile
+                && r.tags.entries.iter().any(|e| {
+                    e.typed_tag.tag_type()
+                        == crate::types::TagType::from("item")
+                })
+        }));
 
-        let res_db =
-            search_nowarn(&store, &registry, query, SearchOptions::default())?;
-        assert!(!res_db.results.is_empty());
-        assert!(res_db.results.iter().any(|r| r
-            .tags
-            .entries
-            .iter()
-            .any(|e| e.typed_tag.tag_type()
-                == crate::types::TagType::from("item"))));
-        assert!(res_db
-            .results
-            .iter()
-            .all(|r| r.item_kind == ItemKind::Volatile));
-
-        let cid = "test-proj-cache-cid";
-        run_cache_worker(store.db_dir.clone(), cid, query)?;
-
-        let cache_path = cache.path_for(cid);
-        assert!(cache_path.exists());
-
-        let res_cache = search_nowarn(
-            &store,
-            &registry,
-            query,
-            SearchOptions {
-                cid: Some(cid.to_string()),
-                ..Default::default()
-            },
-        )?;
-
-        let db_has_item_tag = res_db.results.iter().any(|r| {
-            r.tags.entries.iter().any(|e| {
-                e.typed_tag.tag_type() == crate::types::TagType::from("item")
-            })
-        });
-        let cache_has_item_tag = res_cache.results.iter().any(|r| {
-            r.tags.entries.iter().any(|e| {
-                e.typed_tag.tag_type() == crate::types::TagType::from("item")
-            })
-        });
-        assert_eq!(
-            db_has_item_tag, cache_has_item_tag,
-            "item: tag presence mismatch"
-        );
-        assert_eq!(
-            res_db.results.len(),
-            res_cache.results.len(),
-            "Result length mismatch"
-        );
-
-        for (i, (db_item, cache_item)) in res_db
-            .results
-            .iter()
-            .zip(res_cache.results.iter())
-            .enumerate()
-        {
-            assert_eq!(
-                db_item.item_kind, cache_item.item_kind,
-                "item_kind mismatch at index {}",
-                i
-            );
-            assert_eq!(
-                db_item.raw_repr(),
-                cache_item.raw_repr(),
-                "representative mismatch at index {}",
-                i
-            );
-            if !db_item.id.is_volatile() {
-                assert_eq!(
-                    db_item.id, cache_item.id,
-                    "id mismatch at index {}",
-                    i
-                );
-            } else {
-                assert!(
-                    cache_item.id.is_volatile(),
-                    "id mismatch at index {} (expected volatile)",
-                    i
-                );
-            }
+        for query in [
+            "(parentdir: &: count()) & extension:txt",
+            "(parentdir: &: count()) - extension:rs",
+            "(parentdir: &: count() :> 3) & extension:txt",
+        ] {
+            assert_cache_matches_live(&store, &registry, query)?;
         }
 
         Ok(())

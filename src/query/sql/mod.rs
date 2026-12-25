@@ -28,38 +28,28 @@ mod scalar;
 pub(crate) mod schema_pieces;
 pub(crate) mod util;
 use agg_pieces::{
-    agg_expr, build_agg, build_agg_calc_eav_expr, build_agg_calc_expr,
-    build_agg_calc_subquery, build_agg_calc_subquery_nest, build_agg_nest,
-    build_agg_operand_eav_expr, build_nest_pivot_cte,
-    build_nest_pivot_cte_no_agg, build_nvalue_cte, build_nvalue_cte_nest,
-    build_nvalue_standalone_subquery, group_nvalue_expr, nest_key_alias,
-    resolve_count_target, NestPivot,
-};
-#[cfg(test)]
-use agg_pieces::{
-    build_agg_operand_expr, build_resolved_operand_expr_for_arithmetic,
+    build_agg, build_group_nvalue_sql, build_item_group_nvalues,
+    build_nest_rows, build_scalar_agg, context_scope, nest_key_alias,
+    resolve_count_target, resolve_proj_operand_parts, same_group, term_alias,
 };
 use boolean::{
     build_boolean_sql, build_label_set_op_pick_sql, build_resolved_and_sql,
     build_resolved_diff_sql, build_resolved_or_sql,
 };
-use calc_pieces::{
-    build_calculation_eav_expr, build_calculation_expr, fold_simple_operand,
-};
+use calc_pieces::{tag_condition, ValueRows};
 use low_dispatcher::try_dispatch_common;
 use nest::{
-    build_merged_nest_match_sql, build_nest_match_sql,
-    build_nest_nest_match_sql,
+    build_chained_comparison_sql, build_nest_match_sql,
+    build_nest_nest_match_sql, label_set_operand, label_set_rows,
 };
 pub use pick::{
     build_pick, build_pick_agg, build_pick_nest, AggPickNode, BuildPick,
     NestPickNode, PickNode, SimplePickNode,
 };
 pub use precompute::{
-    build_aggregation_context, build_aggregation_context_for_agg,
-    build_aggregation_context_for_operand, build_nest_context,
-    build_nest_context_for_operand, needs_aggregation_context,
-    needs_nest_context,
+    build_aggregation_context, build_aggregation_context_for_operand,
+    build_nest_context, build_nest_context_for_operand,
+    needs_aggregation_context, needs_nest_context, uses_aggregation,
 };
 use scalar::{
     build_column_match_in_sql, build_column_match_not_in_sql,
@@ -70,8 +60,7 @@ use scalar::{
 };
 use util::*;
 pub(crate) use util::{
-    build_label_grouping_expr, build_label_grouping_expr_for_row,
-    build_label_grouping_match_cond, build_label_grouping_match_cond_for_row,
+    build_label_grouping_expr, build_label_grouping_match_cond,
 };
 pub use util::{to_tag_condition, AggregationContext, NestContext};
 
@@ -197,6 +186,22 @@ fn build_fetch_items_keys_sql(
         .to_owned()
 }
 
+/// 全アイテムのタグの行を返します。
+pub fn build_flat_rows_sql(
+    src: &Src,
+    query_node: &QueryNode,
+) -> SelectStatement {
+    Query::select()
+        .columns(Col::raw_tag_row_columns())
+        .column(Col::Rank)
+        .from(src)
+        .and_where(to_tag_condition(query_node).into())
+        .order_by(Col::Rank, sea_query::Order::Desc)
+        .order_by(Col::ItemId, sea_query::Order::Desc)
+        .to_owned()
+}
+
+/// 条件に合うアイテムのタグの行を返します。
 pub fn build_flat_table_sql(
     src: &Src,
     pick: &PickNode<'_>,
@@ -204,14 +209,10 @@ pub fn build_flat_table_sql(
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> SelectStatement {
-    let pick_sql = pick.build_pick();
-    let tagcond = to_tag_condition(query_node);
-
-    // 1. まず ID を絞り込むためのサブクエリを構築
     let mut id_query = Query::select();
     id_query
         .column(Col::ItemId)
-        .from_subquery(pick_sql.to_owned(), Pk)
+        .from_subquery(pick.build_pick(), Pk)
         .order_by(Col::Rank, sea_query::Order::Desc)
         .order_by(Col::ItemId, sea_query::Order::Desc);
 
@@ -222,16 +223,9 @@ pub fn build_flat_table_sql(
         id_query.offset(o as u64);
     }
 
-    let mut q = Query::select();
-    q.columns(Col::raw_tag_row_columns())
-        .column(Col::Rank)
-        .from(src)
+    build_flat_rows_sql(src, query_node)
         .and_where(Expr::col(Col::ItemId).in_subquery(id_query))
-        .and_where(tagcond.into())
-        .order_by(Col::Rank, sea_query::Order::Desc)
-        .order_by(Col::ItemId, sea_query::Order::Desc);
-
-    q
+        .to_owned()
 }
 
 /// すべてのクエリ種別に対する統一 SQL エントリポイント。
@@ -335,8 +329,7 @@ pub fn build_fetch_sql(
         | ResolvedNode::AggregationCalculationMatch { .. }
         | ResolvedNode::AggregationTagMatch { .. }
         | ResolvedNode::ScalarMatch { .. }
-        | ResolvedNode::NestMatch { .. }
-        | ResolvedNode::MergedNestMatch { .. }) => {
+        | ResolvedNode::NestMatch { .. }) => {
             return Ok(build_boolean_sql(src, node, storage));
         }
         // CalculationMatch: タグ参照なし（純スカラー・集約のみ）→ boolean
@@ -347,6 +340,11 @@ pub fn build_fetch_sql(
                 &resolver.resolved_query,
                 storage,
             ));
+        }
+        ResolvedNode::CalculationCalculationMatch { .. }
+            if query.is_boolean_only() =>
+        {
+            return Ok(build_boolean_sql(src, query, storage));
         }
         // NestNestMatch のうち Comparison + Literal 右辺は存在確認ブーリアン
         ResolvedNode::NestNestMatch {
@@ -557,9 +555,8 @@ mod tests {
             ])));
 
         let storage = DefinitionStorage::default();
-        let agg_ctx =
-            build_aggregation_context_for_agg(&Src::OneView, &agg, &storage);
-        let sql = build_agg(&Src::OneView, &agg, &agg_ctx);
+        let node = ResolvedNode::Aggregation(agg);
+        let sql = PickNode::new(&Src::OneView, &node, &storage).build_pick();
         let sql_str = sql.to_string(PostgresQueryBuilder);
 
         // アイテム数を数えるので COUNT(DISTINCT "item_id")
@@ -591,7 +588,8 @@ mod tests {
             }),
         };
 
-        let sql = build_agg(&Src::OneView, &agg, &AggregationContext::new());
+        let sql =
+            build_agg(&Src::OneView, &agg, &AggregationContext::new(), None);
         let sql_str = sql.to_string(PostgresQueryBuilder);
 
         // サブクエリ形式: SUM("val")
@@ -639,9 +637,8 @@ mod tests {
         };
 
         let storage = DefinitionStorage::default();
-        let agg_ctx =
-            build_aggregation_context_for_agg(&Src::OneView, &agg, &storage);
-        let sql = build_agg(&Src::OneView, &agg, &agg_ctx);
+        let node = ResolvedNode::Aggregation(agg);
+        let sql = PickNode::new(&Src::OneView, &node, &storage).build_pick();
         let sql_str = sql.to_string(PostgresQueryBuilder);
 
         // サブクエリ形式: SUM("val")
@@ -668,7 +665,10 @@ mod tests {
             right: ResolvedOperand::Literal(Label::from(2)),
         };
 
-        let expr = build_agg_calc_expr(&calc, &AggregationContext::new());
+        let agg_ctx = AggregationContext::new();
+        let expr =
+            ValueRows::of_calculation(&Src::OneView, &calc, &agg_ctx, None)
+                .calculation_expr(&calc);
         let sql_str = format!("{:?}", expr);
 
         // SQL式に加算演算が含まれていることを確認
@@ -684,7 +684,9 @@ mod tests {
         use crate::types::Label;
 
         let operand = ResolvedOperand::Literal(Label::from(42));
-        let expr = build_agg_operand_expr(&operand, &AggregationContext::new());
+        let agg_ctx = AggregationContext::new();
+        let expr = ValueRows::new(&Src::OneView, &[&operand], &agg_ctx, None)
+            .expr(&operand, false);
         let sql_str = format!("{:?}", expr);
 
         // 数値リテラルが含まれていることを確認
@@ -724,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_resolved_operand_expr_for_arithmetic_boolean_cast() {
+    fn test_value_rows_cast_boolean_to_integer() {
         use crate::db::BiticalType;
         use crate::query::lens_resolver::ResolvedOperand;
         use crate::types::TagType;
@@ -733,10 +735,10 @@ mod tests {
         let lit_bool = ResolvedOperand::Literal(crate::types::Label::other(
             crate::types::Bitical::Boolean(true),
         ));
-        let expr_lit = build_resolved_operand_expr_for_arithmetic(
-            &lit_bool,
-            &AggregationContext::new(),
-        );
+        let agg_ctx = AggregationContext::new();
+        let expr_lit =
+            ValueRows::new(&Src::OneView, &[&lit_bool], &agg_ctx, None)
+                .expr(&lit_bool, false);
         let sql_lit = sea_query::Query::select()
             .expr(expr_lit)
             .to_string(sea_query::PostgresQueryBuilder);
@@ -759,10 +761,9 @@ mod tests {
             ),
             bitical_type: BiticalType::Boolean,
         };
-        let expr_tag = build_resolved_operand_expr_for_arithmetic(
-            &tag_bool,
-            &AggregationContext::new(),
-        );
+        let expr_tag =
+            ValueRows::new(&Src::OneView, &[&tag_bool], &agg_ctx, None)
+                .expr(&tag_bool, false);
         let sql_tag = sea_query::Query::select()
             .expr(expr_tag)
             .to_string(sea_query::PostgresQueryBuilder);

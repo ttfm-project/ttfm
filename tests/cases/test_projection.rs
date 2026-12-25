@@ -247,14 +247,14 @@ define_cases! {
             std::fs::write(dir.join("b.txt"), b"b")?;
             Ok(())
         },
-        tags: &[("a.txt", "name:42"), ("b.txt", "name:abc")],
+        tags: &[("a.txt", "name:4217"), ("b.txt", "name:abc")],
         query: "extension:txt & name: &: count(extension:txt)",
         assert: |res, _dir| {
             let mut labels: Vec<String> = res.results.iter().map(|r| r.raw_repr()).collect();
             labels.sort();
-            assert_eq!(labels, ["42", "abc"]);
-            let r42 = res.results.iter().find(|r| r.raw_repr() == "42").unwrap();
-            assert_eq!(get_nvalue(r42).as_deref(), Some("1"));
+            assert_eq!(labels, ["4217", "abc"]);
+            let r4217 = res.results.iter().find(|r| r.raw_repr() == "4217").unwrap();
+            assert_eq!(get_nvalue(r4217).as_deref(), Some("1"));
             Ok(())
         },
     },

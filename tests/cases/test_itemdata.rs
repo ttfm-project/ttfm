@@ -16,11 +16,18 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::cases::{find, one, setup, tag, untag, values};
+use ttfm::cli::format::{print_results_with_options, FormatOptions};
 use ttfm::itemdata::{read_itemdata, MAX_ITEMDATA_BYTES};
 use ttfm::types::{ItemKind, Origin};
 
 fn itemfile_path_of(item: &ttfm::response::Item) -> std::path::PathBuf {
     std::path::PathBuf::from(item.get_tag_value("itemfile").unwrap())
+}
+
+fn body_of(item: &ttfm::response::Item) -> String {
+    let is_gztext = values(item, "itemfile_type") == ["gztext"];
+    read_itemdata(&itemfile_path_of(item), is_gztext, MAX_ITEMDATA_BYTES)
+        .unwrap()
 }
 
 #[test]
@@ -41,23 +48,15 @@ fn new_itemdata_creates_itemfile_and_promotes_item_kind_item() {
     assert_eq!(promoted.item_kind, ItemKind::File);
     assert_eq!(promoted.origin(), Origin::File);
     assert_eq!(resp.renumbered, [(plain.id, promoted.id)]);
-    assert_eq!(values(&promoted, "itemfile_type"), ["text"]);
-    assert_eq!(
-        read_itemdata(&itemfile_path_of(&promoted), false, MAX_ITEMDATA_BYTES)
-            .unwrap(),
-        "hello"
-    );
+    assert_eq!(values(&promoted, "itemfile_type"), ["gztext"]);
+    assert_eq!(body_of(&promoted), "hello");
 
     // new:: itemdata:"..." creates directly as File(n) Itemfile
     tag(&store, &registry, "new::", "project:Q itemdata:\"direct\"").unwrap();
     let direct = one(&store, &registry, "project:Q");
     assert_eq!(direct.origin(), Origin::File);
-    assert_eq!(values(&direct, "itemfile_type"), ["text"]);
-    assert_eq!(
-        read_itemdata(&itemfile_path_of(&direct), false, MAX_ITEMDATA_BYTES)
-            .unwrap(),
-        "direct"
-    );
+    assert_eq!(values(&direct, "itemfile_type"), ["gztext"]);
+    assert_eq!(body_of(&direct), "direct");
 
     // new::/a.txt itemdata:"..." and existing path: + itemdata: error
     let dst = root.join("created.txt");
@@ -108,22 +107,19 @@ fn itemfile_type_conversion_and_untag_itemdata_work() {
         &store,
         &registry,
         "new:::",
-        "project:T name:t.txt itemdata:\"abc\"",
+        "project:T name:t.txt itemdata:\"abc\" itemfile_type:text",
     )
     .unwrap();
     let item = one(&store, &registry, "project:T");
-    let slot_name = itemfile_path_of(&item)
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .to_string();
 
-    // text -> gztext keeps slot filename
+    assert!(itemfile_path_of(&item).ends_with("t.txt"));
+
+    // text -> gztext adds .gz to the slot filename
     tag(&store, &registry, "project:T", "itemfile_type:gztext").unwrap();
     let gz = one(&store, &registry, "project:T");
     assert_eq!(values(&gz, "itemfile_type"), ["gztext"]);
     let gz_path = itemfile_path_of(&gz);
-    assert_eq!(gz_path.file_name().unwrap().to_string_lossy(), slot_name);
+    assert!(gz_path.ends_with("t.txt.gz"));
     assert_eq!(
         read_itemdata(&gz_path, true, MAX_ITEMDATA_BYTES).unwrap(),
         "abc"
@@ -134,23 +130,12 @@ fn itemfile_type_conversion_and_untag_itemdata_work() {
     let emptied = one(&store, &registry, "project:T");
     assert_eq!(values(&emptied, "itemfile_type"), ["gztext"]);
     assert!(std::fs::metadata(itemfile_path_of(&emptied)).unwrap().len() > 0);
-    assert_eq!(
-        read_itemdata(&itemfile_path_of(&emptied), true, MAX_ITEMDATA_BYTES)
-            .unwrap(),
-        ""
-    );
+    assert_eq!(body_of(&emptied), "");
 
     // untag itemfile_type: errors
     assert!(untag(&store, &registry, "project:T", "itemfile_type:").is_err());
 
-    // gztext path: restore requires .gz suffix and removes user itemfile_type
-    assert!(tag(
-        &store,
-        &registry,
-        "project:T",
-        &format!("path:{}", root.join("out.txt").display())
-    )
-    .is_err());
+    // path: to a .gz file keeps the gzip and removes user itemfile_type
     let out_gz = root.join("out.txt.gz");
     tag(
         &store,
@@ -264,10 +249,20 @@ fn itemdata_search_and_projection_work_on_demand() {
     assert_eq!(proj_filtered.results.len(), 1);
     assert_eq!(proj_filtered.results[0].raw_repr(), "S3");
 
-    // Empty literal comparison matches only empty body
-    let eq_empty = find(&store, &registry, "itemdata: := \"\"");
-    assert_eq!(eq_empty.len(), 1);
-    assert_eq!(values(&eq_empty[0], "project"), ["S2"]);
+    // Empty literal matches only empty body
+    for query in ["itemdata: := \"\"", "itemdata:\"\"", "itemdata:''"] {
+        let empty = find(&store, &registry, query);
+        assert_eq!(empty.len(), 1, "{query}");
+        assert_eq!(values(&empty[0], "project"), ["S2"], "{query}");
+    }
+    let filtered = find(&store, &registry, "project: & itemdata:\"\"");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].raw_repr(), "S2");
+    tag(&store, &registry, "filename:a.txt", "set:\"\"").unwrap();
+    tag(&store, &registry, "project:S1", "set:v").unwrap();
+    let empty_tag = find(&store, &registry, "set:\"\"");
+    assert_eq!(empty_tag.len(), 1);
+    assert_eq!(empty_tag[0].raw_repr(), "a.txt");
     let ne_empty = find(&store, &registry, "itemdata: :^= \"\"");
     let mut ne_projects: Vec<String> =
         ne_empty.iter().flat_map(|i| values(i, "project")).collect();
@@ -314,16 +309,12 @@ fn replace_rejects_cross_type_itemdata_and_decal_excludes_it() {
     assert_eq!(copies.len(), 2);
     for c in &copies {
         assert_eq!(values(c, "itemfile_type"), ["gztext"]);
-        assert_eq!(
-            read_itemdata(&itemfile_path_of(c), true, MAX_ITEMDATA_BYTES)
-                .unwrap(),
-            "body"
-        );
+        assert_eq!(body_of(c), "body");
     }
 }
 
 #[test]
-fn cli_note_escapes_globs_and_creates_text_itemfile() {
+fn cli_note_escapes_globs_and_creates_an_itemfile() {
     let ttfm_bin = env!("CARGO_BIN_EXE_ttfm");
     let dir = tempfile::tempdir().unwrap();
     let ttfm_home = dir.path().canonicalize().unwrap().join(".ttfm");
@@ -352,13 +343,9 @@ fn cli_note_escapes_globs_and_creates_text_itemfile() {
     ttfm::indexing::Indexer::new(&store, &registry)
         .initialize_tables()
         .unwrap();
-    let items = find(&store, &registry, "itemfile_type:text");
+    let items = find(&store, &registry, "itemfile_type:gztext");
     assert_eq!(items.len(), 1);
-    assert_eq!(
-        read_itemdata(&itemfile_path_of(&items[0]), false, MAX_ITEMDATA_BYTES)
-            .unwrap(),
-        memo
-    );
+    assert_eq!(body_of(&items[0]), memo);
 }
 
 #[test]
@@ -373,12 +360,8 @@ fn batch_promotion_assigns_distinct_itemfile_ids() {
     assert_ne!(items[0].id, items[1].id);
     for it in &items {
         assert_eq!(it.item_kind, ItemKind::File);
-        assert_eq!(values(it, "itemfile_type"), ["text"]);
-        assert_eq!(
-            read_itemdata(&itemfile_path_of(it), false, MAX_ITEMDATA_BYTES)
-                .unwrap(),
-            "promoted"
-        );
+        assert_eq!(values(it, "itemfile_type"), ["gztext"]);
+        assert_eq!(body_of(it), "promoted");
     }
 }
 
@@ -441,7 +424,7 @@ fn itemdata_or_and_difference_evaluate_non_itemdata_subtrees_exactly() {
     let diff_hits = find(
         &store,
         &registry,
-        "itemfile_type:text - (itemdata:*TODO* & project:O1)",
+        "itemfile_type:gztext - (itemdata:*TODO* & project:O1)",
     );
     let diff_names: Vec<String> =
         diff_hits.iter().map(|i| i.raw_repr()).collect();
@@ -472,11 +455,7 @@ fn batch_skips_unsupported_item_completely_without_writing_other_tags() {
     assert!(values(&reg, "status").is_empty());
     let note = one(&store, &registry, "name:note.txt");
     assert_eq!(values(&note, "status"), ["done"]);
-    assert_eq!(
-        read_itemdata(&itemfile_path_of(&note), false, MAX_ITEMDATA_BYTES)
-            .unwrap(),
-        "updated"
-    );
+    assert_eq!(body_of(&note), "updated");
 }
 
 #[test]
@@ -542,7 +521,7 @@ fn binary_itemfile_skips_in_batch_and_errors_when_single() {
         &store,
         &registry,
         "new:::",
-        "mixbin:yes name:txt.txt itemdata:\"hi\"",
+        "mixbin:yes name:txt.txt itemdata:\"hi\" itemfile_type:text",
     )
     .unwrap();
 
@@ -576,7 +555,7 @@ fn batch_binary_skip_does_not_mutate_mtime() {
         &store,
         &registry,
         "new:::",
-        "mixbin2:yes name:txt2.txt itemdata:\"hi\"",
+        "mixbin2:yes name:txt2.txt itemdata:\"hi\" itemfile_type:text",
     )
     .unwrap();
 
@@ -587,7 +566,7 @@ fn batch_binary_skip_does_not_mutate_mtime() {
         &store,
         &registry,
         "mixbin2:yes",
-        "itemdata:\"updated\" mtime:2020-01-01",
+        "itemfile_type:gztext mtime:2020-01-01",
     )
     .unwrap();
 
@@ -599,10 +578,7 @@ fn batch_binary_skip_does_not_mutate_mtime() {
     );
     let txt = one(&store, &registry, "name:txt2.txt");
     let txt_path = itemfile_path_of(&txt);
-    assert_eq!(
-        read_itemdata(&txt_path, false, MAX_ITEMDATA_BYTES).unwrap(),
-        "updated"
-    );
+    assert_eq!(body_of(&txt), "hi");
     let txt_mtime = std::fs::metadata(&txt_path)
         .unwrap()
         .modified()
@@ -654,15 +630,19 @@ fn itemdata_and_itemfile_type_preserve_explicit_mtime() {
         "itemdata:\"new\" mtime:2020-01-01",
     )
     .unwrap();
-    let m1_path = itemfile_path_of(&one(&store, &registry, "name:m1.txt"));
-    assert_eq!(
-        read_itemdata(&m1_path, false, MAX_ITEMDATA_BYTES).unwrap(),
-        "new"
-    );
+    let m1 = one(&store, &registry, "name:m1.txt");
+    let m1_path = itemfile_path_of(&m1);
+    assert_eq!(body_of(&m1), "new");
     assert_near_2020(&m1_path, "existing itemdata+mtime");
 
     // 2. Existing itemfile: itemfile_type conversion + mtime
-    tag(&store, &registry, "new:::", "name:m2.txt itemdata:\"conv\"").unwrap();
+    tag(
+        &store,
+        &registry,
+        "new:::",
+        "name:m2.txt itemdata:\"conv\" itemfile_type:text",
+    )
+    .unwrap();
     tag(
         &store,
         &registry,
@@ -691,10 +671,7 @@ fn itemdata_and_itemfile_type_preserve_explicit_mtime() {
     let m3 = one(&store, &registry, "name:m3.txt");
     assert_eq!(m3.item_kind, ItemKind::File);
     let m3_path = itemfile_path_of(&m3);
-    assert_eq!(
-        read_itemdata(&m3_path, false, MAX_ITEMDATA_BYTES).unwrap(),
-        "promo"
-    );
+    assert_eq!(body_of(&m3), "promo");
     assert_near_2020(&m3_path, "promotion itemdata+mtime");
 }
 
@@ -807,9 +784,7 @@ fn snapshot_save_preserves_nest_nvalue() {
     tag(&store, &registry, "projn: &: sum(size:)", "saved:nest").unwrap();
     let saved = one(&store, &registry, "saved:nest");
     assert_eq!(values(&saved, "itemfile_type"), ["gztext"]);
-    let body =
-        read_itemdata(&itemfile_path_of(&saved), true, MAX_ITEMDATA_BYTES)
-            .unwrap();
+    let body = body_of(&saved);
     assert!(
         body.contains("NP") && body.contains(" - "),
         "saved Nest snapshot must include both key and nvalue, got {body:?}"
@@ -1211,9 +1186,7 @@ fn result_snapshot_consolidates_projection_rows_into_one_itemfile() {
     assert_eq!(saved.len(), 1, "expected 1 consolidated snapshot itemfile");
     assert_eq!(values(&saved[0], "itemfile_type"), ["gztext"]);
     assert_eq!(values(&saved[0], "query"), ["grp:"]);
-    let body =
-        read_itemdata(&itemfile_path_of(&saved[0]), true, MAX_ITEMDATA_BYTES)
-            .unwrap();
+    let body = body_of(&saved[0]);
     assert!(body.contains(":one (2 items)"), "got {body:?}");
     assert!(body.contains("a.txt#"), "got {body:?}");
     assert!(body.contains("b.txt#"), "got {body:?}");
@@ -1276,11 +1249,8 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
     )
     .unwrap();
     assert!(skip_resp.has_skipped);
-    let mv_path = itemfile_path_of(&one(&store, &registry, "name:mv.txt"));
-    assert_eq!(
-        read_itemdata(&mv_path, false, MAX_ITEMDATA_BYTES).unwrap(),
-        "init"
-    );
+    let mv_body = || body_of(&one(&store, &registry, "name:mv.txt"));
+    assert_eq!(mv_body(), "init");
 
     // first chooses lexicographically first candidate ("alpha")
     ttfm::edit::edit(
@@ -1294,10 +1264,7 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
         &mut Vec::new(),
     )
     .unwrap();
-    assert_eq!(
-        read_itemdata(&mv_path, false, MAX_ITEMDATA_BYTES).unwrap(),
-        "alpha"
-    );
+    assert_eq!(mv_body(), "alpha");
 
     // interactive choice [2] picks "beta"
     let mut input = std::io::Cursor::new(b"2\ny\n");
@@ -1318,10 +1285,7 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
     let prompt_text = String::from_utf8(output).unwrap();
     assert!(prompt_text.contains("[1] alpha"), "got {prompt_text}");
     assert!(prompt_text.contains("[2] beta"), "got {prompt_text}");
-    assert_eq!(
-        read_itemdata(&mv_path, false, MAX_ITEMDATA_BYTES).unwrap(),
-        "beta"
-    );
+    assert_eq!(mv_body(), "beta");
 
     // Identical captures deduplicate without prompting
     tag(&store, &registry, "name:mv.txt", "dup1:same dup2:same").unwrap();
@@ -1342,10 +1306,7 @@ fn itemdata_multivalue_capture_uses_replace_conflict_resolution() {
     .unwrap();
     let out_str = String::from_utf8(output_y).unwrap();
     assert!(!out_str.contains("Multiple candidate"), "got {out_str}");
-    assert_eq!(
-        read_itemdata(&mv_path, false, MAX_ITEMDATA_BYTES).unwrap(),
-        "same"
-    );
+    assert_eq!(mv_body(), "same");
 }
 
 #[test]
@@ -1393,11 +1354,8 @@ fn tag_itemdata_projection_saves_snapshot_and_rejects_itemdata_edit() {
 
     // C1: tag 'itemdata:' 'itemdata:"x"' must error without overwriting s1.txt
     assert!(tag(&store, &registry, "itemdata:", "itemdata:\"x\"").is_err());
-    let s1_path = itemfile_path_of(&one(&store, &registry, "name:s1.txt"));
-    assert_eq!(
-        read_itemdata(&s1_path, false, MAX_ITEMDATA_BYTES).unwrap(),
-        "body TODO"
-    );
+    let s1 = one(&store, &registry, "name:s1.txt");
+    assert_eq!(body_of(&s1), "body TODO");
 
     // C1: tag 'itemdata:' 'saved:snap' creates 1 snapshot itemfile
     tag(&store, &registry, "itemdata:", "saved:snap").unwrap();
@@ -1577,11 +1535,7 @@ fn itemfile_conflict_skip_respects_fs_only_and_sets_has_skipped() {
     assert!(resp.has_skipped);
     let item = one(&store, &registry, "name:sk.txt");
     assert_eq!(values(&item, "status"), ["done"]);
-    assert_eq!(
-        read_itemdata(&itemfile_path_of(&item), false, MAX_ITEMDATA_BYTES)
-            .unwrap(),
-        "init"
-    );
+    assert_eq!(body_of(&item), "init");
 }
 
 #[test]
@@ -1755,4 +1709,75 @@ fn decal_gztext_to_new_itemfile_does_not_list_itemfile_type_as_skipped() {
         prompt.contains("itemdata"),
         "itemdata should remain listed as skipped: {prompt}"
     );
+}
+
+fn printed_table(
+    store: &ttfm::db::Store,
+    registry: &ttfm::tag::TagRegistry,
+    query: &str,
+) -> String {
+    let response =
+        ttfm::search::search_nowarn(store, registry, query, Default::default())
+            .unwrap();
+    let mut out = Vec::new();
+    print_results_with_options(
+        store,
+        registry,
+        &response,
+        query,
+        100,
+        &mut out,
+        FormatOptions {
+            wide: true,
+            ..Default::default()
+        },
+    );
+    console::strip_ansi_codes(&String::from_utf8(out).unwrap()).into_owned()
+}
+
+#[test]
+fn result_table_shows_the_start_of_itemdata() {
+    let (store, registry, _d, _root) = setup(&["a.txt"]);
+    let long = "あいうえおかきくけこさしすせそたちつてとな";
+    for (name, edit) in [
+        ("short", "itemdata:\"買い物\n牛乳\"".to_string()),
+        ("plain", "itemdata:abc itemfile_type:text".to_string()),
+        ("long", format!("itemdata:\"{long}\"")),
+        ("bin", "itemdata::base64(AAEC)".to_string()),
+        ("empty", "itemdata:\"\"".to_string()),
+        ("lost", "itemdata:gone".to_string()),
+    ] {
+        tag(&store, &registry, "new:::", &format!("name:{name} {edit}"))
+            .unwrap();
+    }
+    let lost = one(&store, &registry, "name:lost");
+    std::fs::remove_file(itemfile_path_of(&lost)).unwrap();
+
+    let table = printed_table(&store, &registry, "itemfile:*");
+    let header = table.lines().find(|l| l.starts_with("item_id")).unwrap();
+    let columns: Vec<&str> = header.split_whitespace().take(6).collect();
+    assert_eq!(
+        columns,
+        ["item_id", "name", "size", "mtime", "item_kind", "itemdata"]
+    );
+    let cell = |name: &str| {
+        let row = table
+            .lines()
+            .find(|l| l.split_whitespace().nth(1) == Some(name))
+            .unwrap();
+        row.split_whitespace().nth(6).unwrap().to_string()
+    };
+    assert_eq!(cell("short"), r"買い物\n牛乳");
+    assert_eq!(cell("plain"), "abc");
+    assert_eq!(cell("long"), "あいうえおかきくけこさしすせそたちつてと…");
+    assert_eq!(cell("bin"), "(binary)");
+    assert_eq!(cell("lost"), "(unreadable)");
+    let next_column = one(&store, &registry, "name:empty")
+        .get_tag_value("file_id")
+        .unwrap();
+    assert_eq!(cell("empty"), next_column);
+
+    let regular = printed_table(&store, &registry, "extension:txt");
+    assert!(regular.contains("a.txt"));
+    assert!(!regular.contains("itemdata"));
 }

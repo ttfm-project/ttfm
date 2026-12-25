@@ -476,6 +476,9 @@ impl BiticalAssociate for Uuid {
 impl BiticalAssociate for bool {
     const BITICAL: BiticalType = BiticalType::Boolean;
 }
+impl<T: BiticalAssociate> BiticalAssociate for Option<T> {
+    const BITICAL: BiticalType = T::BITICAL;
+}
 
 /// ファイルサイズ（バイト単位）を表す型。
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]

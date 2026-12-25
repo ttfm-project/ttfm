@@ -15,12 +15,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use super::agg_pieces::{
-    build_agg, build_agg_calc_expr, build_agg_calc_subquery,
-};
 use super::{
-    build_aggregation_context, label_to_simple_expr, nvalue_rhs_condition,
-    subquery, wrap_in_subquery, BuildPick, PickNode,
+    build_aggregation_context, build_nest_context, build_scalar_agg,
+    label_to_simple_expr, nvalue_rhs_condition, wrap_in_subquery, BuildPick,
+    PickNode, ValueRows,
 };
 use crate::db::{BiticalType, Col, CustomFunc, Pronoun::*, Src};
 use crate::query::ast::ComparisonOp;
@@ -175,10 +173,13 @@ pub(super) fn build_boolean_sql(
     storage: &DefinitionStorage,
 ) -> SelectStatement {
     let agg_ctx = build_aggregation_context(src, node, storage);
+    let nest_ctx = build_nest_context(src, node, storage);
+    let scalar_agg =
+        |agg| build_scalar_agg(src, agg, &agg_ctx, Some(&nest_ctx));
     match node {
         ResolvedNode::AggregationMatch { agg, op, rhs } => {
             let cond = nvalue_rhs_condition(
-                subquery(build_agg(src, agg, &agg_ctx)),
+                scalar_agg(agg),
                 *op,
                 rhs,
                 agg.is_string_type(),
@@ -187,26 +188,29 @@ pub(super) fn build_boolean_sql(
         }
         ResolvedNode::AggregationAggregationMatch { left, op, right } => {
             build_boolean_comparison_sql(
-                subquery(build_agg(src, left, &agg_ctx)),
+                scalar_agg(left),
                 *op,
-                subquery(build_agg(src, right, &agg_ctx)),
+                scalar_agg(right),
             )
         }
-        ResolvedNode::AggregationCalculationMatch { agg, op, calc } => {
-            let calc_expr = if calc.contains_aggregation() {
-                build_agg_calc_subquery(src, calc, &agg_ctx)
-            } else {
-                build_agg_calc_expr(calc, &agg_ctx)
-            };
-            build_boolean_comparison_sql(
-                subquery(build_agg(src, agg, &agg_ctx)),
-                *op,
-                calc_expr,
-            )
+        ResolvedNode::AggregationCalculationMatch { agg, op, calc }
+            if !calc.contains_tag() =>
+        {
+            let right =
+                ValueRows::of_calculation(src, calc, &agg_ctx, Some(&nest_ctx))
+                    .calculation_expr(calc);
+            build_boolean_comparison_sql(scalar_agg(agg), *op, right)
         }
-        ResolvedNode::AggregationTagMatch { .. } => {
-            let pick_sql = PickNode::new(src, node, storage).build_pick();
-            build_boolean_existence_sql(pick_sql)
+        ResolvedNode::CalculationCalculationMatch {
+            left_calc,
+            op,
+            right_calc,
+        } if node.is_boolean_only() => {
+            let [left, right] = [left_calc, right_calc].map(|calc| {
+                ValueRows::of_calculation(src, calc, &agg_ctx, Some(&nest_ctx))
+                    .calculation_expr(calc)
+            });
+            build_boolean_comparison_sql(left, *op, right)
         }
         ResolvedNode::ScalarMatch { left, op, right } => {
             build_boolean_comparison_sql(

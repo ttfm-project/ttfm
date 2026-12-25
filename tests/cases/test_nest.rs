@@ -24,6 +24,19 @@ use tempfile::tempdir;
 use ttfm::tag::TagRegistry;
 use ttfm::{search, tagging};
 
+/// 集計範囲を各ケースのディレクトリに限るため、Nest の左辺に `path:` の条件を付ける。
+fn scope_group_keys(query: &str, dir: &std::path::Path) -> String {
+    let dir = dir.display();
+    ["extension:", "parentdir:"]
+        .iter()
+        .fold(query.to_string(), |query, key| {
+            query.replace(
+                &format!("{key} &:"),
+                &format!("({key} & path:{dir}/*) &:"),
+            )
+        })
+}
+
 // ──────────────────────────────────────────────
 // 全E2Eテストケースの定義
 // ──────────────────────────────────────────────
@@ -137,7 +150,7 @@ define_cases! {
             Ok(())
         },
         modify: None,
-        format_query: default_scope,
+        format_query: scope_group_keys,
         query: "extension: &: count(*:*)",
         assert: |res, _dir| {
             assert!(has_item_tags(&res.results));
@@ -156,7 +169,7 @@ define_cases! {
             Ok(())
         },
         modify: None,
-        format_query: default_scope,
+        format_query: scope_group_keys,
         query: "extension: &: sum(size:)",
         assert: |res, _dir| {
             assert!(has_item_tags(&res.results));
@@ -295,7 +308,7 @@ define_cases! {
             Ok(())
         },
         modify: None,
-        format_query: default_scope,
+        format_query: scope_group_keys,
         query: "extension: &: (sum(size:) > 100)",
         assert: |res, _dir| {
             assert!(!has_item_tags(&res.results));
@@ -315,11 +328,11 @@ define_cases! {
             Ok(())
         },
         modify: None,
-        format_query: default_scope,
+        format_query: scope_group_keys,
         query: "stem:a & extension: &: sum(size:)",
         assert: |res, _dir| {
             let html = res.results.iter().find(|r| r.raw_repr() == "html").expect("html");
-            assert_eq!(get_nvalue(html).as_deref(), Some("100"), "html=100");
+            assert_eq!(get_nvalue(html).as_deref(), Some("300"), "html=300");
             assert!(res.results.iter().find(|r| r.raw_repr() == "txt").is_none(), "txt filtered");
             Ok(())
         },
@@ -419,7 +432,7 @@ define_cases! {
             let names: Vec<_> = res.results.iter().map(|r| r.raw_repr()).collect();
             assert!(names.iter().any(|n| n == "apple.html" || n == "banana.html"),
                 "dirA html expected: {:?}", names);
-            assert_eq!(names.len(), 2, "Only 2 items: {:?}", names);
+            assert_eq!(names.len(), 4, "html of both dirs: {:?}", names);
             Ok(())
         },
     },
@@ -659,7 +672,7 @@ define_cases! {
             Ok(())
         },
     },
-    filter_empty_groups: {
+    groups_without_matching_items_count_zero: {
         setup: |dir| {
             let dir1 = dir.join("dir1");
             let dir2 = dir.join("dir2");
@@ -673,10 +686,13 @@ define_cases! {
         format_query: default_scope,
         query: "parentdir: &: count(extension:rs)",
         assert: |res, _dir| {
-            let names: Vec<_> = res.results.iter().map(|r| r.raw_repr()).collect();
             assert!(has_item_tags(&res.results));
-            assert!(names.iter().any(|n| n.contains("dir1")), "dir1 included");
-            assert!(!names.iter().any(|n| n.contains("dir2")), "dir2 excluded");
+            let nvalue = |name: &str| {
+                let group = res.results.iter().find(|r| r.raw_repr().contains(name));
+                group.and_then(get_nvalue)
+            };
+            assert_eq!(nvalue("dir1").as_deref(), Some("1"));
+            assert_eq!(nvalue("dir2").as_deref(), Some("0"));
             Ok(())
         },
     },
@@ -869,7 +885,7 @@ define_cases! {
             assert!(!has_item_tags(&res.results));
             assert_eq!(res.results.len(), 1);
             let val: f64 = res.results[0].raw_repr().parse().unwrap_or(-1.0);
-            assert_eq!(val, 2.0, "scalar 2.0, got {}", val);
+            assert_eq!(val, 3.0, "src, docs and their parent: {}", val);
             Ok(())
         },
     },
@@ -981,7 +997,7 @@ define_cases! {
             Ok(())
         },
         modify: None,
-        format_query: inject_path_scope,
+        format_query: scope_group_keys,
         query: "(parentdir: &: count()) + (extension: &: count())",
         assert: |res, _dir| {
             let dir1_group = res.results.iter()
@@ -1003,7 +1019,7 @@ define_cases! {
             Ok(())
         },
         modify: None,
-        format_query: inject_path_scope,
+        format_query: scope_group_keys,
         query: "(parentdir: &: sum(size:)) + (extension: &: sum(size:))",
         assert: |res, _dir| {
             assert_eq!(res.results.len(), 1, "1 merged group");
@@ -3288,6 +3304,9 @@ fn nest_puts_an_item_into_the_group_of_each_of_its_values() {
             &["one.md", "two.md"],
         ),
         ("count(p: &: extension:)", &["A = 1", "B = 2", "C = 1"]),
+        ("p: &: (q: * r:)", &["A &: 10", "A &: 20", "B &: 10", "B &: 20"]),
+        ("p: &: (q: * r:) &: count()", &["A &: 10 = 1", "A &: 20 = 2", "B &: 10 = 1", "B &: 20 = 1"]),
+        ("p: &: (s: - avg(s:))", &["A &: -0.5", "A &: 0.5", "B &: -0.5"]),
     ]);
 }
 
@@ -3302,15 +3321,20 @@ fn aggregation_uses_every_value_of_every_item() {
         ("sum(is_dir:false & size:)", &["10B"]),
         ("sum(q: * 2)", &["8"]),
         ("sum(s: * r:)", &["110"]),
-        ("p: &: sum(s: * r:)", &["A = 110", "B = 30"]),
+        ("p: &: sum(s: * r:)", &["A = 110", "B = 30", "C = NULL"]),
         ("sum((p: &: sum(q:) :> 3) & q:)", &["4"]),
+        ("sum((extension: &: count() :> 1) & size:)", &["3B"]),
+        ("sum(size: & (extension: &: count() :> 1))", &["3B"]),
         ("sum(q:) == 4", &["TRUE"]),
         ("q: :> max(q:)", &["FALSE"]),
-        ("sum(p: &: q:)", &["A = 4", "B = 3"]),
+        ("sum(p: &: q:)", &["A = 4", "B = 3", "C = NULL"]),
         ("sum(sum(p: &: q:))", &["7"]),
-        ("p: &: avg(q:)", &["A = 1.3333333333333333", "B = 1.5"]),
-        ("p: &: sum(q:2 & q:)", &["A = 3", "B = 3"]),
-        ("p: &: (sum(q:) + 1)", &["A = 5", "B = 4"]),
+        (
+            "p: &: avg(q:)",
+            &["A = 1.3333333333333333", "B = 1.5", "C = NULL"],
+        ),
+        ("p: &: sum(q:2 & q:)", &["A = 3", "B = 3", "C = NULL"]),
+        ("p: &: (sum(q:) + 1)", &["A = 5", "B = 4", "C = NULL"]),
         ("p: &: avg(q:) :> 1.4", &["one.md", "three.rs"]),
         ("p: &: (sum(q:) > 3)", &["one.md", "two.md"]),
         (
@@ -3325,6 +3349,59 @@ fn aggregation_uses_every_value_of_every_item() {
             "(p: &: avg(q:) :> 1.4) & (p: &: sum(size:) :> 3)",
             &["one.md", "three.rs"],
         ),
+        ("sum(q: * r:)", &["50"]),
+        ("sum(q: * r:) > 45", &["TRUE"]),
+        ("(sum(s:) * 2) > (avg(s:) + count(q:1))", &["TRUE"]),
+        ("(sum(s:) * 2) < (avg(s:) + count(q:1))", &["FALSE"]),
+        ("sum(s: * r: * 0 + 1)", &["2"]),
+        ("sum(s: - avg(s:))", &["0"]),
+        ("count(q: * r:)", &["2"]),
+        ("count(s: * 0)", &["1"]),
+        ("p: &: sum(q: * r:)", &["A = 50", "B = 30", "C = NULL"]),
+        (
+            "p: &: sum(extension: &: count())",
+            &["A = 2", "B = 2", "C = 1"],
+        ),
+        (
+            "p: &: sum(extension: &: (count() * 2))",
+            &["A = 4", "B = 4", "C = 2"],
+        ),
+        (
+            "p: &: max(extension: &: count())",
+            &["A = 2", "B = 1", "C = 1"],
+        ),
+        (
+            "p: &: sum(extension: &: count()) :> 1",
+            &["one.md", "three.rs", "two.md"],
+        ),
+        (
+            "p: &: count(extension: &: count() :> 1)",
+            &["A = 1", "B = 0", "C = 0"],
+        ),
+        ("p: &: sum(q: * r:) :> 40", &["one.md", "two.md"]),
+        (
+            "(p: &: sum(q: * r:)) :> (p: &: sum(r:))",
+            &["one.md", "three.rs", "two.md"],
+        ),
+        ("p: &: sum(s: - avg(s:))", &["A = 0", "B = 0", "C = NULL"]),
+        (
+            "p: &: sum(s: - count(q:1))",
+            &["A = 3", "B = 2", "C = NULL"],
+        ),
+        (
+            "p: &: extension: &: sum(s: - avg(s:))",
+            &[
+                "A &: md = 0",
+                "B &: md = 0",
+                "B &: rs = NULL",
+                "C &: rs = NULL",
+            ],
+        ),
+        ("p: &: max(s: - avg(s:)) :> 0", &["one.md", "two.md"]),
+        ("p: &: count(q:) :> 1", &["one.md", "three.rs", "two.md"]),
+        ("p: &: count(q:1) :> 1", &["one.md", "two.md"]),
+        ("p: &: count(q:2) := 0", &["three.rs"]),
+        ("(p: &: count(q:2) := 0) & p:C", &["three.rs"]),
     ]);
 }
 
@@ -3362,6 +3439,11 @@ fn nested_groups_aggregate_every_value_of_every_item() {
         ("extension: &: sum(size:) :> 4", &[]),
         ("extension: &: item_kind: &: sum(size:) :> 4", &[]),
         ("item_kind: &: avg(is_dir:false & size:)", &["file = 2.5"]),
+        ("p: &: extension: &: count(q:)", &["A &: md = 2", "B &: md = 2", "B &: rs = 0", "C &: rs = 0"]),
+        ("p: &: extension: &: count(q:1)", &["A &: md = 2", "B &: md = 1", "B &: rs = 0", "C &: rs = 0"]),
+        ("p: &: extension: &: count(q:) :> 2", &[]),
+        ("p: &: extension: &: count(q:) := 0", &["three.rs"]),
+        ("p: &: extension: &: sum(q: * r:)", &["A &: md = 50", "B &: md = 30", "B &: rs = NULL", "C &: rs = NULL"]),
     ]);
 }
 
@@ -3380,5 +3462,314 @@ fn comparing_a_nest_uses_each_label_of_the_rightmost_projection() {
         ("(p: &: q: :> 1) & (p: &: q: :< 2)", &["one.md"]),
         ("(p: &: q: :> 1) | (p: &: q: :< 1)", &["one.md"]),
         ("p: &: extension: := md", &["one.md", "two.md"]),
+        ("(p: &: count() :> 1) & (p: &: count() :< 2)", &["three.rs"]),
     ]);
+}
+
+#[test]
+fn a_chained_comparison_is_met_within_one_group() {
+    assert_nest_rows(&[
+        ("p: &: (2 > count() > 1)", &[]),
+        (
+            "p: &: (\"2000-01-01\" < max(mtime:) < \"2100-01-01\")",
+            &["one.md", "three.rs", "two.md"],
+        ),
+        ("p: &: (\"2000-01-01\" < max(mtime:) < \"2001-01-01\")", &[]),
+        ("p: &: (3 > count() > 1)", &["one.md", "three.rs", "two.md"]),
+        (
+            "p: &: ((q: &: count() :> 1) & (q: &: count() :< 2) & s:3)",
+            &[],
+        ),
+        (
+            "p: &: ((q: &: count() :> 1) & (q: &: count() :< 2) & (r: &: count() :> 0))",
+            &[],
+        ),
+        (
+            "p: &: ((q: &: count() :> 1) & (q: &: count() :< 3) & (r: &: count() :> 0))",
+            &["one.md", "two.md"],
+        ),
+        ("p: &: (count() > count(q:) > 0)", &[]),
+        ("p: &: (4 > sum(q:) > count())", &["one.md", "three.rs"]),
+        ("p: &: extension: &: (2 > count() > 1)", &[]),
+        ("extension: &: (3 > count() > 1)", &["one.md", "two.md"]),
+        ("1 :< (p: &: count()) :< 2", &[]),
+        ("(p: &: (3 > count() > 1)) & s:3", &["one.md"]),
+        (
+            "(p: &: (2 > count() > 0)) & (p: &: count() :> 1)",
+            &["three.rs"],
+        ),
+        (
+            "(p: &: count() :> 1) & (p: &: count() :< 3) & r:10",
+            &["one.md"],
+        ),
+        (
+            "s:3 & (p: &: count() :> 1) & (p: &: sum(q:) :> 1)",
+            &["one.md"],
+        ),
+    ]);
+}
+
+#[test]
+fn conditions_beside_a_group_comparison_filter_its_items() {
+    assert_nest_rows(&[
+        ("(p: & s:3) &: count() :> 1", &[]),
+        ("(p: & s:3) &: count() := 1", &["one.md"]),
+        ("(p: &: count()) :> ((p: & s:3) &: count())", &["one.md"]),
+        ("(p: &: count()) := ((p: & s:3) &: count())", &[]),
+        ("((p: &: count()) :> (p: &: count(q:2))) & q:2", &["one.md"]),
+        (
+            "((p: &: count()) :> (extension: &: count())) & p:B",
+            &["three.rs"],
+        ),
+        ("((p: &: count() :> 1) | p:C) & s:3", &["one.md"]),
+        ("((p: &: count() :> 1) - q:2) & s:4", &["two.md"]),
+        ("(extension:md - (p: &: count() :> 1)) & s:4", &[]),
+        (
+            "((p: &: count() :> 1) & (p: &: count() :< 3)) & r:10",
+            &["one.md"],
+        ),
+    ]);
+}
+
+#[test]
+fn counting_a_label_set_counts_its_displayed_labels() {
+    assert_nest_rows(&[
+        ("count(q: -: p:)", &["2"]),
+        ("count(p: | q:)", &["5"]),
+        ("count(p: & q:)", &["0"]),
+        ("count((p: &: (r: / 2)) | q:)", &["2"]),
+        ("count((p: -: q:) & s:3)", &["2"]),
+        ("count(p: -: (p: & s:3))", &["1"]),
+        ("count((q: -: p:) & ((q: &: count()) | s:3))", &["2"]),
+        (
+            "extension: &: count(q: -: p:)",
+            &["log = 0", "md = 2", "rs = 0"],
+        ),
+        (
+            "extension: &: count(p: -: (p: & s:3))",
+            &["log = 0", "md = 0", "rs = 2"],
+        ),
+        (
+            "extension: &: count(p: | q:)",
+            &["log = 0", "md = 4", "rs = 2"],
+        ),
+        (
+            "extension: &: count(p: & (p: & s:3))",
+            &["log = 0", "md = 2", "rs = 0"],
+        ),
+        (
+            "s: &: extension: &: count(p: -: (p: & s:3))",
+            &["3 &: md = 0", "4 &: md = 1"],
+        ),
+    ]);
+}
+
+#[test]
+fn conditions_narrow_only_what_they_are_written_on() {
+    assert_nest_rows(&[
+        ("(p: &: count() :> 1) & s:3", &["one.md"]),
+        ("s:3 & (p: &: count() :> 1)", &["one.md"]),
+        ("(p: &: count()) & s:3", &["A = 2", "B = 2"]),
+        ("(p: &: q: &: count()) & s:4", &["A &: 1 = 2"]),
+        ("sum((p: &: count()) & s:3)", &["4"]),
+        ("count((p: &: count() :> 1) & s:3)", &["2"]),
+        (
+            "extension: &: count((p: &: count() :> 1) & s:3)",
+            &["md = 1", "rs = 0"],
+        ),
+        ("(p: & s:3) &: count()", &["A = 1", "B = 1"]),
+        ("(p: & s:3) &: count() :> 1", &[]),
+        ("(p: & s:3) &: max(q: &: count())", &["A = 1", "B = 1"]),
+        ("((p: & s:3) &: count()) & r:10", &["A = 1", "B = 1"]),
+        ("p: &: count(q:2)", &["A = 1", "B = 1", "C = 0"]),
+        ("(p: & q:2) &: count()", &["A = 1", "B = 1"]),
+        ("p: &: sum(q:)", &["A = 4", "B = 3", "C = NULL"]),
+        ("p: &: (count(q:2) + 1)", &["A = 2", "B = 2", "C = 1"]),
+        ("p: &: count(q:2) := 0", &["three.rs"]),
+        ("(p: &: count(q:2)) & p:C", &["B = 1", "C = 0"]),
+        ("count(p: &: count(q:2))", &["3"]),
+        ("sum(p: &: count(q:2))", &["2"]),
+        ("count(p: &: sum(q:))", &["3"]),
+        ("p: &: count(type:p)", &["A = 1", "B = 1", "C = 1"]),
+        (
+            "(p: &: count()) - (p: &: sum(q:))",
+            &["A = -2", "B = -1", "C = 1"],
+        ),
+        (
+            "p: &: (sum(q:) / count())",
+            &["A = 2", "B = 1.5", "C = NULL"],
+        ),
+        ("sum((p: &: count()) + (extension: &: count()))", &["13"]),
+        (
+            "sum((extension: &: count()) - (p: &: extension: &: count()))",
+            &["-1"],
+        ),
+    ]);
+}
+
+#[test]
+fn conditions_beside_a_projection_narrow_what_is_aggregated() {
+    assert_nest_rows(&[
+        ("((p: &: q: &: count()) | (p: &: q: &: sum(r:))) & s:4", &["A &: 1 = 2"]),
+        ("((p: &: q: &: sum(r:)) | (p: &: q: &: count())) & s:4", &["A &: 1 = 30"]),
+        ("(p: &: count()) & (((p: &: count()) & s:4) | ((p: &: count()) & s:3))", &["A = 2", "B = 2"]),
+        ("count(p: &: ((q: &: count() :> 1) & s:4))", &["1"]),
+        ("count(q:1 & (p: & s:4))", &["1"]),
+        ("sum(q:1 & (r: & s:4))", &["20"]),
+        ("(p: &: q: &: count()) & (p: & s:4)", &["A &: 1 = 2"]),
+        ("sum((p: &: q: &: count()) & (p: & s:4))", &["2"]),
+        ("(p: &: q: &: sum(r:)) & (p: & s:4)", &["A &: 1 = 30"]),
+        ("count((q: -: s:3) & p:B)", &["0"]),
+        ("count((p: -: s:3) & p:B)", &["2"]),
+        ("count((q: -: p:) & (q: &: count()))", &["2"]),
+        ("count((p: -: q:) & (p: &: count()))", &["3"]),
+        ("((p: &: q: &: count()) | (p: &: q: &: sum(r:))) & (p: & s:4)", &["A &: 1 = 2"]),
+        ("((p: &: q: &: sum(r:)) | (p: &: q: &: count())) & (p: & s:4)", &["A &: 1 = 30"]),
+        ("(p: &: q: &: count()) & (((p: & s:4) | s:3) & is_dir:false)", &["A &: 1 = 2", "A &: 2 = 1", "B &: 1 = 1", "B &: 2 = 1"]),
+        ("count((q: &: count()) & ((q: -: p:) & s:3))", &["2"]),
+        ("count((q: -: (p: &: q:)) & (q: &: count()))", &["2"]),
+        ("count(((p: &: extension:) -: r:) & (p: &: extension: &: count()))", &["B = 1", "C = 1"]),
+        ("sum(q: &: ((p: &: count() :> 1) & s:4))", &["1"]),
+    ]);
+}
+
+#[test]
+fn aggregating_combined_groups_uses_the_displayed_values() {
+    assert_nest_rows(&[
+        ("count((p: &: count() :> 1) & (p: &: count() :< 2))", &["1"]),
+        ("count((p: &: count() :> 1) | p:C)", &["3"]),
+        ("sum((p: &: count() :> 1) - q:1)", &["2"]),
+        ("count((p: &: count() :> 1) - q:1)", &["1"]),
+        ("sum((p: &: sum(q:)) & (p: &: count() :> 1))", &["7"]),
+        ("count(((p: &: count() :> 0) & q:1) - s:3)", &["1"]),
+        ("sum(((p: &: count()) & q:1) - s:3)", &["2"]),
+        ("sum((p: &: count()) - s:3)", &["5"]),
+        ("(p: &: max(q: &: count())) - s:3", &["A = 2", "B = 1"]),
+        ("sum((p: &: max(q: &: count())) - s:3)", &["3"]),
+        ("sum((p: &: count()) & q:)", &["4"]),
+        ("sum((p: &: sum(q:)) - p:B)", &["4"]),
+        ("count((p: &: sum(q:)) - s:3)", &["3"]),
+        ("sum(p: & (p: &: count()))", &["5"]),
+        ("sum(q: & (p: &: sum(q:)))", &["7"]),
+        ("count(p: & (p: &: sum(q:)))", &["3"]),
+        ("sum(q: & (p: &: extension: &: count()))", &["3"]),
+        ("count((p: &: count()) | q:)", &["3"]),
+        ("count(q: | (p: &: count() :> 1))", &["3"]),
+        (
+            "count((p: &: extension: &: count()) | (p: &: count()))",
+            &["4"],
+        ),
+        ("count((p: &: sum(q:)) | (p: &: count()))", &["3"]),
+        ("p: &: (sum(q:) > count()) & q:", &["1 = 4", "2 = 3"]),
+        (
+            "p: &: (sum(q:) > count()) & (p: &: count())",
+            &["A = 2", "B = 2", "C = 1"],
+        ),
+        ("sum((p: &: 1) & s:3)", &["2"]),
+        (
+            "count(((p: &: q: &: count()) & s:4) | ((p: &: q: &: count()) & s:3))",
+            &["4"],
+        ),
+        (
+            "extension: &: count(((p: &: count()) & s:4) | ((p: &: count()) & s:3))",
+            &["md = 2", "rs = 0"],
+        ),
+        (
+            "count((p: &: count() :> 1) & ((extension: &: count() :> 1) & (r: &: sum(q:) :> 2)))",
+            &["1"],
+        ),
+        ("sum((p: &: sum(q:)) & (p: &: sum(r:)))", &["7"]),
+        ("sum((p: &: sum(q:)) & r:)", &["7"]),
+        ("sum((p: &: sum(q:)) & (p: &: count()) & s:4)", &["4"]),
+        (
+            "count((extension: &: sum(size:)) & (extension: &: count()))",
+            &["3"],
+        ),
+    ]);
+}
+
+#[test]
+fn aggregating_compared_groups_counts_groups() {
+    assert_nest_rows(&[
+        ("count(p: &: (3 > count() > 1))", &["2"]),
+        ("sum(p: &: (3 > count() > 1))", &["4"]),
+        ("count(extension: &: (3 > count() > 0))", &["3"]),
+        (
+            "p: &: count(extension: &: (3 > count() > 1))",
+            &["A = 1", "B = 0", "C = 0"],
+        ),
+        (
+            "p: &: count(extension: &: count() :< 2)",
+            &["A = 0", "B = 2", "C = 1"],
+        ),
+        (
+            "p: &: sum(extension: &: count() :< 2)",
+            &["A = NULL", "B = 2", "C = 1"],
+        ),
+        (
+            "p: &: count((extension: &: count() :< 2) & q:1)",
+            &["A = 0", "B = 1", "C = 0"],
+        ),
+        (
+            "p: &: count((extension: &: count() :> 1) - q:1)",
+            &["A = 0", "B = 0", "C = 0"],
+        ),
+        (
+            "(p: &: count() :> 1) & (p: &: count() :< 2) & p:B",
+            &["three.rs"],
+        ),
+    ]);
+}
+
+#[test]
+fn arithmetic_uses_every_value_of_an_item_and_aggregates_over_all_items() {
+    assert_nest_rows(&[
+        ("q: * r:", &["10", "20"]),
+        ("q: * r: * s:", &["30", "60", "80"]),
+        ("q: * q:", &["1", "4"]),
+        ("(q: * r:) | (s: * 1)", &["10", "20", "3", "4"]),
+        ("(q: * r:) :< 15", &["one.md"]),
+        ("(q: * r:) := (s: * 5 - 5)", &["one.md"]),
+        ("r: := (q: * 5)", &["one.md"]),
+        ("r: := (q: * 10)", &["one.md"]),
+        ("q: :< (s: - 1)", &["one.md", "two.md"]),
+        ("(filename: := name:) & p:B", &["one.md", "three.rs"]),
+        ("avg(s:) - s:", &["-0.5", "0.5"]),
+        ("s: - avg(s:)", &["-0.5", "0.5"]),
+        ("(q: & (s: :> (avg(s:) + 0))) | r:", &["1", "10", "20"]),
+        ("q: -: (q: & (s: :> (avg(s:) + 0)))", &["2"]),
+        ("s: :> (avg(s:) + 0)", &["two.md"]),
+        ("(s: - avg(s:)) :> 0", &["two.md"]),
+        ("(s: * 2) :> (avg(s:) + 4)", &["two.md"]),
+        (
+            "(size: :> (avg(is_dir:false & size:) + 0)) & is_dir:false",
+            &["linked.log", "three.rs"],
+        ),
+        ("s: - sum((p: &: sum(q:) :> 3) & q:)", &["-1", "0"]),
+    ]);
+}
+
+#[test]
+fn summing_a_combination_of_comparisons_is_an_error() {
+    let (store, registry) = items_holding_several_values().connect();
+    for query in [
+        "sum((p: &: count() :> 1) & (p: &: count() :< 3))",
+        "max((p: &: count() :> 1) | p:C)",
+        "sum((p: &: count()) :> (extension: &: count()))",
+        "sum((p: &: count() :> 1) & ((p: &: count()) :> (extension: &: count())))",
+        "sum((p: &: count() :> 1) & ((extension: &: count() :> 1) & (r: &: sum(q:) :> 2)))",
+        "sum((p: &: sum(q:)) | q:1)",
+        "sum((p: &: sum(q:)) | (p: &: count()))",
+        "sum(((p: &: sum(q:)) | (p: &: count())) & s:3)",
+        "extension: &: sum((p: &: sum(q:)) | (p: &: count()))",
+        "p: &: sum((extension: &: count() :> 1) & (extension: &: count() :< 3))",
+    ] {
+        let error = nest_rows(&store, registry, query).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Invalid argument to aggregation"),
+            "{query}: {error:#}"
+        );
+    }
 }

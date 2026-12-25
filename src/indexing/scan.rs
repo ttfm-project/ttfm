@@ -560,10 +560,15 @@ mod tests {
         let link_entry =
             found.get(&link.to_string_lossy().to_string()).unwrap();
         assert_eq!(link_entry.entry.size.value.0, body.len() as i64);
+        assert_eq!(
+            link_entry.entry.inode.value,
+            Some(crate::get_file_ref(&target).unwrap())
+        );
         assert!(!found.contains_key(&broken.to_string_lossy().to_string()));
         let loop_entry =
             found.get(&loop_a.to_string_lossy().to_string()).unwrap();
         assert_eq!(loop_entry.entry.size.value.0, crate::types::METADATA_ERROR);
         assert_eq!(loop_entry.btime, None);
+        assert_eq!(loop_entry.entry.inode.value, None);
     }
 }

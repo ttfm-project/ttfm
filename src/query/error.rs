@@ -935,7 +935,8 @@ pub fn invalid_aggregation_over_scalar(
 
 pub fn invalid_aggregation_inner_item_set() -> anyhow::Error {
     anyhow::anyhow!(
-        "Invalid argument to aggregation: the inner expression is a label comparison (':>', ':<', etc.) \
+        "Invalid argument to aggregation: the inner expression contains label comparisons \
+         (':>', ':<', etc.) or joins nested values with '|', \
          which returns an item set, not a numeric projection. \
          Aggregation functions (sum, avg, etc.) require a numeric projection (e.g., size:)."
     )

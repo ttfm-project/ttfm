@@ -15,14 +15,10 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use super::agg_pieces::{
-    build_agg, build_agg_nest, build_agg_operand_subquery,
-    build_agg_operand_subquery_nest,
-};
 use super::{
-    build_aggregation_context_for_operand, build_nest_context,
-    build_nest_context_for_operand, build_tag_value_agg_expr,
-    label_to_simple_expr, needs_nest_context,
+    build_agg, build_aggregation_context_for_operand,
+    build_nest_context_for_operand, build_resolved_literal_expr,
+    label_to_simple_expr, AggregationContext, ValueRows,
 };
 use crate::db::{
     BiticalType, Col, CustomFunc, Pronoun::*, QueryResultCol, Src,
@@ -328,18 +324,20 @@ pub(super) fn build_resolved_match_in_sql(
 
 pub(super) fn build_resolved_tag_tag_match_sql(
     src: &Src,
-    left_storage: &StorageMapping,
-    left_sql_type: BiticalType,
+    left: &ResolvedOperand,
     op: ComparisonOp,
-    right_storage: &StorageMapping,
-    right_sql_type: BiticalType,
+    right: &ResolvedOperand,
 ) -> SelectStatement {
-    let mut q = Query::select();
-    q.column(Col::ItemId).from(src).group_by_col(Col::ItemId);
-    let left_expr = build_tag_value_agg_expr(left_storage, left_sql_type);
-    let right_expr = build_tag_value_agg_expr(right_storage, right_sql_type);
-    q.and_having(left_expr.binary(to_bin_op(op), right_expr));
-    q
+    let is_string = left.is_string_type() && right.is_string_type();
+    let agg_ctx = AggregationContext::new();
+    let values = ValueRows::new(src, &[left, right], &agg_ctx, None);
+    values.matching_items(
+        Condition::all().add(
+            values
+                .expr(left, is_string)
+                .binary(to_bin_op(op), values.expr(right, is_string)),
+        ),
+    )
 }
 
 pub(super) fn build_scalar_match_sql(
@@ -364,38 +362,27 @@ pub(super) fn build_resolved_scalar_sql(
     storage: &DefinitionStorage,
 ) -> SelectStatement {
     let agg_ctx = build_aggregation_context_for_operand(src, op, storage);
-    let inner = match op {
+    let nest_ctx = build_nest_context_for_operand(src, op, storage);
+    let scalar_expr = match op {
         ResolvedOperand::Aggregation(agg) => {
-            if needs_nest_context(agg.inner_node()) {
-                let nest_ctx =
-                    build_nest_context(src, agg.inner_node(), storage);
-                build_agg_nest(src, agg, &agg_ctx, &nest_ctx)
-            } else {
-                build_agg(src, agg, &agg_ctx)
-            }
+            return scalar_to_volatile_row(build_agg(
+                src,
+                agg,
+                &agg_ctx,
+                Some(&nest_ctx),
+            ));
         }
-        _ => {
-            let needs_nest = op.walk().into_iter().any(|o| {
-                if let ResolvedOperand::Aggregation(agg) = o {
-                    needs_nest_context(agg.inner_node())
-                } else {
-                    false
-                }
-            });
-            let scalar_expr = if needs_nest {
-                let nest_ctx = build_nest_context_for_operand(src, op, storage);
-                build_agg_operand_subquery_nest(src, op, &agg_ctx, &nest_ctx)
-            } else {
-                build_agg_operand_subquery(src, op, &agg_ctx)
-            };
-            let mut stmt = Query::select();
-            stmt.from(src);
-            stmt.expr_as(scalar_expr, Scalar);
-            stmt.limit(1);
-            stmt
-        }
+        ResolvedOperand::Literal(label) => build_resolved_literal_expr(label),
+        _ => ValueRows::new(src, &[op], &agg_ctx, Some(&nest_ctx))
+            .expr(op, op.is_string_type()),
     };
-    scalar_to_volatile_row(inner)
+    scalar_to_volatile_row(
+        Query::select()
+            .expr_as(scalar_expr, Scalar)
+            .from(src)
+            .limit(1)
+            .to_owned(),
+    )
 }
 
 fn cast_union(sv: &SimpleExpr, bitical_type: BiticalType) -> SimpleExpr {

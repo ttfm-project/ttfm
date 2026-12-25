@@ -1,4 +1,5 @@
-use super::confirm::{ReplaceSummary, SummaryNotes};
+use super::confirm::{ConfirmPrompt, ReplaceSummary, SummaryNotes};
+use super::data_source::Supply;
 use super::modify::{effective_strategy, resolve_nodes, ResolvedNode};
 use super::parse::{parse_edit_query, EditQuery};
 use super::search_and_apply_captures::{
@@ -7,8 +8,8 @@ use super::search_and_apply_captures::{
 };
 use super::write::WriteAction;
 use super::{
-    fs_operate, plan, plan_resolved, retain_untaggable, EditStrategy,
-    PlanOutcome, PreparedPlan, QueryType,
+    fs_operate, left_unchanged, plan, plan_resolved, retain_untaggable,
+    supply_found, EditStrategy, PlanOutcome, PreparedPlan, QueryType,
 };
 use crate::db::Store;
 use crate::query::error::WarningSink;
@@ -58,6 +59,8 @@ pub(super) fn prepare(
     old: &str,
     new: &str,
     sink: &mut dyn WarningSink,
+    prompt: &mut dyn ConfirmPrompt,
+    supply: &mut Supply,
 ) -> Result<PlanOutcome> {
     let new_query = parse_edit_query(new, QueryType::Tag, registry)
         .map_err(|e| on("NEW", e))?;
@@ -83,6 +86,9 @@ pub(super) fn prepare(
             check_pair(registry, &old_type, &new_type, new_strategy)?;
         }
     }
+    if let Some(source) = new_query.pending_source() {
+        supply.check(source).map_err(|e| on("NEW", e))?;
+    }
     let item_edits = search_and_apply_captures(
         store,
         registry,
@@ -90,6 +96,11 @@ pub(super) fn prepare(
         Some(&new_query),
         sink,
     )?;
+    let Some(item_edits) =
+        supply_found(store, registry, item_edits, supply, prompt)?
+    else {
+        return Ok(left_unchanged(sink));
+    };
     let capture = TargetCapture::new(old, target.span.start)?;
     let removals = untag_edits(
         store,
@@ -129,7 +140,9 @@ pub fn refresh_query(old: &str, new: &str, registry: &TagRegistry) -> String {
     let Ok(new_query) = parse_edit_query(new, QueryType::Tag, registry) else {
         return old.to_string();
     };
-    if target.right_of_minus || braced_parts(&new_query).next().is_some() {
+    let is_literal = braced_parts(&new_query).next().is_none()
+        && new_query.nodes.iter().all(|n| n.source.is_none());
+    if target.right_of_minus || !is_literal {
         return old.to_string();
     }
     substituted(old, &target, new).unwrap_or_else(|| old.to_string())
@@ -545,6 +558,7 @@ fn removed_labels(
             tag_type: hit.tag_type.clone(),
             label: Some(l),
             strategy,
+            source: None,
         })
         .collect()
 }
@@ -657,6 +671,7 @@ fn replaced(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edit::confirm::IoConfirmPrompt;
     use crate::types::{Intrinsic, ItemId, ItemKind, Origin, Rank, Tags};
 
     fn target(old: &str) -> Result<ReplaceTarget> {
@@ -967,6 +982,7 @@ mod tests {
             tag_type: tt(ty),
             label: Some(edit.validate(label, false).unwrap()),
             strategy: edit.strategy(),
+            source: None,
         }
     }
 
@@ -1052,6 +1068,7 @@ mod tests {
                 tag_type: tt("project"),
                 label: Some(Label::from(label)),
                 strategy: EditStrategy::Append,
+                source: None,
             },
             sources: sources.to_vec(),
         }
@@ -1080,6 +1097,7 @@ mod tests {
             tag_type: tt("item_kind"),
             label: None,
             strategy: EditStrategy::ModifyInjection,
+            source: None,
         };
         assert!(untagged("memo:x*", &item, &[new.clone()]).is_err());
         assert!(untagged("*:x*", &item, &[new]).is_err());
@@ -1171,6 +1189,14 @@ mod tests {
             "project:alpha",
             "project:beta",
             &mut Vec::new(),
+            &mut IoConfirmPrompt {
+                input: &mut std::io::empty(),
+                output: &mut std::io::sink(),
+            },
+            &mut Supply::new(
+                &crate::edit::WriteOptions::noconfirm(),
+                &mut crate::edit::ProcessInput { reads_stdin: false },
+            ),
         )
         .unwrap();
         let crate::edit::PlanOutcome::Ready(plan) = outcome else {

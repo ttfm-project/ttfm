@@ -195,7 +195,7 @@ define_cases! {
         assert: |res, _dir| {
             assert!(
                 names(res).iter().any(|n| n == "y.txt"),
-                "スコープ無しの Nest 内集約比較でもスロット glob が効く（文脈F・MergedNestMatch 経路）: {:?}",
+                "スコープ無しの Nest 内集約比較でもスロット glob が効く: {:?}",
                 names(res)
             );
             Ok(())

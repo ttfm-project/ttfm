@@ -124,6 +124,14 @@ pub enum Commands {
         /// 対象を絞るクエリ（例: "filename:foo.txt"）
         search_query: String,
         /// 付与するタグ（例: "project:A status:done"。DB登録は ""）
+        ///
+        /// `itemdata:` は Itemfile の中身を差し替えます。
+        ///
+        /// - `itemdata:"<text>"`: テキスト。省くとテキストエディタで編集
+        /// - `itemdata::base64(<str>)`、`itemdata::hex(<str>)`: バイナリ。
+        ///   `itemdata::` だけならバイナリエディタで編集
+        /// - `itemdata:::<path>`: ファイルのコピー。省くと標準入力（`-y` が必要）
+        #[arg(verbatim_doc_comment)]
         edit_query: String,
     },
     /// マッチしたアイテムからタグを削除します。
@@ -201,6 +209,8 @@ pub fn build_write_options(cli: &Cli, config: &Config) -> WriteOptions {
         on_hardlink: cli.on_hardlink.or(config.edit.on_hardlink),
         skip_scope: cli.skip_scope.unwrap_or(config.edit.skip_scope),
         on_include_dir: cli.on_include_dir.or(config.edit.on_include_dir),
+        text_editor: config.edit.text_editor.clone(),
+        binary_editor: config.edit.binary_editor.clone(),
     }
 }
 
@@ -226,6 +236,18 @@ mod tests {
             Some(IncludeDirPolicy::Files)
         );
         assert!(Cli::try_parse_from(["ttfm", "decal", "a:b", "new::"]).is_err());
+    }
+
+    #[test]
+    fn editors_come_from_the_config() {
+        let cli = Cli::try_parse_from(["ttfm", "tag", "a:b", "itemdata:"]);
+        let config: Config = toml::from_str(
+            "[edit]\ntext_editor = \"hx\"\nbinary_editor = \"hexedit\"\n",
+        )
+        .unwrap();
+        let options = build_write_options(&cli.unwrap(), &config);
+        assert_eq!(options.text_editor.as_deref(), Some("hx"));
+        assert_eq!(options.binary_editor.as_deref(), Some("hexedit"));
     }
 
     #[test]

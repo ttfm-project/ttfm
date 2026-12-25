@@ -728,3 +728,69 @@ fn cli_index_reports_removed_tagged_and_path_inherited_counts() {
         "expected removed tagged notice, got:\n{s2}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn files_that_cannot_be_inspected_have_no_file_id_and_keep_their_tags() {
+    let replace_with_loop = |path: &Path| {
+        let tmp = path.with_extension("loop.tmp");
+        std::os::unix::fs::symlink(path, &tmp).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    };
+    let (store, registry, _d, root) =
+        setup_ext4(&[("a.txt", "a"), ("b.txt", "bb")]);
+    let [a, b, c, d, e] = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]
+        .map(|name| root.join(name));
+    run_index(&store, &registry, &[&root]);
+    tag(&store, &registry, &path_q(&a), "p:a");
+    tag(&store, &registry, &path_q(&b), "p:b");
+    let ids = [&a, &b].map(|p| item_id_of(&store, &registry, p));
+
+    for path in [&a, &b, &c, &d] {
+        replace_with_loop(path);
+    }
+    for _ in 0..2 {
+        run_index(&store, &registry, &[&root]);
+        assert_eq!([&a, &b].map(|p| item_id_of(&store, &registry, p)), ids);
+        assert!(has_tagged_ids(&store, &registry, "p:a", &ids[..1]));
+        assert!(has_tagged_ids(&store, &registry, "p:b", &ids[1..]));
+        assert_ne!(
+            item_id_of(&store, &registry, &c),
+            item_id_of(&store, &registry, &d)
+        );
+        assert_eq!(find(&store, &registry, "size:-1").len(), 4);
+        assert!(find(&store, &registry, "size:-1 & file_id:*").is_empty());
+    }
+
+    atomic_replace(&a, "readable again");
+    atomic_replace(&b, "readable again too");
+    tag(&store, &registry, &path_q(&b), "filename:e.txt");
+    run_index(&store, &registry, &[&root]);
+    assert_eq!([&a, &e].map(|p| item_id_of(&store, &registry, p)), ids);
+    assert!(has_tagged_ids(&store, &registry, "p:a", &ids[..1]));
+    assert!(has_tagged_ids(&store, &registry, "p:b", &ids[1..]));
+    assert_eq!(find(&store, &registry, "(p:a | p:b) & file_id:*").len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn tags_of_a_removed_file_without_file_id_do_not_move_to_another_file() {
+    let (store, registry, _d, root) = setup_ext4(&[]);
+    let [removed, other] = ["d/a.txt", "e/a.txt"].map(|name| root.join(name));
+    for path in [&removed, &other] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    std::os::unix::fs::symlink(&removed, &removed).unwrap();
+    run_index(&store, &registry, &[&root]);
+    tag(&store, &registry, &path_q(&removed), "p:x");
+
+    std::fs::remove_file(&removed).unwrap();
+    run_index(&store, &registry, &[&root]);
+    std::os::unix::fs::symlink(&other, &other).unwrap();
+    run_index(&store, &registry, &[&root]);
+
+    let other_id = item_id_of(&store, &registry, &other);
+    assert!(find(&store, &registry, "p:x")
+        .iter()
+        .all(|item| item.id != other_id));
+}

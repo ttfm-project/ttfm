@@ -38,7 +38,7 @@ use crate::query::ast::{
     ComparisonOp, NestNode, Operand, QueryNode,
 };
 use crate::query::error;
-use crate::types::{Bitical, Label};
+use crate::types::{Bitical, Label, TypedTag};
 use anyhow::{bail, Result};
 
 // ========== Logical Representation ==========
@@ -115,6 +115,9 @@ fn expand_comparison_with_recursion(
 
     // 連鎖比較 (a < b < c) の展開
     if cmp.rest.len() > 1 {
+        let compares_nest = std::iter::once(&cmp.first)
+            .chain(cmp.rest.iter().map(|(_, operand)| operand))
+            .any(is_keyed_nest);
         let mut nodes = Vec::new();
         let mut left = cmp.first.clone();
         for (op, right) in cmp.rest {
@@ -128,7 +131,11 @@ fn expand_comparison_with_recursion(
             )?);
             left = right;
         }
-        return Ok(QueryNode::And(nodes));
+        return Ok(if compares_nest {
+            QueryNode::ChainedComparison(nodes)
+        } else {
+            QueryNode::And(nodes)
+        });
     }
 
     // Firstオペランドの展開
@@ -313,6 +320,7 @@ fn is_set_operation(node: &QueryNode) -> bool {
     match node {
         // 集合を返す
         QueryNode::And(_)
+        | QueryNode::ChainedComparison(_)
         | QueryNode::Or(_)
         | QueryNode::Difference(_, _)
         | QueryNode::TypedTag(_)
@@ -416,6 +424,7 @@ fn returns_projection(node: &QueryNode) -> bool {
         | QueryNode::ColumnMatch { .. }
         | QueryNode::OriginRef(_)
         | QueryNode::Comparison(_)
+        | QueryNode::ChainedComparison(_)
         | QueryNode::Aggregation(_)
         | QueryNode::DateTimeRange { .. } => false,
         QueryNode::Nest(nest) => match &nest.left {
@@ -684,6 +693,18 @@ fn double_label(v: f64) -> crate::types::Label {
     Label::other(Bitical::Double(v))
 }
 
+/// 左辺を持つ Nest (`p: &: count()` 等) を指すオペランドかどうかを判定します。
+fn is_keyed_nest(operand: &Operand) -> bool {
+    fn contains(node: &QueryNode) -> bool {
+        match node {
+            QueryNode::Nest(nest) => nest.left.is_some(),
+            QueryNode::And(nodes) => nodes.iter().any(contains),
+            _ => false,
+        }
+    }
+    matches!(operand, Operand::Query(node) if contains(node))
+}
+
 /// And ノードから投影ノードとそれ以外のフィルタを分離します。
 /// 左辺が And 以外の場合はフィルタなしとして返します。
 fn split_projection_filter(node: QueryNode) -> (QueryNode, Option<QueryNode>) {
@@ -714,14 +735,18 @@ fn inject_filter_into_aggregations(
 ) -> QueryNode {
     match node {
         QueryNode::Aggregation(agg) => {
+            let inject = |inner: QueryNode| {
+                let inner = inject_filter_into_aggregations(inner, filter);
+                Box::new(wrap_with_filter(inner, filter))
+            };
             let injected = match agg {
-                AggregationNode::Count(inner) => AggregationNode::Count(
-                    Box::new(wrap_with_filter(*inner, filter)),
-                ),
+                AggregationNode::Count(inner) => {
+                    AggregationNode::Count(inject(*inner))
+                }
                 AggregationNode::Arithmetic { op, inner } => {
                     AggregationNode::Arithmetic {
                         op,
-                        inner: Box::new(wrap_with_filter(*inner, filter)),
+                        inner: inject(*inner),
                     }
                 }
             };
@@ -742,6 +767,12 @@ fn inject_filter_into_aggregations(
             })
         }
         QueryNode::And(nodes) => QueryNode::And(
+            nodes
+                .into_iter()
+                .map(|n| inject_filter_into_aggregations(n, filter))
+                .collect(),
+        ),
+        QueryNode::ChainedComparison(nodes) => QueryNode::ChainedComparison(
             nodes
                 .into_iter()
                 .map(|n| inject_filter_into_aggregations(n, filter))
@@ -811,7 +842,7 @@ fn wrap_with_filter(node: QueryNode, filter: &QueryNode) -> QueryNode {
 
 /// Nest ノードの論理展開。
 ///
-/// 左辺をそのまま維持し、右辺(Comparison, And(連鎖比較), Calculation)の各要素へ
+/// 左辺をそのまま維持し、右辺(Comparison, 連鎖比較, Calculation)の各要素へ
 /// 左辺のコンテキスト全体を素直に分配します。
 /// 左辺がフィルタ付き（And展開後）の場合、フィルタを右辺の集計ノードにも注入します。
 fn expand_nest(
@@ -858,7 +889,7 @@ fn expand_nest(
                 range,
             }
         }
-        QueryNode::And(mut nodes) => {
+        QueryNode::And(mut nodes) | QueryNode::ChainedComparison(mut nodes) => {
             // 右辺が And の場合、プロジェクションが含まれているか確認
             let mut projections = Vec::new();
             let mut filters = Vec::new();
@@ -914,22 +945,41 @@ fn expand_nest(
                 })
             } else {
                 // プロジェクションがない、または単純な比較の And の場合は、各要素に左辺を分配する（従来通り）
-                let mut distributed = Vec::new();
+                let mut comparisons = Vec::new();
+                let mut others = Vec::new();
                 for node in filters.into_iter().chain(projections.into_iter()) {
                     match node {
+                        QueryNode::DateTimeRange { first, op, range } => {
+                            comparisons.push(QueryNode::DateTimeRange {
+                                first: distribute_nest_over_operand(
+                                    &left, first,
+                                ),
+                                op,
+                                range,
+                            });
+                        }
                         QueryNode::Comparison(c) => {
-                            distributed
+                            comparisons
                                 .push(expand_nest_comparison(left.clone(), c)?);
                         }
                         _ => {
-                            distributed.push(QueryNode::Nest(NestNode {
+                            others.push(QueryNode::Nest(NestNode {
                                 left: Some(Box::new(left.clone())),
                                 right: node.into_operand(),
                             }));
                         }
                     }
                 }
-                QueryNode::And(distributed)
+                // 括弧内の比較は、全て同じ group で満たす必要がある
+                if comparisons.len() > 1 {
+                    others.push(QueryNode::ChainedComparison(comparisons));
+                } else {
+                    others.append(&mut comparisons);
+                }
+                match others.len() {
+                    1 => others.remove(0),
+                    _ => QueryNode::And(others),
+                }
             }
         }
         // 右辺が Projection(Calculation) → 算術演算の両辺に Nest キーを分配する
@@ -1061,7 +1111,9 @@ fn is_unnestable_right(right: &QueryNode) -> bool {
             is_unnestable_operand(&nest.right)
         }
         QueryNode::Nest(_) => true,
-        QueryNode::And(nodes) | QueryNode::Or(nodes) => {
+        QueryNode::And(nodes)
+        | QueryNode::Or(nodes)
+        | QueryNode::ChainedComparison(nodes) => {
             nodes.iter().any(is_unnestable_right)
         }
         QueryNode::Difference(l, _) => is_unnestable_right(l),
@@ -1107,56 +1159,98 @@ fn is_unnestable_inner(node: &QueryNode) -> bool {
     }
 }
 
+/// Projection を、そのラベルを持つアイテムの条件に置き換えます。
+fn items_matching(node: QueryNode) -> Option<QueryNode> {
+    let all = |nodes: Vec<QueryNode>| match nodes.len() {
+        0 => None,
+        _ => Some(QueryNode::And(nodes)),
+    };
+    match node {
+        QueryNode::Nest(nest) => {
+            let key = match nest.right {
+                Operand::TypeRef(tag_type) => {
+                    Some(QueryNode::TypedTag(TypedTag::new(tag_type, "*")))
+                }
+                Operand::LabelGrouping { tag_type, pattern } => {
+                    Some(QueryNode::TypedTag(TypedTag::new(tag_type, pattern)))
+                }
+                Operand::Query(inner) => items_matching(*inner),
+                _ => None,
+            };
+            let left = nest.left.and_then(|left| items_matching(*left));
+            all(left.into_iter().chain(key).collect())
+        }
+        QueryNode::And(nodes) => {
+            all(nodes.into_iter().filter_map(items_matching).collect())
+        }
+        QueryNode::Or(nodes) => nodes
+            .into_iter()
+            .map(items_matching)
+            .collect::<Option<_>>()
+            .map(QueryNode::Or),
+        QueryNode::Difference(l, r) => {
+            match (items_matching(*l), items_matching(*r)) {
+                (Some(l), Some(r)) => {
+                    Some(QueryNode::Difference(Box::new(l), Box::new(r)))
+                }
+                (l, _) => l,
+            }
+        }
+        other => Some(other),
+    }
+}
+
+/// `filters` は集約の括弧内で Nest に並ぶ条件。集計範囲に含めるため左辺へ移します。
 fn unnest_inner(
     node: QueryNode,
+    filters: &[QueryNode],
     wrap: &dyn Fn(Box<QueryNode>) -> AggregationNode,
 ) -> QueryNode {
     match node {
         QueryNode::Nest(nest) if is_unnestable_operand(&nest.right) => {
+            let left = nest.left.map(|left| match filters {
+                [] => left,
+                _ => Box::new(QueryNode::And(
+                    std::iter::once(*left)
+                        .chain(filters.iter().cloned())
+                        .collect(),
+                )),
+            });
             QueryNode::Nest(NestNode {
-                left: nest.left,
+                left,
                 right: Operand::Aggregation(Box::new(wrap(Box::new(
                     nest.right.into_node(),
                 )))),
             })
         }
-        QueryNode::And(nodes) => {
-            let mut done = false;
-            let new_nodes = nodes
-                .into_iter()
-                .map(|n| {
-                    if !done && is_unnestable_inner(&n) {
-                        done = true;
-                        unnest_inner(n, wrap)
-                    } else {
-                        n
-                    }
-                })
-                .collect();
-            QueryNode::And(new_nodes)
-        }
-        QueryNode::Or(nodes) => {
-            let mut done = false;
-            let new_nodes = nodes
-                .into_iter()
-                .map(|n| {
-                    if !done && is_unnestable_inner(&n) {
-                        done = true;
-                        unnest_inner(n, wrap)
-                    } else {
-                        n
-                    }
-                })
-                .collect();
-            QueryNode::Or(new_nodes)
-        }
-        QueryNode::Difference(l, r) => {
-            if is_unnestable_inner(&l) {
-                QueryNode::Difference(Box::new(unnest_inner(*l, wrap)), r)
-            } else {
-                QueryNode::Difference(l, r)
+        QueryNode::And(mut nodes) => {
+            if let Some(i) = nodes.iter().position(is_unnestable_inner) {
+                let nest = nodes.remove(i);
+                let beside = nodes.iter().cloned().filter_map(items_matching);
+                let filters: Vec<_> =
+                    filters.iter().cloned().chain(beside).collect();
+                nodes.insert(i, unnest_inner(nest, &filters, wrap));
             }
+            QueryNode::And(nodes)
         }
+        QueryNode::Or(mut nodes) => {
+            if let Some(i) = nodes.iter().position(is_unnestable_inner) {
+                let nest = nodes.remove(i);
+                nodes.insert(i, unnest_inner(nest, filters, wrap));
+            }
+            QueryNode::Or(nodes)
+        }
+        QueryNode::Difference(l, r) if is_unnestable_inner(&l) => {
+            let rest = items_matching((*r).clone()).map(|excluded| {
+                QueryNode::Difference(
+                    Box::new(QueryNode::TypedTag(TypedTag::new("*", "*"))),
+                    Box::new(excluded),
+                )
+            });
+            let filters: Vec<_> = filters.iter().cloned().chain(rest).collect();
+            QueryNode::Difference(Box::new(unnest_inner(*l, &filters, wrap)), r)
+        }
+        QueryNode::Difference(l, r) => QueryNode::Difference(l, r),
         other => QueryNode::Aggregation(wrap(Box::new(other))),
     }
 }
@@ -1174,10 +1268,10 @@ fn operand_is_nest(op: &Operand) -> bool {
 fn unnest_aggregation(agg: AggregationNode) -> QueryNode {
     match agg {
         AggregationNode::Count(inner) => {
-            unnest_inner(*inner, &|r| AggregationNode::Count(r))
+            unnest_inner(*inner, &[], &|r| AggregationNode::Count(r))
         }
         AggregationNode::Arithmetic { op, inner } => {
-            unnest_inner(*inner, &|r| AggregationNode::Arithmetic {
+            unnest_inner(*inner, &[], &|r| AggregationNode::Arithmetic {
                 op,
                 inner: r,
             })
@@ -1848,8 +1942,8 @@ mod tests {
         }
     }
 
-    /// 連鎖比較 + Nest: And に展開された各 Comparison にコンテキストが分配されることを確認
-    /// `parentdir: &: (200 > sum(size:) > 50)` → And([Comparison, Comparison])
+    /// 連鎖比較 + Nest: ChainedComparison に展開された各 Comparison にコンテキストが分配されることを確認
+    /// `parentdir: &: (200 > sum(size:) > 50)` → ChainedComparison([Comparison, Comparison])
     /// 各 Comparison のオペランドが Nest で包まれること
     #[test]
     fn test_nest_chained_comparison_expansion() {
@@ -1890,9 +1984,9 @@ mod tests {
 
         let expanded = expand_query_node(&lens, node, &mut Vec::new()).unwrap();
 
-        // 結果は And([Comparison, Comparison]) であるべき
+        // 結果は ChainedComparison([Comparison, Comparison]) であるべき
         match &expanded {
-            QueryNode::And(nodes) => {
+            QueryNode::ChainedComparison(nodes) => {
                 // 各ノードが Comparison であること
                 let comparisons: Vec<_> = nodes
                     .iter()

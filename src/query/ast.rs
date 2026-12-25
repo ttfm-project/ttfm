@@ -145,6 +145,9 @@ pub enum QueryNode {
     Difference(Box<QueryNode>, Box<QueryNode>),
     /// 比較演算
     Comparison(ComparisonNode),
+    /// 連鎖比較 (`a < b < c`) のうち、Nest を比べるもの。
+    /// 同じ group で全ての比較を満たす必要があるので、`And` とは区別する。
+    ChainedComparison(Vec<QueryNode>),
     /// 汎用タグ検索 (TypedTag 型を使用)
     TypedTag(TypedTag),
     /// 物理カラムに対する検索 (rank, size, mtime, name, id 等)
@@ -211,7 +214,7 @@ impl QueryNode {
 
     fn collect_types(&self, types: &mut HashSet<String>) {
         match self {
-            QueryNode::And(nodes) => {
+            QueryNode::And(nodes) | QueryNode::ChainedComparison(nodes) => {
                 for node in nodes {
                     node.collect_types(types);
                 }

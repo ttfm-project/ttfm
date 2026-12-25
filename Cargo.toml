@@ -1,6 +1,6 @@
 [package]
 name = "ttfm"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2021"
 license = "GPL-3.0-only"
 
@@ -38,13 +38,14 @@ filetime = "0.2.27"
 reedline = { version = "0.47.0", default-features = false }
 crossterm = "0.29"
 flate2 = "1.1"
+base64 = "0.23"
+tempfile = "3.24.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
 filetime = "0.2.27"
-tempfile = "3.24.0"
 rstest = "0.25"
 libc = "0.2"
 

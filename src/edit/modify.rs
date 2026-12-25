@@ -1,4 +1,5 @@
 use super::{
+    data_source::DataSource,
     new_target::PROVISIONAL_NAME,
     parse::EditQuery,
     write::{DeleteTarget, TagOp, WriteAction},
@@ -39,7 +40,7 @@ pub(super) fn is_transferable(
 
 pub(super) fn is_automatic_name(tag: &TypedTag) -> bool {
     tag.tag_type() == TagType::Base(SType::Name)
-        && tag.as_str() == PROVISIONAL_NAME
+        && crate::itemdata::without_gz(&tag.as_str()) == PROVISIONAL_NAME
 }
 
 pub(super) fn carried_tags<'a>(
@@ -304,6 +305,7 @@ pub struct ResolvedNode {
     pub tag_type: TagType,
     pub label: Option<Label>,
     pub strategy: EditStrategy,
+    pub source: Option<DataSource>,
 }
 
 pub fn resolve_nodes(
@@ -324,16 +326,17 @@ pub fn resolve_nodes(
             if matches!(query_type, QueryType::Untag) {
                 check_untag_allowed(&tag_type, registry)?;
             }
-            let label = n
-                .label
-                .as_ref()
-                .map(|l| edit.validate(&l.value(), l.quoted))
-                .transpose()?;
+            let label = match (&n.label, &n.source) {
+                (Some(l), Some(_)) => Some(Label::from(l.value().as_str())),
+                (Some(l), None) => Some(edit.validate(&l.value(), l.quoted)?),
+                (None, _) => None,
+            };
             let strategy = edit.strategy();
             Ok(ResolvedNode {
                 tag_type,
                 label,
                 strategy,
+                source: n.source.clone(),
             })
         })
         .collect()
@@ -608,7 +611,10 @@ mod tests {
         let is_automatic =
             |name: &str| is_automatic_name(&TypedTag::new(SType::Name, name));
         assert!(is_automatic(PROVISIONAL_NAME));
-        assert!(!is_automatic("plan") && !is_automatic("1"));
+        assert!(is_automatic(&format!("{PROVISIONAL_NAME}.gz")));
+        for name in ["plan", "plan.gz", "1"] {
+            assert!(!is_automatic(name), "{name}");
+        }
     }
 
     fn eq(q: &str, qt: QueryType) -> EditQuery {
@@ -1111,6 +1117,7 @@ mod tests {
             tag_type: TagType::Base(SType::Name),
             label: Some(TypedTag::new(SType::Name, value).label),
             strategy: EditStrategy::Replace,
+            source: None,
         };
         let nodes = [replace_node("one"), replace_node("two")];
         let actions =
@@ -1367,6 +1374,7 @@ mod tests {
             tag_type: TagType::from("bitical_type"),
             label: None,
             strategy: EditStrategy::RemoveOnly,
+            source: None,
         }];
         let err = modify(&item, &nodes, QueryType::Untag, &reg).unwrap_err();
         assert!(err
@@ -1391,6 +1399,7 @@ mod tests {
             tag_type: TagType::Base(SType::ItemId),
             label: Some(Label::other(crate::types::Bitical::Integer(fid))),
             strategy: EditStrategy::RemoveOnly,
+            source: None,
         }];
         let hit =
             modify(&make_item(fid), &nodes, QueryType::Untag, &reg).unwrap();
@@ -1495,6 +1504,7 @@ mod tests {
                 tag_type: TagType::Base(SType::ItemfileType),
                 label: None,
                 strategy: EditStrategy::Replace,
+                source: None,
             }],
             QueryType::Untag,
             &reg,

@@ -17,13 +17,15 @@
 
 use super::{
     fs_operate::{
-        FsCreate, FsDelete, FsHouse, FsIssue, FsMove, FsPlan, NonEmptyDirPlan,
+        FsCreate, FsDelete, FsHouse, FsIssue, FsItemdata, FsMove, FsPlan,
+        NonEmptyDirPlan,
     },
     parse::EditQuery,
     write::{DeleteTarget, TagOp, WriteAction},
     WriteOptions,
 };
 use crate::config::{ConflictPolicy, HardlinkPolicy, SkipScope};
+use crate::itemdata::ItemfileType;
 use crate::itemfile::{device_of, existing_parent, PlannedVilla};
 use crate::response::Item;
 use crate::types::{ItemId, Label, Origin, SType, TagType, TypedTag};
@@ -115,66 +117,44 @@ pub(super) fn resolve_itemfile_conflicts(
         return Ok(());
     }
     let mut cache: HashMap<(TagType, Vec<String>), Label> = HashMap::new();
-    for conflict in conflicts {
-        let mut skip_item = false;
-        let chosen_data = if conflict.data_candidates.is_empty() {
-            None
-        } else {
-            let labels: Vec<Label> = conflict
-                .data_candidates
-                .iter()
-                .map(|s| Label::from(s.as_str()))
-                .collect();
-            match choose_replace_label(
-                &conflict.item,
-                &TagType::Base(SType::Itemdata),
+    for edit in conflicts {
+        let mut choose = |tag_type: SType, labels: Vec<Label>| {
+            if labels.is_empty() {
+                return Ok(Some(None));
+            }
+            let chosen = choose_replace_label(
+                &edit.item,
+                &TagType::Base(tag_type),
                 &labels,
                 policy_override,
                 interactive,
                 prompt,
                 &mut cache,
-            )? {
-                Some(l) => Some(l.as_str()),
-                None => {
-                    skip_item = true;
-                    None
-                }
-            }
+            )?;
+            anyhow::Ok(
+                chosen.map(|c| labels.iter().position(|label| *label == c)),
+            )
         };
-        let chosen_type = if skip_item || conflict.type_candidates.is_empty() {
-            None
-        } else {
-            let labels: Vec<Label> = conflict
-                .type_candidates
-                .iter()
-                .map(|s| Label::from(s.as_str()))
-                .collect();
-            match choose_replace_label(
-                &conflict.item,
-                &TagType::Base(SType::ItemfileType),
-                &labels,
-                policy_override,
-                interactive,
-                prompt,
-                &mut cache,
-            )? {
-                Some(l) => Some(l.as_str()),
-                None => {
-                    skip_item = true;
-                    None
-                }
-            }
-        };
-        if skip_item {
-            skipped.insert(conflict.item);
+        let contents = &edit.wanted.contents;
+        let labels = contents.iter().map(|d| d.label.clone()).collect();
+        let Some(data) = choose(SType::Itemdata, labels)? else {
+            skipped.insert(edit.item);
             continue;
-        }
-        super::fs_operate::materialize_itemfile_conflict(
+        };
+        let types = &edit.wanted.types;
+        let labels = types.iter().map(|t| Label::from(t.as_str())).collect();
+        let Some(itemfile_type) = choose(SType::ItemfileType, labels)? else {
+            skipped.insert(edit.item);
+            continue;
+        };
+        let data = data.map(|i| contents[i].clone());
+        let itemfile_type = itemfile_type.map(|i| types[i]);
+        super::fs_operate::plan_chosen_itemdata(
             fs_plan,
             store,
-            conflict,
-            chosen_data,
-            chosen_type,
+            edit,
+            data,
+            itemfile_type,
         )?;
     }
     Ok(())
@@ -593,6 +573,39 @@ pub struct ReplaceSummary {
     pub target: String,
 }
 
+/// How many items a write moves from one `itemfile_type` to another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeChange {
+    pub from: ItemfileType,
+    pub to: ItemfileType,
+    pub items: usize,
+}
+
+impl std::fmt::Display for TypeChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { from, to, items } = self;
+        write!(f, "itemfile_type: {from} → {to} ({items} items)")
+    }
+}
+
+fn count_type_changes(itemdatas: &[FsItemdata]) -> Vec<TypeChange> {
+    let mut changes: Vec<TypeChange> = Vec::new();
+    for d in itemdatas.iter().filter(|d| d.from_type != d.to_type) {
+        match changes
+            .iter_mut()
+            .find(|c| (c.from, c.to) == (d.from_type, d.to_type))
+        {
+            Some(change) => change.items += 1,
+            None => changes.push(TypeChange {
+                from: d.from_type,
+                to: d.to_type,
+                items: 1,
+            }),
+        }
+    }
+    changes
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmSummary {
     pub matched_items: usize,
@@ -606,6 +619,7 @@ pub struct ConfirmSummary {
     pub cast_info: Option<CastSummary>,
     pub replacing: Option<ReplaceSummary>,
     pub replaced_files: Vec<PathBuf>,
+    pub type_changes: Vec<TypeChange>,
 }
 
 impl std::fmt::Display for ConfirmSummary {
@@ -662,6 +676,9 @@ impl std::fmt::Display for ConfirmSummary {
                 .collect::<Vec<_>>()
                 .join(", ");
             write!(f, " (Skipped non-transferable types: {})", types)?;
+        }
+        for change in &self.type_changes {
+            write!(f, "\n{change}")?;
         }
         if let Some(first) = self.replaced_files.first() {
             if self.replaced_files.len() == 1 {
@@ -722,6 +739,11 @@ pub trait ConfirmPrompt {
     ) -> Result<NonEmptyDirChoice>;
     fn ask_include_dir(&mut self, dirs: &[PathBuf])
         -> Result<IncludeDirChoice>;
+
+    /// Asked when an edited text cannot be read back.
+    fn ask_reopen_editor(&mut self, _error: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// `StdinLock` はプロセスに 1 つしかなく、質問しない編集まで互いを待たせるため、
@@ -771,6 +793,14 @@ impl<'a, R: BufRead, W: Write> IoConfirmPrompt<'a, R, W> {
 }
 
 impl<'a, R: BufRead, W: Write> ConfirmPrompt for IoConfirmPrompt<'a, R, W> {
+    fn ask_reopen_editor(&mut self, error: &str) -> Result<bool> {
+        write!(self.output, "{error}\nOpen the editor again? [Y/n]: ")?;
+        self.output.flush()?;
+        let mut buf = String::new();
+        let is_open = self.input.read_line(&mut buf)? > 0;
+        Ok(is_open && !buf.trim().eq_ignore_ascii_case("n"))
+    }
+
     fn ask_confirmation(&mut self, summary: &ConfirmSummary) -> Result<bool> {
         writeln!(self.output, "{summary}")?;
         self.ask_yes_no("Apply these changes?")
@@ -1563,9 +1593,6 @@ pub(super) fn confirm_resolved(
         .delete_itemfiles
         .retain(|d| !skipped.contains(&d.item));
     fs_plan.itemdatas.retain(|d| !skipped.contains(&d.item));
-    fs_plan
-        .itemfile_types
-        .retain(|t| !skipped.contains(&t.item));
     fs_plan.new_villas.retain(|v| {
         fs_plan
             .houses
@@ -1631,7 +1658,6 @@ pub(super) fn confirm_resolved(
             + fs_plan.creates.len()
             + fs_plan.attrs.len()
             + fs_plan.itemdatas.len()
-            + fs_plan.itemfile_types.len()
             + deleted_files
             + housed_files;
         let mut replaced_files: Vec<PathBuf> = fs_plan
@@ -1649,18 +1675,29 @@ pub(super) fn confirm_resolved(
             .collect();
         replaced_files.sort();
         replaced_files.dedup();
+        let is_registration = !item_edits.is_empty()
+            && item_edits.iter().all(|(_, q)| q.is_none());
+        let matched_items = if is_registration {
+            item_edits
+                .iter()
+                .filter(|(i, _)| !i.id.is_stored() && !skipped.contains(&i.id))
+                .count()
+        } else {
+            item_edits.len()
+        };
         let summary = ConfirmSummary {
-            matched_items: item_edits.len(),
+            matched_items,
             fs_ops,
             tag_ops: count_tag_modifications(&actions, item_edits),
             deleted_items,
             deleted_files,
             housed_files,
-            is_registration: item_edits.iter().all(|(_, q)| q.is_none()),
+            is_registration,
             skipped_types: notes.skipped_types,
             cast_info: notes.cast_info,
             replacing: notes.replacing,
             replaced_files,
+            type_changes: count_type_changes(&fs_plan.itemdatas),
         };
         if !prompt.ask_confirmation(&summary)? {
             return Ok(None);
@@ -1827,14 +1864,12 @@ mod tests {
     fn creation(item: ItemId, to: PathBuf, dir: &Path) -> FsCreate {
         FsCreate {
             item,
-            source: super::super::fs_operate::CreateSource::Content(
-                String::new(),
-            ),
+            source: super::super::fs_operate::CreateSource::empty(),
             to,
             slot: None,
             members: vec![],
             carried: vec![],
-            is_gztext: false,
+            user_type: Default::default(),
             index_dir: dir.to_path_buf(),
         }
     }
@@ -1855,6 +1890,7 @@ mod tests {
             from: dir.path().join("a.txt"),
             to: dir.path().join("x.txt"),
             crossed: false,
+            recode: Default::default(),
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
             clears_user_itemfile_type: false,
@@ -1976,6 +2012,7 @@ mod tests {
             from: from.clone(),
             to: to.clone(),
             crossed: false,
+            recode: Default::default(),
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
             clears_user_itemfile_type: false,
@@ -2012,6 +2049,7 @@ mod tests {
             from,
             to,
             crossed: false,
+            recode: Default::default(),
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
             clears_user_itemfile_type: false,
@@ -2046,6 +2084,7 @@ mod tests {
             from,
             to,
             crossed: false,
+            recode: Default::default(),
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
             clears_user_itemfile_type: false,
@@ -2076,6 +2115,7 @@ mod tests {
                 from: p1.clone(),
                 to: PathBuf::from("/b/1.txt"),
                 crossed: false,
+                recode: Default::default(),
                 index_dir: PathBuf::from("/b"),
                 is_itemfile_restore: false,
                 clears_user_itemfile_type: false,
@@ -2088,6 +2128,7 @@ mod tests {
                 from: p2.clone(),
                 to: PathBuf::from("/b/2.txt"),
                 crossed: false,
+                recode: Default::default(),
                 index_dir: PathBuf::from("/b"),
                 is_itemfile_restore: false,
                 clears_user_itemfile_type: false,
@@ -2208,6 +2249,7 @@ mod tests {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            type_changes: Vec::new(),
         };
         assert_eq!(
             summary.to_string(),
@@ -2231,6 +2273,7 @@ mod tests {
             }),
             replacing: None,
             replaced_files: Vec::new(),
+            type_changes: Vec::new(),
         };
         assert!(cast_summary.to_string().contains(
             "Converting 10 item(s) of type 'score' from string to integer"
@@ -2251,6 +2294,7 @@ mod tests {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            type_changes: Vec::new(),
         };
         assert_eq!(
             summary.to_string(),
@@ -2269,6 +2313,7 @@ mod tests {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            type_changes: Vec::new(),
         };
         assert!(housed_summary
             .to_string()
@@ -2375,6 +2420,7 @@ mod tests {
             from: base.join(name),
             to: new_dir.join(name),
             crossed: false,
+            recode: Default::default(),
             index_dir: new_dir.clone(),
             is_itemfile_restore: false,
             clears_user_itemfile_type: false,
@@ -2471,6 +2517,7 @@ mod tests {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            type_changes: Vec::new(),
         }
     }
 
@@ -2510,6 +2557,7 @@ mod tests {
             from: a,
             to: existing,
             crossed: false,
+            recode: Default::default(),
             index_dir: dir.path().to_path_buf(),
             is_itemfile_restore: false,
             clears_user_itemfile_type: false,
@@ -2973,6 +3021,7 @@ mod tests {
                     from: src,
                     to: conflict_target,
                     crossed: false,
+                    recode: Default::default(),
                     index_dir: dir.path().to_path_buf(),
                     is_itemfile_restore: false,
                     clears_user_itemfile_type: false,

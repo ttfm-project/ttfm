@@ -17,11 +17,14 @@
 
 use crate::db::Store;
 use crate::edit::EditResponse;
+use crate::itemdata::{preview_itemdata, ItemfileType};
 use crate::query::error::{Warning, WarningSink};
 use crate::response::SearchResponse;
 use crate::tag::TagRegistry;
+use crate::types::{SType, TagType};
 use crate::Item;
 use std::io::Write;
+use std::path::Path;
 use terminal_size::{terminal_size, Width};
 
 pub struct ColorWarningSink<W: Write> {
@@ -145,6 +148,27 @@ pub fn print_results(
     );
 }
 
+fn table_cell(registry: &TagRegistry, item: &Item, key: &TagType) -> String {
+    if *key == TagType::from(SType::Itemdata) {
+        return itemdata_cell(item);
+    }
+    item.get_tag_value(key.as_str())
+        .map(|raw| registry.format_display(key.as_str(), &raw))
+        .unwrap_or_default()
+}
+
+fn itemdata_cell(item: &Item) -> String {
+    let Some(path) = item.get_tag_value(SType::Itemfile.into()) else {
+        return String::new();
+    };
+    let itemfile_type = item
+        .get_tag_value(SType::ItemfileType.into())
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(ItemfileType::Binary);
+    preview_itemdata(Path::new(&path), itemfile_type)
+        .unwrap_or_else(|_| "(unreadable)".to_string())
+}
+
 pub fn print_results_with_options(
     store: &Store,
     registry: &TagRegistry,
@@ -211,6 +235,11 @@ pub fn print_results_with_options(
     };
     for group in groups {
         let mut sorted_keys = group.keys.clone();
+        if sorted_keys.contains(&SType::Itemfile.into())
+            && !sorted_keys.contains(&SType::Itemdata.into())
+        {
+            sorted_keys.push(SType::Itemdata.into());
+        }
         sorted_keys.sort_by(|a, b| {
             let r_a = type_ranks
                 .get(a.as_str())
@@ -230,38 +259,35 @@ pub fn print_results_with_options(
         });
 
         let mut item_id_width = 7;
-        let mut col_widths = vec![0; sorted_keys.len()];
-
+        let mut col_widths: Vec<usize> = sorted_keys
+            .iter()
+            .map(|key| console::measure_text_width(key.as_str()))
+            .collect();
+        let mut rows = Vec::with_capacity(group.results.len());
         for res in &group.results {
-            item_id_width = item_id_width
-                .max(console::measure_text_width(&res.id.to_string()));
-            for (i, key) in sorted_keys.iter().enumerate() {
-                let val_str = res
-                    .get_tag_value(key.as_str())
-                    .map(|raw| registry.format_display(key.as_str(), &raw))
-                    .unwrap_or_default();
-                col_widths[i] =
-                    col_widths[i].max(console::measure_text_width(&val_str));
+            let id = res.id.to_string();
+            item_id_width = item_id_width.max(console::measure_text_width(&id));
+            let cells: Vec<String> = sorted_keys
+                .iter()
+                .map(|key| table_cell(registry, res, key))
+                .collect();
+            for (width, cell) in col_widths.iter_mut().zip(&cells) {
+                *width = (*width).max(console::measure_text_width(cell));
             }
-        }
-        for (i, key) in sorted_keys.iter().enumerate() {
-            col_widths[i] =
-                col_widths[i].max(console::measure_text_width(key.as_str()));
+            rows.push((id, cells));
         }
 
         let mut group_has_next = false;
         let mut group_next_offset = 0;
 
         {
-            let mut print_line = |res_opt: Option<&Item>| {
+            let mut print_line = |row: Option<&(String, Vec<String>)>| {
                 let mut current_width = 0;
                 let sep = "  ";
                 let sep_len = sep.len();
-                let is_header = res_opt.is_none();
+                let is_header = row.is_none();
 
-                let id_str = res_opt
-                    .map(|r| r.id.to_string())
-                    .unwrap_or_else(|| "item_id".to_string());
+                let id_str = row.map_or("item_id", |(id, _)| id);
                 let available = effective_width.saturating_sub(current_width);
                 if available == 0 {
                     return;
@@ -269,14 +295,14 @@ pub fn print_results_with_options(
 
                 let id_disp = if item_id_width <= available {
                     console::pad_str(
-                        &id_str,
+                        id_str,
                         item_id_width,
                         console::Alignment::Left,
                         None,
                     )
                     .to_string()
                 } else {
-                    truncate_text(&id_str, available)
+                    truncate_text(id_str, available)
                 };
 
                 if is_header {
@@ -296,6 +322,8 @@ pub fn print_results_with_options(
                 for (i, key) in
                     sorted_keys.iter().enumerate().skip(options.col_offset)
                 {
+                    let val_str =
+                        row.map_or(key.as_str(), |(_, cells)| &cells[i]);
                     let target_width = col_widths[i];
                     let available_content_w =
                         effective_width.saturating_sub(current_width + sep_len);
@@ -305,19 +333,9 @@ pub fn print_results_with_options(
 
                     if is_single_oversized {
                         write!(writer, "{}", sep).unwrap_or(());
-                        let val_str = if is_header {
-                            key.as_str().to_string()
-                        } else {
-                            res_opt
-                                .and_then(|r| r.get_tag_value(key.as_str()))
-                                .map(|raw| {
-                                    registry.format_display(key.as_str(), &raw)
-                                })
-                                .unwrap_or_default()
-                        };
                         let pad_indent = " ".repeat(current_width + sep_len);
                         let wrapped = wrap_text_slices(
-                            &val_str,
+                            val_str,
                             available_content_w,
                             available_content_w,
                         )
@@ -369,21 +387,8 @@ pub fn print_results_with_options(
                     write!(writer, "{}", sep).unwrap_or(());
                     current_width += sep_len;
 
-                    let val_str = if is_header {
-                        res_opt
-                            .map(|_| "".to_string())
-                            .unwrap_or_else(|| key.as_str().to_string())
-                    } else {
-                        res_opt
-                            .and_then(|r| r.get_tag_value(key.as_str()))
-                            .map(|raw| {
-                                registry.format_display(key.as_str(), &raw)
-                            })
-                            .unwrap_or_default()
-                    };
-
                     let out = console::pad_str(
-                        &val_str,
+                        val_str,
                         target_width,
                         console::Alignment::Left,
                         None,
@@ -400,8 +405,8 @@ pub fn print_results_with_options(
             };
 
             print_line(None);
-            for res in &group.results {
-                print_line(Some(res));
+            for row in &rows {
+                print_line(Some(row));
             }
         }
         writeln!(writer).unwrap_or(());

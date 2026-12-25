@@ -453,7 +453,6 @@ pub enum Pronoun {
     Rn,
     // --- サブクエリエイリアス ---
     View,
-    Proj,
     Pivot,
     NvFilter,
     Pk,
@@ -464,7 +463,6 @@ pub enum Pronoun {
     R,
     // --- 中間カラム ---
     Nvalue,
-    Group,
     Representative,
     Label,
     Scalar,

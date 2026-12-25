@@ -16,24 +16,18 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use super::{
-    agg_expr, apply_arithmetic_agg, apply_arithmetic_op, build_agg,
-    build_agg_calc_eav_expr, build_agg_calc_expr, build_agg_calc_subquery,
-    build_agg_calc_subquery_nest, build_agg_nest, build_aggregation_context,
-    build_merged_nest_match_sql, build_nest_context, build_nest_match_sql,
-    build_nest_nest_match_sql, build_resolved_literal_expr,
-    build_storage_column_expr, build_tag_value_agg_expr,
-    needs_aggregation_context, needs_nest_context, nvalue_rhs_condition,
-    subquery, try_dispatch_common, AggregationContext, NestContext,
+    build_agg, build_aggregation_context, build_chained_comparison_sql,
+    build_nest_context, build_nest_match_sql, build_nest_nest_match_sql,
+    build_scalar_agg, needs_aggregation_context, needs_nest_context,
+    nvalue_rhs_condition, try_dispatch_common, AggregationContext, NestContext,
+    ValueRows,
 };
-use crate::db::{
-    BiticalType, Col, CustomFunc, Pronoun::Sub, QueryResultCol, Src,
-};
+use crate::db::{Col, CustomFunc, QueryResultCol, Src};
 use crate::query::ast::ComparisonOp;
 use crate::query::lens_resolver::{
-    DefinitionStorage, NvalueRhs, ResolvedAggregationNode,
-    ResolvedCalculationNode, ResolvedNode, ResolvedOperand,
+    DefinitionStorage, ResolvedCalculationNode, ResolvedNode, ResolvedOperand,
 };
-use crate::query::lens_schema::{to_bin_op, StorageMapping};
+use crate::query::lens_schema::to_bin_op;
 use crate::types::ItemKind;
 use sea_query::{Condition, Expr, Query, SelectStatement, SimpleExpr};
 
@@ -163,22 +157,6 @@ impl BuildPick for PickNode<'_> {
     }
 }
 
-/// タグの typeフィルタをWHERE句に追加します。
-fn add_type_filters(
-    stmt: &mut SelectStatement,
-    calc: &ResolvedCalculationNode,
-) {
-    for op in calc.left.walk().into_iter().chain(calc.right.walk()) {
-        if let ResolvedOperand::TagRef {
-            storage: StorageMapping::Basic { tag_type, .. },
-            ..
-        } = op
-        {
-            stmt.and_where(Expr::col(Col::Type).eq(tag_type.as_str()));
-        }
-    }
-}
-
 /// コンテキストなしで SQL を生成します（集約・Nest ノードを含まないクエリ向け）。
 pub fn build_pick(
     src: &Src,
@@ -201,71 +179,10 @@ pub fn build_pick_agg(
     storage: &DefinitionStorage,
 ) -> SelectStatement {
     node.fold(&|node, child_sqls: Vec<SelectStatement>| {
-        match try_dispatch_common(src, node, child_sqls, storage) {
-            Ok(sql) => sql,
-            Err(_) => match node {
-                ResolvedNode::MergedNestMatch {
-                    keys,
-                    matches,
-                    is_or,
-                } => build_merged_nest_match_sql(
-                    src, keys, matches, *is_or, agg_ctx,
-                ),
-                ResolvedNode::Aggregation(agg) => build_agg(src, agg, agg_ctx),
-                ResolvedNode::AggregationMatch { agg, op, rhs } => {
-                    build_agg_match(src, agg, *op, rhs, agg_ctx)
-                }
-                ResolvedNode::CalculationMatch { calc, op, rhs } => {
-                    build_calculation_match_sql(src, calc, *op, rhs, agg_ctx)
-                }
-                ResolvedNode::TagCalculationMatch {
-                    storage,
-                    bitical_type,
-                    op,
-                    calc,
-                    ..
-                } => build_tag_calculation_match_sql(
-                    src,
-                    storage,
-                    *bitical_type,
-                    *op,
-                    calc,
-                    agg_ctx,
-                ),
-                ResolvedNode::AggregationCalculationMatch { agg, op, calc } => {
-                    build_agg_calc_match(src, agg, *op, calc, agg_ctx)
-                }
-                ResolvedNode::CalculationCalculationMatch {
-                    left_calc,
-                    op,
-                    right_calc,
-                } => build_calculation_calculation_match_sql(
-                    src, left_calc, *op, right_calc, agg_ctx,
-                ),
-                ResolvedNode::AggregationAggregationMatch {
-                    left,
-                    op,
-                    right,
-                } => build_agg_agg_match(src, left, *op, right, agg_ctx),
-                ResolvedNode::AggregationTagMatch {
-                    agg,
-                    op,
-                    storage,
-                    bitical_type,
-                    ..
-                } => build_agg_tag_match(
-                    src,
-                    agg,
-                    *op,
-                    storage,
-                    *bitical_type,
-                    agg_ctx,
-                ),
-                _ => unreachable!(
-                    "build_pick_agg called with nest node: use build_pick_nest"
-                ),
-            },
-        }
+        try_dispatch_common(src, node, child_sqls, storage)
+            .ok()
+            .or_else(|| try_dispatch_scalar(src, node, agg_ctx, None))
+            .expect("build_pick_agg called with nest node: use build_pick_nest")
     })
 }
 
@@ -278,484 +195,162 @@ pub fn build_pick_nest(
     storage: &DefinitionStorage,
 ) -> SelectStatement {
     node.fold(&|node, child_sqls: Vec<SelectStatement>| {
-        match try_dispatch_common(src, node, child_sqls, storage) {
-            Ok(sql) => sql,
-            Err(_) => match node {
-                ResolvedNode::MergedNestMatch {
-                    keys,
-                    matches,
-                    is_or,
-                } => build_merged_nest_match_sql(
-                    src, keys, matches, *is_or, agg_ctx,
-                ),
-                ResolvedNode::Aggregation(agg) => {
-                    build_agg_nest(src, agg, agg_ctx, nest_ctx)
-                }
-                ResolvedNode::AggregationMatch { agg, op, rhs } => {
-                    build_agg_match(src, agg, *op, rhs, agg_ctx)
-                }
-                ResolvedNode::CalculationMatch { calc, op, rhs } => {
-                    build_calculation_match_sql(src, calc, *op, rhs, agg_ctx)
-                }
-                ResolvedNode::TagCalculationMatch {
-                    storage,
-                    bitical_type,
-                    op,
-                    calc,
-                    ..
-                } => build_tag_calculation_match_sql(
+        if let Ok(sql) = try_dispatch_common(src, node, child_sqls, storage) {
+            return sql;
+        }
+        if let Some(sql) =
+            try_dispatch_scalar(src, node, agg_ctx, Some(nest_ctx))
+        {
+            return sql;
+        }
+        match node {
+            ResolvedNode::NestMatch {
+                keys,
+                nvalue,
+                op,
+                rhs,
+                context,
+            } => build_nest_match_sql(
+                src, keys, nvalue, *op, rhs, context, agg_ctx, nest_ctx,
+            ),
+            ResolvedNode::ChainedComparison(comparisons) => {
+                build_chained_comparison_sql(
                     src,
-                    storage,
-                    *bitical_type,
-                    *op,
-                    calc,
-                    agg_ctx,
-                ),
-                ResolvedNode::AggregationCalculationMatch { agg, op, calc } => {
-                    build_agg_calc_match_nest(
-                        src, agg, *op, calc, agg_ctx, nest_ctx,
-                    )
-                }
-                ResolvedNode::CalculationCalculationMatch {
-                    left_calc,
-                    op,
-                    right_calc,
-                } => build_calculation_calculation_match_sql(
-                    src, left_calc, *op, right_calc, agg_ctx,
-                ),
-                ResolvedNode::AggregationAggregationMatch {
-                    left,
-                    op,
-                    right,
-                } => build_agg_agg_match_nest(
-                    src, left, *op, right, agg_ctx, nest_ctx,
-                ),
-                ResolvedNode::AggregationTagMatch {
-                    agg,
-                    op,
-                    storage,
-                    bitical_type,
-                    ..
-                } => build_agg_tag_match_nest(
-                    src,
-                    agg,
-                    *op,
-                    storage,
-                    *bitical_type,
+                    comparisons,
                     agg_ctx,
                     nest_ctx,
-                ),
-                ResolvedNode::NestMatch {
-                    keys,
-                    nvalue,
-                    op,
-                    rhs,
-                    context,
-                } => build_nest_match_sql(
-                    src, keys, nvalue, *op, rhs, context, agg_ctx, nest_ctx,
-                ),
-                ResolvedNode::NestNestMatch {
-                    left_keys,
-                    left_nvalue,
-                    left_context,
-                    op,
-                    right_keys,
-                    right_nvalue,
-                    right_context,
-                } => build_nest_nest_match_sql(
-                    src,
-                    left_keys,
-                    left_nvalue,
-                    left_context,
-                    op,
-                    right_keys,
-                    right_nvalue,
-                    right_context,
-                    agg_ctx,
-                    nest_ctx,
-                ),
-                _ => unreachable!("unexpected node type in build_pick_nest"),
-            },
+                )
+            }
+            ResolvedNode::NestNestMatch {
+                left_keys,
+                left_nvalue,
+                left_context,
+                op,
+                right_keys,
+                right_nvalue,
+                right_context,
+            } => build_nest_nest_match_sql(
+                src,
+                left_keys,
+                left_nvalue,
+                left_context,
+                op,
+                right_keys,
+                right_nvalue,
+                right_context,
+                agg_ctx,
+                nest_ctx,
+            ),
+            _ => unreachable!("unexpected node type in build_pick_nest"),
         }
     })
 }
 
-fn build_calculation_match_sql(
+/// 集約・算術演算の値と、それらの比較の SQL を生成します。
+fn try_dispatch_scalar(
     src: &Src,
-    calc: &ResolvedCalculationNode,
-    op: ComparisonOp,
-    rhs: &NvalueRhs,
+    node: &ResolvedNode,
     agg_ctx: &AggregationContext,
-) -> SelectStatement {
-    let is_string = calc.left.is_string_type() && calc.right.is_string_type();
-    if calc.contains_tag() {
-        let mut stmt = Query::select();
-        stmt.column(Col::ItemId).from(src).group_by_col(Col::ItemId);
-        let calc_expr = build_agg_calc_eav_expr(calc, agg_ctx);
-        stmt.cond_having(nvalue_rhs_condition(calc_expr, op, rhs, is_string));
-        stmt
-    } else {
-        let mut stmt = Query::select();
-        stmt.from(src);
-        stmt.column(Col::ItemId);
-        let calc_expr = if calc.contains_aggregation() {
-            build_agg_calc_subquery(src, calc, agg_ctx)
-        } else {
-            build_agg_calc_expr(calc, agg_ctx)
+    nest_ctx: Option<&NestContext>,
+) -> Option<SelectStatement> {
+    let scalar_agg = |agg| build_scalar_agg(src, agg, agg_ctx, nest_ctx);
+    let comparison =
+        |operands: &[&ResolvedOperand],
+         cond: &dyn Fn(&ValueRows<'_>) -> Condition| {
+            let values = ValueRows::new(src, operands, agg_ctx, nest_ctx);
+            values.matching_items(cond(&values))
         };
-        let cond = nvalue_rhs_condition(calc_expr, op, rhs, is_string);
-        stmt.cond_where(cond);
-        if !calc.contains_aggregation() {
-            add_type_filters(&mut stmt, calc);
+    let sql = match node {
+        ResolvedNode::Aggregation(agg) => {
+            build_agg(src, agg, agg_ctx, nest_ctx)
         }
-        stmt
-    }
-}
-
-fn build_tag_calculation_match_sql(
-    src: &Src,
-    storage: &StorageMapping,
-    bitical_type: BiticalType,
-    op: ComparisonOp,
-    calc: &ResolvedCalculationNode,
-    agg_ctx: &AggregationContext,
-) -> SelectStatement {
-    let needs_eav =
-        calc.contains_tag() || matches!(storage, StorageMapping::Basic { .. });
-    if needs_eav {
-        build_tag_calc_match_eav_sql(
-            src,
-            storage,
-            bitical_type,
-            op,
-            calc,
-            agg_ctx,
-        )
-    } else {
-        let mut stmt = Query::select();
-        stmt.from(src);
-        stmt.column(Col::ItemId);
-        let tag_expr = build_storage_column_expr(storage, bitical_type);
-        let calc_expr = if calc.contains_aggregation() {
-            build_agg_calc_subquery(src, calc, agg_ctx)
-        } else {
-            build_agg_calc_expr(calc, agg_ctx)
-        };
-        let cond = Expr::expr(tag_expr).binary(to_bin_op(op), calc_expr);
-        stmt.cond_where(cond);
-        if !calc.contains_aggregation() {
-            add_type_filters(&mut stmt, calc);
+        ResolvedNode::AggregationMatch { agg, op, rhs } => {
+            build_volatile_match(nvalue_rhs_condition(
+                scalar_agg(agg),
+                *op,
+                rhs,
+                agg.is_string_type(),
+            ))
         }
-        stmt
-    }
-}
-
-fn build_agg_calc_match(
-    src: &Src,
-    agg: &ResolvedAggregationNode,
-    op: ComparisonOp,
-    calc: &ResolvedCalculationNode,
-    agg_ctx: &AggregationContext,
-) -> SelectStatement {
-    let mut stmt = Query::select();
-    stmt.from(src);
-    stmt.column(Col::ItemId);
-    let agg_expr = subquery(build_agg(src, agg, agg_ctx));
-    let calc_expr = if calc.contains_aggregation() {
-        build_agg_calc_subquery(src, calc, agg_ctx)
-    } else {
-        build_agg_calc_expr(calc, agg_ctx)
-    };
-    stmt.cond_where(Expr::expr(agg_expr).binary(to_bin_op(op), calc_expr));
-    stmt
-}
-
-fn build_agg_calc_match_nest(
-    src: &Src,
-    agg: &ResolvedAggregationNode,
-    op: ComparisonOp,
-    calc: &ResolvedCalculationNode,
-    agg_ctx: &AggregationContext,
-    nest_ctx: &NestContext,
-) -> SelectStatement {
-    let mut stmt = Query::select();
-    stmt.from(src);
-    stmt.column(Col::ItemId);
-    let agg_expr = subquery(build_agg_nest(src, agg, agg_ctx, nest_ctx));
-    let calc_expr = if calc.contains_aggregation() {
-        build_agg_calc_subquery_nest(src, calc, agg_ctx, nest_ctx)
-    } else {
-        build_agg_calc_expr(calc, agg_ctx)
-    };
-    stmt.cond_where(Expr::expr(agg_expr).binary(to_bin_op(op), calc_expr));
-    stmt
-}
-
-fn build_calculation_calculation_match_sql(
-    src: &Src,
-    left_calc: &ResolvedCalculationNode,
-    op: ComparisonOp,
-    right_calc: &ResolvedCalculationNode,
-    agg_ctx: &AggregationContext,
-) -> SelectStatement {
-    let mut stmt = Query::select();
-    stmt.column(Col::ItemId).from(src).group_by_col(Col::ItemId);
-    let left_expr = build_agg_calc_eav_expr(left_calc, agg_ctx);
-    let right_expr = build_agg_calc_eav_expr(right_calc, agg_ctx);
-    stmt.and_having(Expr::expr(left_expr).binary(to_bin_op(op), right_expr));
-    stmt
-}
-
-fn build_agg_agg_match(
-    src: &Src,
-    left: &ResolvedAggregationNode,
-    op: ComparisonOp,
-    right: &ResolvedAggregationNode,
-    agg_ctx: &AggregationContext,
-) -> SelectStatement {
-    let mut stmt = Query::select();
-    stmt.from(src);
-    stmt.column(Col::ItemId);
-    let left_expr = subquery(build_agg(src, left, agg_ctx));
-    let right_expr = subquery(build_agg(src, right, agg_ctx));
-    stmt.cond_where(Expr::expr(left_expr).binary(to_bin_op(op), right_expr));
-    stmt
-}
-
-fn build_agg_agg_match_nest(
-    src: &Src,
-    left: &ResolvedAggregationNode,
-    op: ComparisonOp,
-    right: &ResolvedAggregationNode,
-    agg_ctx: &AggregationContext,
-    nest_ctx: &NestContext,
-) -> SelectStatement {
-    let mut stmt = Query::select();
-    stmt.from(src);
-    stmt.column(Col::ItemId);
-    let left_expr = subquery(build_agg_nest(src, left, agg_ctx, nest_ctx));
-    let right_expr = subquery(build_agg_nest(src, right, agg_ctx, nest_ctx));
-    stmt.cond_where(Expr::expr(left_expr).binary(to_bin_op(op), right_expr));
-    stmt
-}
-
-fn build_agg_tag_match(
-    src: &Src,
-    agg: &ResolvedAggregationNode,
-    op: ComparisonOp,
-    storage: &StorageMapping,
-    bitical_type: BiticalType,
-    agg_ctx: &AggregationContext,
-) -> SelectStatement {
-    let mut stmt = Query::select();
-    stmt.from(src);
-    stmt.column(Col::ItemId);
-    let agg_expr = subquery(build_agg(src, agg, agg_ctx));
-    let tag_expr = build_storage_column_expr(storage, bitical_type);
-    stmt.cond_where(Expr::expr(agg_expr).binary(to_bin_op(op), tag_expr));
-    if let StorageMapping::Basic { tag_type, .. } = storage {
-        stmt.and_where(Expr::col(Col::Type).eq(tag_type.as_str()));
-    }
-    stmt
-}
-
-fn build_agg_tag_match_nest(
-    src: &Src,
-    agg: &ResolvedAggregationNode,
-    op: ComparisonOp,
-    storage: &StorageMapping,
-    bitical_type: BiticalType,
-    agg_ctx: &AggregationContext,
-    nest_ctx: &NestContext,
-) -> SelectStatement {
-    let mut stmt = Query::select();
-    stmt.from(src);
-    stmt.column(Col::ItemId);
-    let agg_expr = subquery(build_agg_nest(src, agg, agg_ctx, nest_ctx));
-    let tag_expr = build_storage_column_expr(storage, bitical_type);
-    stmt.cond_where(Expr::expr(agg_expr).binary(to_bin_op(op), tag_expr));
-    if let StorageMapping::Basic { tag_type, .. } = storage {
-        stmt.and_where(Expr::col(Col::Type).eq(tag_type.as_str()));
-    }
-    stmt
-}
-
-fn build_tag_calc_match_eav_sql(
-    src: &Src,
-    left_storage: &StorageMapping,
-    left_sql_type: BiticalType,
-    op: ComparisonOp,
-    calc: &ResolvedCalculationNode,
-    agg_ctx: &AggregationContext,
-) -> SelectStatement {
-    let mut q = Query::select();
-    q.column(Col::ItemId).from(src).group_by_col(Col::ItemId);
-    let left_expr = build_tag_value_agg_expr(left_storage, left_sql_type);
-    let calc_expr = build_agg_calc_eav_expr(calc, agg_ctx);
-    q.and_having(left_expr.binary(to_bin_op(op), calc_expr));
-    q
-}
-
-fn build_resolved_operand_eav_row_expr(
-    operand: &ResolvedOperand,
-    agg_ctx: &AggregationContext,
-) -> SimpleExpr {
-    operand.fold(&|op, child_results: Vec<SimpleExpr>| match op {
-        ResolvedOperand::Literal(lab) => build_resolved_literal_expr(lab),
-        ResolvedOperand::TagRef {
-            storage,
-            bitical_type,
-            ..
+        ResolvedNode::AggregationAggregationMatch { left, op, right } => {
+            comparison(&[], &|_| {
+                compare(scalar_agg(left), *op, scalar_agg(right))
+            })
         }
-        | ResolvedOperand::LabelGrouping {
-            storage,
-            bitical_type,
-            ..
-        } => build_tag_value_eav_row_expr(storage, *bitical_type),
-        ResolvedOperand::Calculation(calc) => {
-            let [left, right]: [SimpleExpr; 2] =
-                child_results.try_into().unwrap();
+        ResolvedNode::AggregationCalculationMatch { agg, op, calc } => {
+            comparison(&operands_of(calc), &|values| {
+                compare(scalar_agg(agg), *op, values.calculation_expr(calc))
+            })
+        }
+        ResolvedNode::AggregationTagMatch { agg, op, tag } => {
+            comparison(&[tag], &|values| {
+                compare(
+                    scalar_agg(agg),
+                    *op,
+                    values.expr(tag, agg.is_string_type()),
+                )
+            })
+        }
+        ResolvedNode::CalculationMatch { calc, op, rhs } => {
             let is_string =
                 calc.left.is_string_type() && calc.right.is_string_type();
-            apply_arithmetic_op(&calc.op, left, right, is_string)
+            comparison(&operands_of(calc), &|values| {
+                nvalue_rhs_condition(
+                    values.calculation_expr(calc),
+                    *op,
+                    rhs,
+                    is_string,
+                )
+            })
         }
-        ResolvedOperand::Aggregation(agg) => agg_expr(agg, agg_ctx),
-    })
-}
-
-fn decompose_agg(
-    agg: &ResolvedAggregationNode,
-    agg_ctx: &AggregationContext,
-) -> (SimpleExpr, Option<ResolvedNode>, Option<String>) {
-    match agg {
-        ResolvedAggregationNode::Count(node) => {
-            let (storage, cond, _) = node.extract_agg_parts();
-            let tag_type;
-            let expr = if let Some(s) = storage {
-                let col = match s {
-                    StorageMapping::Fixed(c) => {
-                        tag_type = None;
-                        *c
-                    }
-                    StorageMapping::Basic {
-                        column,
-                        tag_type: key,
-                    } => {
-                        tag_type = Some(key.clone());
-                        *column
-                    }
-                    _ => {
-                        tag_type = None;
-                        Col::LabelInt
-                    }
-                };
-                Expr::col(col).count_distinct().into()
-            } else {
-                tag_type = None;
-                Expr::col(Col::ItemId).count_distinct().into()
-            };
-            (expr, cond, tag_type)
+        ResolvedNode::TagCalculationMatch { tag, op, calc } => {
+            let is_string = tag.is_string_type()
+                && calc.left.is_string_type()
+                && calc.right.is_string_type();
+            comparison(&[tag, &calc.left, &calc.right], &|values| {
+                compare(
+                    values.expr(tag, is_string),
+                    *op,
+                    values.calculation_expr(calc),
+                )
+            })
         }
-        ResolvedAggregationNode::Arithmetic { op, inner } => {
-            let (storage, cond, operand) = inner.extract_agg_parts();
-            let tag_type = match &storage {
-                Some(StorageMapping::Basic { tag_type: key, .. }) => {
-                    Some(key.clone())
-                }
-                _ => None,
-            };
-            let expr: SimpleExpr = if let Some(operand) = operand {
-                let is_string = operand.is_string_type();
-                let inner_expr =
-                    build_resolved_operand_eav_row_expr(operand, agg_ctx);
-                apply_arithmetic_agg(op, inner_expr, is_string)
-            } else {
-                let tag_row_expr = build_tag_value_eav_row_expr(
-                    &storage.unwrap(),
-                    BiticalType::Double,
-                );
-                apply_arithmetic_agg(op, tag_row_expr, false)
-            };
-            (expr, cond, tag_type)
-        }
-    }
-}
-
-fn build_agg_match(
-    src: &Src,
-    agg: &ResolvedAggregationNode,
-    op: ComparisonOp,
-    rhs: &NvalueRhs,
-    agg_ctx: &AggregationContext,
-) -> SelectStatement {
-    let (agg_expr, cond, tag_type) = decompose_agg(agg, agg_ctx);
-    let mut stmt = Query::select();
-    stmt.from(src);
-
-    let condition =
-        nvalue_rhs_condition(agg_expr, op, rhs, agg.is_string_type());
-
-    let _target_type = match agg {
-        ResolvedAggregationNode::Count(inner) => inner.get_projection(),
-        ResolvedAggregationNode::Arithmetic { inner, .. } => {
-            inner.get_projection()
-        }
-    };
-
-    let mut final_cond = Condition::all();
-    if let Some(key) = tag_type {
-        final_cond = final_cond.add(Expr::col(Col::Type).eq(key));
-    }
-
-    if cond.is_some() {
-        let inner_ptr = agg.inner_node() as *const ResolvedNode as usize;
-        let pick_sql = agg_ctx
-            .agg_filters
-            .get(&inner_ptr)
-            .expect("filter SQL must be pre-computed")
-            .clone();
-        let sub = Query::select()
-            .column(Col::ItemId)
-            .from_subquery(pick_sql, Sub)
-            .to_owned();
-        final_cond = final_cond.add(Expr::col(Col::ItemId).in_subquery(sub));
-    }
-    stmt.cond_where(final_cond);
-
-    stmt.cond_having(condition);
-
-    stmt.expr_as(CustomFunc::any_value(Expr::col(Col::ItemId)), Col::ItemId);
-    stmt.expr_as(
-        Expr::val(<&'static str>::from(ItemKind::Volatile)),
-        Col::ItemKind,
-    );
-    stmt.expr_as(
-        Expr::val(<&'static str>::from(ItemKind::Volatile)),
-        Col::Type,
-    );
-    stmt.expr_as(Expr::val(0i64), Col::Rank);
-    stmt.expr_as(CustomFunc::list_value([]), QueryResultCol::Tags);
-    stmt.limit(1);
-
-    stmt.to_owned()
-}
-
-fn build_tag_value_eav_row_expr(
-    storage: &StorageMapping,
-    bitical_type: crate::db::BiticalType,
-) -> SimpleExpr {
-    match storage {
-        StorageMapping::Basic { tag_type, .. } => {
-            let col_expr = build_storage_column_expr(storage, bitical_type);
-            Expr::case(Expr::col(Col::Type).eq(tag_type.as_str()), col_expr)
-                .finally(Expr::val(None::<f64>))
-                .into()
-        }
-        StorageMapping::Fixed(col) => Expr::col(*col).into(),
-        StorageMapping::Composite => Expr::val(None::<f64>).into(),
-        StorageMapping::Itemfile => unreachable!(
-            "StorageMapping::Itemfile must be handled by Fetcher, \
-             not SQL builders"
+        ResolvedNode::CalculationCalculationMatch {
+            left_calc,
+            op,
+            right_calc,
+        } => comparison(
+            &[operands_of(left_calc), operands_of(right_calc)].concat(),
+            &|values| {
+                compare(
+                    values.calculation_expr(left_calc),
+                    *op,
+                    values.calculation_expr(right_calc),
+                )
+            },
         ),
-    }
+        _ => return None,
+    };
+    Some(sql)
+}
+
+fn operands_of(calc: &ResolvedCalculationNode) -> [&ResolvedOperand; 2] {
+    [&calc.left, &calc.right]
+}
+
+fn compare(left: SimpleExpr, op: ComparisonOp, right: SimpleExpr) -> Condition {
+    Condition::all().add(Expr::expr(left).binary(to_bin_op(op), right))
+}
+
+/// アイテムによらない条件が成り立つとき、揮発行を 1 行だけ返す。
+fn build_volatile_match(condition: Condition) -> SelectStatement {
+    let volatile = || Expr::val(<&'static str>::from(ItemKind::Volatile));
+    Query::select()
+        .expr_as(Expr::val(0i64), Col::ItemId)
+        .expr_as(volatile(), Col::ItemKind)
+        .expr_as(volatile(), Col::Type)
+        .expr_as(Expr::val(0i64), Col::Rank)
+        .expr_as(CustomFunc::list_value([]), QueryResultCol::Tags)
+        .cond_where(condition)
+        .to_owned()
 }

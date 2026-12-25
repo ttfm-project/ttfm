@@ -457,6 +457,12 @@ impl SafeMetadata {
     }
 }
 
+/// anyhow::Error から「ファイルが見つからない」エラーかどうかを判定します。
+pub fn is_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .map_or(false, |io_e| io_e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// ignore::Error から「ファイルが見つからない」エラーかどうかを判定します。
 pub fn is_not_found_err(err: &ignore::Error) -> bool {
     err.io_error()

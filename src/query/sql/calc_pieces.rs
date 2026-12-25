@@ -16,88 +16,350 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use super::{
-    apply_arithmetic_op, build_label_grouping_expr,
-    build_resolved_literal_expr, build_storage_column_expr,
-    build_tag_value_agg_expr,
+    apply_arithmetic_op, build_group_nvalue_sql,
+    build_label_grouping_match_cond, build_nest_rows,
+    build_resolved_literal_expr, build_scalar_agg, nest_key_alias,
+    resolve_proj_operand_parts, same_group, term_alias, AggregationContext,
+    NestContext,
 };
+use crate::db::{BiticalType, Col, CustomFunc, Pronoun::*, Src};
 use crate::query::lens_resolver::{ResolvedCalculationNode, ResolvedOperand};
-use sea_query::SimpleExpr;
+use crate::query::lens_schema::StorageMapping;
+use crate::types::Bitical;
+use sea_query::{
+    Alias, Condition, Expr, ExprTrait, JoinType, Query, SelectStatement,
+    SimpleExpr,
+};
 
-/// 集約を含まない純粋な算術演算ノードをカラム参照式に変換します（agg_ctx 不要）。
-pub(super) fn build_calculation_expr(
-    calc: &ResolvedCalculationNode,
-) -> SimpleExpr {
-    let left_expr = build_resolved_operand_expr(&calc.left);
-    let right_expr = build_resolved_operand_expr(&calc.right);
-    let is_string = calc.left.is_string_type() && calc.right.is_string_type();
-    apply_arithmetic_op(&calc.op, left_expr, right_expr, is_string)
+/// 1 アイテムが持つ値の組を 1 行に 1 組ずつ並べ、その行の上で演算する。
+/// 同じ Type への参照は同じ値を指し、異なる Type の値は総当たりで組になる。
+/// 集約は、組やアイテムに依存しない 1 つの値として埋め込む。
+pub(super) struct ValueRows<'a> {
+    src: &'a Src,
+    tags: Vec<&'a ResolvedOperand>,
+    agg_ctx: &'a AggregationContext,
+    nest_ctx: Option<&'a NestContext>,
+    group_aggs: Option<Vec<&'a ResolvedOperand>>,
 }
 
-fn build_resolved_operand_expr(operand: &ResolvedOperand) -> SimpleExpr {
-    operand.fold(&|op, child_results: Vec<SimpleExpr>| match op {
-        ResolvedOperand::Literal(lab) => build_resolved_literal_expr(lab),
-        ResolvedOperand::TagRef { storage, bitical_type, .. } => {
-            build_storage_column_expr(storage, *bitical_type)
+impl<'a> ValueRows<'a> {
+    pub(super) fn new(
+        src: &'a Src,
+        operands: &[&'a ResolvedOperand],
+        agg_ctx: &'a AggregationContext,
+        nest_ctx: Option<&'a NestContext>,
+    ) -> Self {
+        let mut rows = Self {
+            src,
+            tags: Vec::new(),
+            agg_ctx,
+            nest_ctx,
+            group_aggs: None,
+        };
+        for operand in operands {
+            rows.collect_tags(operand);
         }
-        ResolvedOperand::LabelGrouping { .. } => build_label_grouping_expr(op),
+        rows
+    }
+
+    /// 式の中の集約を、全体ではなく group ごとに求める。
+    pub(super) fn in_groups(
+        src: &'a Src,
+        operand: &'a ResolvedOperand,
+        agg_ctx: &'a AggregationContext,
+        nest_ctx: Option<&'a NestContext>,
+    ) -> Self {
+        let mut rows = Self::new(src, &[operand], agg_ctx, nest_ctx);
+        let mut aggs = Vec::new();
+        collect_aggregations(operand, &mut aggs);
+        rows.group_aggs = Some(aggs);
+        rows
+    }
+
+    pub(super) fn of_calculation(
+        src: &'a Src,
+        calc: &'a ResolvedCalculationNode,
+        agg_ctx: &'a AggregationContext,
+        nest_ctx: Option<&'a NestContext>,
+    ) -> Self {
+        Self::new(src, &[&calc.left, &calc.right], agg_ctx, nest_ctx)
+    }
+
+    fn collect_tags(&mut self, operand: &'a ResolvedOperand) {
+        match operand {
+            ResolvedOperand::TagRef { .. }
+            | ResolvedOperand::LabelGrouping { .. } => {
+                if !self.tags.contains(&operand) {
+                    self.tags.push(operand);
+                }
+            }
+            ResolvedOperand::Calculation(calc) => {
+                self.collect_tags(&calc.left);
+                self.collect_tags(&calc.right);
+            }
+            ResolvedOperand::Literal(_) | ResolvedOperand::Aggregation(_) => {}
+        }
+    }
+
+    fn is_joined(&self) -> bool {
+        self.tags.len() > 1 || self.group_aggs.is_some()
+    }
+
+    pub(super) fn item_column(&self, column: Col) -> SimpleExpr {
+        if self.is_joined() {
+            Expr::col((tag_alias(0), column)).into()
+        } else {
+            Expr::col(column).into()
+        }
+    }
+
+    /// 参照する Type のどれかを持たないアイテムは、行に現れない。
+    pub(super) fn select(&self) -> SelectStatement {
+        let mut stmt = Query::select();
+        stmt.distinct();
+        match self.tags.as_slice() {
+            _ if self.is_joined() => {}
+            [] => return stmt.from(self.src).to_owned(),
+            [tag, ..] => {
+                return stmt
+                    .from(self.src)
+                    .cond_where(tag_condition(tag))
+                    .to_owned();
+            }
+        }
+        let first = match self.tags.first() {
+            Some(tag) => self.tag_values(tag),
+            None => Query::select()
+                .distinct()
+                .columns([Col::ItemId, Col::Rank, Col::ItemKind])
+                .from(self.src)
+                .to_owned(),
+        };
+        stmt.from_subquery(first, tag_alias(0));
+        for (i, tag) in self.tags.iter().enumerate().skip(1) {
+            let alias = tag_alias(i);
+            stmt.join_subquery(
+                JoinType::InnerJoin,
+                self.tag_values(tag),
+                alias.clone(),
+                Expr::col((tag_alias(0), Col::ItemId))
+                    .equals((alias, Col::ItemId)),
+            );
+        }
+        stmt
+    }
+
+    fn tag_values(&self, tag: &ResolvedOperand) -> SelectStatement {
+        Query::select()
+            .distinct()
+            .columns([Col::ItemId, Col::Rank, Col::ItemKind])
+            .expr_as(tag_value(tag), Val)
+            .from(self.src)
+            .cond_where(tag_condition(tag))
+            .to_owned()
+    }
+
+    pub(super) fn expr(
+        &self,
+        operand: &ResolvedOperand,
+        is_string: bool,
+    ) -> SimpleExpr {
+        match operand {
+            ResolvedOperand::Literal(label) => {
+                let value = build_resolved_literal_expr(label);
+                match label.value() {
+                    Bitical::Boolean(_) if !is_string => {
+                        value.cast_as(BiticalType::Integer).into()
+                    }
+                    _ => value,
+                }
+            }
+            ResolvedOperand::Aggregation(agg) => match &self.group_aggs {
+                Some(aggs) => {
+                    let index = aggs
+                        .iter()
+                        .position(|a| *a == operand)
+                        .expect("aggregation must be a part of the operand");
+                    Expr::col((term_alias(index), Nvalue)).into()
+                }
+                None => {
+                    build_scalar_agg(self.src, agg, self.agg_ctx, self.nest_ctx)
+                }
+            },
+            ResolvedOperand::Calculation(calc) => self.calculation_expr(calc),
+            ResolvedOperand::TagRef { .. }
+            | ResolvedOperand::LabelGrouping { .. } => {
+                let index =
+                    self.tags.iter().position(|tag| *tag == operand).expect(
+                        "operand must be one of the operands given to new",
+                    );
+                let value = if self.is_joined() {
+                    Expr::col((tag_alias(index), Val)).into()
+                } else {
+                    tag_value(operand)
+                };
+                if is_string {
+                    value
+                } else {
+                    numeric_value(operand, value)
+                }
+            }
+        }
+    }
+
+    pub(super) fn calculation_expr(
+        &self,
+        calc: &ResolvedCalculationNode,
+    ) -> SimpleExpr {
+        let is_string =
+            calc.left.is_string_type() && calc.right.is_string_type();
+        apply_arithmetic_op(
+            &calc.op,
+            self.expr(&calc.left, is_string),
+            self.expr(&calc.right, is_string),
+            is_string,
+        )
+    }
+
+    /// 式の値を (item_id, 値) の重複なしの行で返す。
+    pub(super) fn item_values(
+        &self,
+        operand: &ResolvedOperand,
+    ) -> SelectStatement {
+        let value = self.expr(operand, operand.is_string_type());
+        self.select()
+            .expr(self.item_column(Col::ItemId))
+            .expr_as(value.clone(), Val)
+            .and_where(value.is_not_null())
+            .to_owned()
+    }
+
+    /// 式の値を、アイテムが属する group ごとに (key0.., item_id, 値) の行で返す。
+    pub(super) fn group_item_values(
+        &self,
+        keys: &[&ResolvedOperand],
+        operand: &ResolvedOperand,
+        scopes: &[SelectStatement],
+    ) -> SelectStatement {
+        let value = self.expr(operand, operand.is_string_type());
+        let mut stmt = self.select();
+        stmt.expr(self.item_column(Col::ItemId))
+            .expr_as(value.clone(), Val)
+            .and_where(value.is_not_null())
+            .join_subquery(
+                JoinType::InnerJoin,
+                build_nest_rows(
+                    self.src,
+                    keys,
+                    None,
+                    self.agg_ctx,
+                    self.nest_ctx,
+                ),
+                Pivot,
+                Expr::col((Pivot, Col::ItemId))
+                    .equals((tag_alias(0), Col::ItemId)),
+            );
+        for i in 0..keys.len() {
+            stmt.column((Pivot, nest_key_alias(i)));
+        }
+        for (i, agg) in self.group_aggs.iter().flatten().enumerate() {
+            stmt.join_subquery(
+                JoinType::LeftJoin,
+                build_group_nvalue_sql(
+                    self.src,
+                    keys,
+                    agg,
+                    scopes,
+                    self.agg_ctx,
+                    self.nest_ctx,
+                ),
+                term_alias(i),
+                same_group(Pivot, term_alias(i), keys.len()),
+            );
+        }
+        for scope in scopes {
+            stmt.and_where(
+                Expr::col((Pivot, Col::ItemId)).in_subquery(scope.clone()),
+            );
+        }
+        stmt
+    }
+
+    /// 条件を満たす組を 1 つでも持つアイテムを返す。
+    pub(super) fn matching_items(&self, cond: Condition) -> SelectStatement {
+        let mut stmt = self.select();
+        for column in [Col::ItemId, Col::Rank, Col::ItemKind] {
+            stmt.expr(self.item_column(column));
+        }
+        stmt.cond_where(cond).to_owned()
+    }
+}
+
+fn collect_aggregations<'a>(
+    operand: &'a ResolvedOperand,
+    found: &mut Vec<&'a ResolvedOperand>,
+) {
+    match operand {
+        ResolvedOperand::Aggregation(_) if !found.contains(&operand) => {
+            found.push(operand);
+        }
         ResolvedOperand::Calculation(calc) => {
-            let [left, right]: [SimpleExpr; 2] = child_results.try_into().unwrap();
-            let is_string = calc.left.is_string_type() && calc.right.is_string_type();
-            apply_arithmetic_op(&calc.op, left, right, is_string)
+            collect_aggregations(&calc.left, found);
+            collect_aggregations(&calc.right, found);
         }
-        ResolvedOperand::Aggregation(_) => {
-            panic!("build_calculation_expr called with aggregation operand; use build_agg_calc_expr instead")
-        }
-    })
+        _ => {}
+    }
 }
 
-/// 集約を含まない純粋な EAV 算術演算ノードを集約式に変換します（agg_ctx 不要）。
-pub(super) fn build_calculation_eav_expr(
-    calc: &ResolvedCalculationNode,
-) -> SimpleExpr {
-    let left = build_resolved_operand_eav_expr(&calc.left);
-    let right = build_resolved_operand_eav_expr(&calc.right);
-    let is_string = calc.left.is_string_type() && calc.right.is_string_type();
-    apply_arithmetic_op(&calc.op, left, right, is_string)
+fn tag_alias(index: usize) -> Alias {
+    Alias::new(format!("tag{index}"))
 }
 
-fn build_resolved_operand_eav_expr(operand: &ResolvedOperand) -> SimpleExpr {
-    operand.fold(&|op, child_results: Vec<SimpleExpr>| match op {
-        ResolvedOperand::Literal(lab) => build_resolved_literal_expr(lab),
-        ResolvedOperand::TagRef { storage, bitical_type, .. } => {
-            build_tag_value_agg_expr(storage, *bitical_type)
-        }
-        ResolvedOperand::LabelGrouping { .. } => build_label_grouping_expr(op),
-        ResolvedOperand::Calculation(calc) => {
-            let [left, right]: [SimpleExpr; 2] = child_results.try_into().unwrap();
-            let is_string = calc.left.is_string_type() && calc.right.is_string_type();
-            apply_arithmetic_op(&calc.op, left, right, is_string)
-        }
-        ResolvedOperand::Aggregation(_) => {
-            panic!("build_calculation_eav_expr called with aggregation operand; use build_agg_calc_eav_expr instead")
-        }
-    })
+fn tag_value(tag: &ResolvedOperand) -> SimpleExpr {
+    match resolve_proj_operand_parts(tag) {
+        Some((_, value)) => value,
+        None => Expr::val(0).into(),
+    }
 }
 
-/// Literal / TagRef / Calculation の各アームを処理します。
-/// Aggregation は呼び出し元が個別に処理するため None を返します。
-pub(super) fn fold_simple_operand(
-    op: &ResolvedOperand,
-    child_results: Vec<SimpleExpr>,
-) -> Option<SimpleExpr> {
-    match op {
-        ResolvedOperand::Literal(lab) => Some(build_resolved_literal_expr(lab)),
-        ResolvedOperand::TagRef { .. }
+pub(super) fn tag_condition(tag: &ResolvedOperand) -> Condition {
+    let mut cond = Condition::all();
+    let Some((tag_type, value)) = resolve_proj_operand_parts(tag) else {
+        return cond;
+    };
+    if let Some(tag_type) = tag_type {
+        cond = cond.add(Expr::col(Col::Type).eq(tag_type));
+    }
+    if let ResolvedOperand::LabelGrouping {
+        storage, pattern, ..
+    } = tag
+    {
+        cond = cond.add(build_label_grouping_match_cond(storage, pattern));
+    }
+    cond.add(value.is_not_null())
+}
+
+fn numeric_value(tag: &ResolvedOperand, value: SimpleExpr) -> SimpleExpr {
+    match tag {
+        ResolvedOperand::TagRef {
+            bitical_type: BiticalType::Boolean,
+            ..
+        } => value.cast_as(BiticalType::Integer).into(),
+        ResolvedOperand::TagRef {
+            bitical_type: BiticalType::String,
+            ..
+        }
+        | ResolvedOperand::TagRef {
+            storage:
+                StorageMapping::Basic {
+                    column: Col::LabelStr,
+                    ..
+                },
+            ..
+        }
         | ResolvedOperand::LabelGrouping { .. } => {
-            Some(sea_query::Expr::val(0).into())
+            CustomFunc::try_cast_double(value)
         }
-        ResolvedOperand::Calculation(calc) => {
-            let [left, right]: [SimpleExpr; 2] =
-                child_results.try_into().unwrap();
-            let is_string =
-                calc.left.is_string_type() && calc.right.is_string_type();
-            Some(apply_arithmetic_op(&calc.op, left, right, is_string))
-        }
-        ResolvedOperand::Aggregation(_) => None,
+        _ => value,
     }
 }

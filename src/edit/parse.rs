@@ -1,6 +1,8 @@
+use super::data_source::{decode, DataSource};
 use super::{EditStrategy, QueryType};
 use crate::query::parser::{unescape_glob_string, unescape_string};
 use crate::tag::TagRegistry;
+use crate::types::SType;
 use crate::util::drop_glob_escapes;
 use anyhow::{anyhow, bail, Result};
 use pest::iterators::Pair;
@@ -61,11 +63,30 @@ impl EditQueryLeaf {
 pub struct EditQueryNode {
     pub tag_type: EditQueryLeaf,
     pub label: Option<EditQueryLeaf>,
+    pub source: Option<DataSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditQuery {
     pub nodes: Vec<EditQueryNode>,
+}
+
+impl EditQuery {
+    /// The source of contents that have to be read before planning.
+    pub fn pending_source(&self) -> Option<&DataSource> {
+        let mut sources = self.nodes.iter().filter_map(|n| n.source.as_ref());
+        sources.find(|s| s.is_pending())
+    }
+
+    /// Puts `read` in place of the pending source.
+    pub fn with_read(mut self, read: &DataSource) -> Self {
+        for source in self.nodes.iter_mut().filter_map(|n| n.source.as_mut()) {
+            if source.is_pending() {
+                *source = read.clone();
+            }
+        }
+        self
+    }
 }
 
 impl fmt::Display for EditQueryNode {
@@ -134,6 +155,36 @@ pub(super) fn build_leaf(pair: Pair<Rule>) -> Result<EditQueryLeaf> {
     })
 }
 
+// pair: itemdata_tpl
+fn build_itemdata(pair: Pair<Rule>) -> Result<EditQueryNode> {
+    let mut inner = pair.into_inner();
+    let tag_type = EditQueryLeaf {
+        parts: vec![LeafPart::Text(inner.next().unwrap().as_str().to_string())],
+        quoted: false,
+    };
+    let takes_file = inner.next().unwrap().as_rule() == Rule::file_mark;
+    let (source, label) = match (takes_file, inner.next()) {
+        (true, None) => (DataSource::Stdin, None),
+        (true, Some(path)) => (DataSource::File, Some(build_leaf(path)?)),
+        (false, None) => (DataSource::BinaryEditor, None),
+        (false, Some(p)) if p.as_rule() == Rule::encoded => {
+            let mut parts = p.into_inner().map(|p| p.as_str());
+            let (encoding, body) =
+                (parts.next().unwrap(), parts.next().unwrap());
+            (DataSource::Bytes(decode(encoding, body)?), None)
+        }
+        (false, Some(_)) => bail!(
+            "'itemdata::' needs `itemdata::base64(...)` or `itemdata::hex(...)`; \
+             use `itemdata:::` to read a file or stdin"
+        ),
+    };
+    Ok(EditQueryNode {
+        tag_type,
+        label,
+        source: Some(source),
+    })
+}
+
 const META_TYPES: [&str; 3] = ["type", "label", "tag"];
 
 // 未登録型は既定 Append で許可。登録済みかつ edit() が None のときだけ Forbidden。
@@ -152,8 +203,10 @@ fn reject_static_multi_literal(
         if n.tag_type.has_braced() {
             continue;
         }
-        let Some(label) = &n.label else { continue };
-        if label.has_braced() {
+        if n.label.is_none() && n.source.is_none() {
+            continue;
+        }
+        if n.label.as_ref().is_some_and(EditQueryLeaf::has_braced) {
             continue;
         }
         let name = n.tag_type.value();
@@ -187,13 +240,21 @@ pub fn parse_edit_query(
             continue;
         }
         let mut inner = tag_tpl_pair.into_inner();
-        let type_pair = inner.next().unwrap();
-        let tag_type = build_leaf(type_pair)?;
+        let first = inner.next().unwrap();
+        if first.as_rule() == Rule::itemdata_tpl {
+            nodes.push(build_itemdata(first)?);
+            continue;
+        }
+        let tag_type = build_leaf(first)?;
         let label = inner.next().map(build_leaf).transpose()?;
-        nodes.push(EditQueryNode { tag_type, label });
+        nodes.push(EditQueryNode {
+            tag_type,
+            label,
+            source: None,
+        });
     }
 
-    for n in &nodes {
+    for n in &mut nodes {
         if n.tag_type.has_braced() {
             continue;
         }
@@ -209,8 +270,18 @@ pub fn parse_edit_query(
                 "tag type '{name}' is registered but not editable (Forbidden)"
             );
         }
-        if matches!(qt, QueryType::Tag) && n.label.is_none() {
-            bail!("Projection '{name}:' is not allowed in EditQuery (Tag direction)");
+        if qt == QueryType::Untag && n.source.is_some() {
+            bail!(
+                "'itemdata::' and 'itemdata:::' supply contents and only \
+                 work in `tag`; quote the value to match a text, \
+                 like itemdata:\"::text\""
+            );
+        }
+        if qt == QueryType::Tag && n.label.is_none() && n.source.is_none() {
+            if name != SType::Itemdata.as_str() {
+                bail!("Projection '{name}:' is not allowed in EditQuery (Tag direction)");
+            }
+            n.source = Some(DataSource::TextEditor);
         }
     }
 
@@ -391,5 +462,77 @@ mod tests {
         assert!(
             parse_edit_query("name:a name:b", QueryType::Tag, &reg).is_err()
         );
+    }
+
+    #[test]
+    fn itemdata_sources_are_told_apart() {
+        use DataSource::*;
+        for (q, source, label) in [
+            ("itemdata:x", None, Some("x")),
+            ("itemdata:\"::x\"", None, Some("::x")),
+            ("itemdata:\"\"", None, Some("")),
+            ("itemdata:", Some(TextEditor), None),
+            ("\"itemdata\":", Some(TextEditor), None),
+            ("itemdata::", Some(BinaryEditor), None),
+            ("itemdata:::", Some(Stdin), None),
+            ("itemdata:::/a/b.png", Some(File), Some("/a/b.png")),
+            ("itemdata:::\"/a b/{1}\"", Some(File), Some("/a b/{1}")),
+            (
+                "itemdata::base64(aGk=)",
+                Some(Bytes(b"hi".as_slice().into())),
+                None,
+            ),
+            (
+                "itemdata::base64( aG\nk )",
+                Some(Bytes(b"hi".as_slice().into())),
+                None,
+            ),
+            ("itemdata::base64()", Some(Bytes([].into())), None),
+            (
+                "itemdata::hex(6869)",
+                Some(Bytes(b"hi".as_slice().into())),
+                None,
+            ),
+            (
+                "itemdata::hex( 8950 4E\n47 0d0A )",
+                Some(Bytes(b"\x89PNG\r\n".as_slice().into())),
+                None,
+            ),
+            ("itemdata::hex()", Some(Bytes([].into())), None),
+            ("project:::x", None, Some("::x")),
+        ] {
+            for q in [q.to_string(), format!("{q} | memo:y")] {
+                let n = node(&q);
+                assert_eq!(n.source, source, "{q}");
+                assert_eq!(n.label.map(|l| l.value()).as_deref(), label, "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_itemdata_sources_are_explained() {
+        let reg = TagRegistry::with_standard();
+        for (q, qt, message) in [
+            ("itemdata::foo", QueryType::Tag, "itemdata::base64(...)"),
+            ("itemdata::/a/b", QueryType::Tag, "`itemdata:::`"),
+            ("itemdata::oct(77)", QueryType::Tag, "'oct'"),
+            ("itemdata::oct(77)", QueryType::Tag, "itemdata::hex(...)"),
+            ("itemdata::hex(895)", QueryType::Tag, "\"895\" has 3 digits"),
+            ("itemdata::hex(89 5)", QueryType::Tag, "\"5\" has 1 digits"),
+            ("itemdata::hex(0x89)", QueryType::Tag, "\"x89\" is not hex"),
+            ("itemdata::hex(89:50)", QueryType::Tag, "\":50\" is not hex"),
+            ("itemdata::base64(a!)", QueryType::Tag, "invalid base64"),
+            ("itemdata::", QueryType::Untag, "quote"),
+            ("itemdata:::/a", QueryType::Untag, "quote"),
+            ("itemdata: itemdata:::", QueryType::Tag, "multiple times"),
+            ("project:", QueryType::Tag, "Projection"),
+        ] {
+            let err = parse_edit_query(q, qt, &reg).expect_err(q).to_string();
+            assert!(err.contains(message), "{q}: {err}");
+        }
+        let untag = |q| parse_edit_query(q, QueryType::Untag, &reg).unwrap();
+        for q in ["itemdata:", "itemdata:\"::foo\"", "itemdata:x"] {
+            assert_eq!(untag(q).nodes[0].source, None, "{q}");
+        }
     }
 }

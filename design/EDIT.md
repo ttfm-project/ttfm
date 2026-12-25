@@ -36,6 +36,7 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
 ### 1.3 確認プロンプト(tag / untag / replace / decal 共通)
 - マッチ件数に加え、**編集操作の総数 (対象アイテム数 × EditQuery 解決ラベル数)** を表示し、ユーザーに確認を求める。
   - `-y` / `--yes` グローバルフラグでバイパス可能 (スクリプト・パイプ用途)。
+  - `itemfile_type`が変換される場合の変換件数も表示される
 
 ### 1.4 新規アイテム作成(new::)(tag / decal 共通)
 - tagの`SearchQuery`及びdecalの`To`では`new::`を記載する事で新規アイテムを作成できる。
@@ -54,7 +55,7 @@ Tag Edit は、検索クエリにマッチしたアイテム群に対して、�
   - `new:::<path>`と記載すると、`<path>`に新規アイテムが作成される。
     - `new:::<path>`の`<path>`内でキャプチャ参照を行える。(`new{n}:::<path>`は記載不可)
       - 例: `ttfm decal path:/from/*.txt *: new:::/to/{1}.txt` (dir `/from`にある全ての.txtをdir `/to`にコピー)
-  - `itemfile_type:gztext`が継承される (decalのみ)
+  - `itemfile_type`が継承される (decalのみ)
 
 ## 2. 編集ディスパッチ
 
@@ -444,7 +445,7 @@ DB への反映方法は、編集が**実ファイルを変更するか / DB の
   - `SetFileAttr` (mtime): 変更した mtime は `file_references` のスキャン値であり DB 側が古くなる。完了後に再 index が Mtime 変化を検出して `file_references` を更新する。
   - 同一 fs の通常 `Relocate` と `SetFileAttr` は既存のインデックス機構で整合を取り、cross-device 移動や外部置き換え済み実体の `Relocate` に限り、実際に移動できた分の  `file_references` 行を直接更新する。
   - `itemdata` / `itemfile_type`: 実体差し替え後に `file_references` を rebind し、再インデックスする。
-  - `user_tags` の `itemfile_type` 同期は再インデックス直前に `write` で行う (`gztext` 判定へ反映するため)。
+  - `user_tags` の `itemfile_type` 同期は再インデックス直前に `write` で行う (`itemfile_type` 判定へ反映するため)。
 
 - **DB のみを書き換える戦略 (`Append` / `Replace`) → 再インデックス不要**(※`itemdata`/`itemfile_type`を除く)
   各`Append/Replace`を `WriteAction` (`Add` / `Delete`) 列へ展開し、
@@ -453,48 +454,81 @@ DB への反映方法は、編集が**実ファイルを変更するか / DB の
   個々のコマンドが上記に帰着する。書き換え後`OneView::recreate` を行う。
 - 更新後は、未インデックスのディレクトリへファイルを移動した場合、そのディレクトリ配下もIndexing対称に含める
 
-### 7.6 Itemfile 収容・復帰と実ファイル削除
-- **Itemfile 収容 (`untag path`)**:
-  - ハードリンクの一部 `path:<パス>` 削除は `unlink` のみで移動しない。
+### 7.6 ItemFile
+- ** `itemfile` への収容 (`untag path:<path>`)**:
+  - `untag path:<path>`でファイルが`itemfile`に移動する。
+  - ハードリンクの一部 `path:<path>` 削除は `unlink` のみで移動しない。
   - `path`の最後の1本または全削除時は、`$item_id/<filename>` として TTFM Home または同一ドライブの CurrentVilla 配下の `itemfile/`へ移動する。
     - 未登録ドライブの場合は警告・確認の上でドライブ直下への作成を試し、権限不可なら警告付きで移動元の親ディレクトリに作成して `ttfm.toml` へ追記する。
   - 確認プロンプトで「実体は削除されず TTFM 管理下に残る」旨を警告・案内する。
   - シンボリックリンクを含む全削除はリンクを `unlink` し実体を移動する。ディレクトリへの `untag path` はエラーとする。
   - 元の `filename` をそのまま収容ファイル名 `<filename>` として保持し、ユーザー定義の `name` は自動付与しない（複数ハードリンクで異なる `filename` がある場合は確認プロンプトで `<filename>` を選択する）。
   - 複数パスを束ねて余剰リンクを `unlink` する前に、各非シンボリックリンクが同一 `(inode, btime)` か確認し、外部置き換えで別実体化していればエラー中断する。
-- **Itemfile からの復帰 (`tag path:<フルパス>`)**:
-  - `Itemfile` 収容済みアイテムへ `path:<フルパス>` を付与すると、`itemfile/$item_id/<filename>` から指定パスへ移動して空の `$item_id/` ディレクトリを削除し、通常ファイルへ復帰する（`mtime:` の変更も実体があるため可。不在 Villa のアイテムはエラー）。ユーザー定義の `name` が未設定の場合は、復帰先パスの新しい `filename` が `name` となる。
-  - `itemfile_type:gztext` は復帰先に `.gz` 拡張子を指定し、圧縮状態のまま移動する。
+- **ファイル化 (`tag path:<path>`)**:
+  - `Itemfile` 収容済みアイテムへ `path:<path>` を付与すると、`itemfile`から通常ファイルへ復帰する
+    - `itemfile/$item_id/<filename>` から`<path>`へ移動
+    - `$item_id/` ディレクトリは削除
+    - `mtime:`の変更も実体があるため可
+    - `<path>`の保存先のデバイスが`itemfile`の保存されているVillaと異なる場合はクロスデバイスで移動する(コピー&削除)
+      - その際`confirm`で確認が発生
+    - ユーザー定義の `name` が未設定の場合は、復帰先パスの新しい `filename` が `name` となる。
+  - `<path>`の末尾が`.gz`の場合は圧縮する(`gz`圧縮されていない場合)
+  - `<path>`の末尾が`.gz`でないなら解凍する(`gztext`の場合)
   - 復帰時、`user_tags` の `itemfile_type` は削除する。
-- **実ファイル削除 (`untag itemfile:` / `untag item_id:`)**:
+  - `origin:file`となる
+  - 不在 Villa のアイテム(デバイスが外されている場合など)はエラー
+- ** 削除 (`untag itemfile:` / `untag item_id:`)**:
   - `untag itemfile:`: `$item_id/<filename>` の実ファイル本体のみを警告の上で削除して空の `$item_id/` ディレクトリも取り除き、Item とユーザータグは `removed_files` へ移して保持する（不在 Villa のアイテムはエラー）。
     - 移行時、`user_tags` の `itemfile_type` は削除する。
   - `untag item_id:`: `file_id` を持つ Item は全ハードリンク・Itemfile を含め実ファイルごと警告の上で削除する
-    - 不在 Villa のアイテムはエラー
+    - 不在 Villa のアイテム(デバイスが外されている場合など)はエラー
     - 対象パスで外部すり替え（`(inode,btime)` 不一致）を検知した場合は確認プロンプトに注意書きを添える。
     - 中身のあるディレクトリは確認プロンプトで以下の3択とし、未インデックスファイルが混在する場合および非対話時はエラー中断とする。
       - ディレクトリごと削除
       - 配下のインデックス済みファイルを再帰的にItemfile へ移行し空ディレクトリを削除
       - キャンセル
-  `Itemfile` へ移行し空ディレクトリを削除／キャンセル）とし、未インデックスファイルが混在する場合および非対話時はエラー中断とする。
 
 
 ### 7.7 `itemdata` / `itemfile_type` の操作
-  - **`itemdata:` の書き込み (`tag itemdata:<値>`)**:
-    - 対象は `itemfile_type:text` / `gztext` の `itemfile` と `item_kind:item`。
+  - **`itemdata:` の書き込み (`ttfm tag <SearchQuery> itemdata:<text>`)**:
+    - 対象は `itemfile` と `item_kind:item`
     - `itemfile` は本文を全文上書きする
-    - `gztext` はgzip圧縮する
+    - 既定では `itemfile_type:gztext` としてgzip圧縮して保存する
     - サイズ上限あり(TTFM.md §5.2.6)
     - `item_kind:item` は `itemfile` を新規作成し、`item_id` を `File` へ振り直す。
+    - `itemdata:` だけを記載した場合、エディタでの編集となる
+      - `itemfile_type:binary`はエラー
   - **`itemdata:` のクリア (`untag itemdata:`)**:
-    - `text` は 0 バイト、`gztext` は空文字の gzip に書き換える（`gztext` は維持）。
+    - ファイルの本文を空にする
+      - `text`, `binary`は空文字=0バイトになる
+      - `binary`は空になり、`text`となる
+      - `gztext` は空文字の gzip に書き換える（`gztext` は維持）。
     - 値指定 `untag itemdata:<値>` は本文一致時のみ空にする。
-  - **`itemfile_type:` の形式変換 (`tag itemfile_type:<text|gztext>`)**:
-    - `text` ↔ `gztext` 間の圧縮・展開を行う（スロット内ファイル名は変えない）。
+  - **`itemfile_type:` の形式変換 (`tag itemfile_type:<text|gztext|binary>`)**:
+    - `text` ↔ `gztext` 間は圧縮・展開を行う
+      - `gztext` にするとファイル名の末尾に `.gz` が付く。`text`にすると`.gz`を削除
     - `gztext` → `text` 変換時は `user_tags` の `itemfile_type` を削除する。
     - `itemdata:` と同時指定した場合は、指定形式で 1 回の書き込みにまとめる。
+    - `text` ↔ `binary` 変換不可
+    - `gztext` ↔ `binary` 変換不可
   - **アトミック上書き**:
     - 同一ドライブの `itemfile/` 直下に一時ファイルを作り、スロット内へ `rename` する。
+
+  - バイナリ書き込み `itemdata::`, `itemdata:::`
+    - `itemdata::`
+      - `itemdata::`と記載し、何も記載しなかった場合はエディタでのバイナリ編集となる
+      - `itemdata::base64(<str>)` でbase64の文字列として`<str>`が解釈され、バイナリが`itemfile`として保存される
+      - `itemdata::hex(<str>)` では、16進数の文字列として`<str>`が解釈され、バイナリが`itemfile`として保存される
+    - `itemdata:::` 
+      - `itemdata:::<path>`でpathのファイルを`itemfile`として格納する
+      - `path`のファイル名は保持される。
+        - `gztext`になる場合は、末尾に`.gz`が無ければ付ける
+      - ディレクトリが指定された場合はエラー。
+      - `itemdata:::`でパスを指定しない場合は標準入力から取得
+        - その場合は`-y`が必須
+        - 対話モードではエラー
+  - `itemdata`を差し替えると、`itemfile_type`も追従する
+  - エディタでの編集は、対象が複数の場合はエラー
   
 
 ## 8. キャプチャと参照
@@ -562,7 +596,7 @@ EditQuery は Projection (動的ラベル展開) を含められないため (§
 - 各タグは type の `EditStrategy` でディスパッチされる (第2章)。原則、Append / Replace 型のみ転写し、
   `Relocate` / `SetFileAttr` / Forbidden 型 (filename / extension 等の構造系) は**スキップ**する
   (スキップした型は確認プロンプトに表示する)。
-- `itemdata` / `itemfile_type` は `Replace` だが転写不可とする (`new:::` での `gztext` 継承は §1.4)。
+- `itemdata` / `itemfile_type` は `Replace` だが転写不可とする(`new:::` での `itemfile_type` 継承は §1.4)。
 - `name` はワイルドカード指定 (`*:` 等) では転写せず、`TypeQuery` にリテラル `name:` を明示した場合のみ転写する。
   - 明示時はファイル名由来の `name` (`origin:file`) も対象とする
     - ただし、仮名である `_new_ttfm_item` は除外する。

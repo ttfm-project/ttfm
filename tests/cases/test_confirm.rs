@@ -236,6 +236,7 @@ fn prompt_yes_applies_changes_with_structured_summary() {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            type_changes: Vec::new(),
         })
     );
 }
@@ -278,6 +279,18 @@ fn the_prompt_summarizes_what_the_edit_would_change() {
         assert_eq!(summary(q, e, tag).tag_ops, tag_ops, "{q}");
     }
 
+    let ask = |op: EditOp| {
+        let mut prompt = MockPrompt {
+            answer: false,
+            ..MockPrompt::default()
+        };
+        let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
+        let sink = &mut Vec::new();
+        edit_with_prompt(&store, &registry, op, opts, sink, &mut prompt)
+            .unwrap();
+        assert_eq!(prompt.confirmations, 1);
+        prompt.recorded_summary.unwrap()
+    };
     let a = path_q(&root.join("a.txt"));
     for (old, new, start, tag_ops, housed) in [
         (
@@ -296,21 +309,7 @@ fn the_prompt_summarizes_what_the_edit_would_change() {
         ),
         (a.as_str(), "project:B", "Replace path:", 1, 1),
     ] {
-        let mut prompt = MockPrompt {
-            answer: false,
-            ..MockPrompt::default()
-        };
-        edit_with_prompt(
-            &store,
-            &registry,
-            EditOp::Replace { old, new },
-            WriteOptions::interactive().on_confirm(ConfirmMode::Always),
-            &mut Vec::new(),
-            &mut prompt,
-        )
-        .unwrap();
-        assert_eq!(prompt.confirmations, 1, "{old}");
-        let summary = prompt.recorded_summary.unwrap();
+        let summary = ask(EditOp::Replace { old, new });
         let text = summary.to_string();
         assert!(text.starts_with(start), "{old}: {text}");
         assert_eq!(
@@ -320,6 +319,19 @@ fn the_prompt_summarizes_what_the_edit_would_change() {
         );
         let warning = "[WARNING: 1 files will be housed into itemfile]";
         assert_eq!(text.contains(warning), housed == 1, "{old}: {text}");
+    }
+
+    let nothing = "Matched: 0 items (0 file operations, 0 tag modifications)";
+    let register = EditOp::Tag {
+        search_query: "tag:\"project:A\" | extension:txt",
+        edit_query: None,
+    };
+    for (op, text) in [
+        (op_of("filename:none", "memo:x", tag), nothing),
+        (op_of("filename:none", "memo:", untag), nothing),
+        (register, "Registering 1 items"),
+    ] {
+        assert_eq!(ask(op).to_string(), text);
     }
     assert!(root.join("a.txt").exists() && root.join("b.txt").exists());
 }

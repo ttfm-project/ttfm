@@ -16,19 +16,22 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use anyhow::{bail, Context, Result};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use std::fs::{self, File};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// Maximum decompressed / plaintext bytes loaded for `itemdata:` (16 MiB).
 pub const MAX_ITEMDATA_BYTES: usize = 16 * 1024 * 1024;
 
 const DETECT_BUF_SIZE: usize = 64 * 1024;
 const MAX_RESULT_STEM_CHARS: usize = 100;
+const PREVIEW_CHARS: usize = 20;
+pub(crate) const TEMP_PREFIX: &str = ".tmp_itemdata_";
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -55,41 +58,291 @@ impl ItemfileType {
     }
 }
 
-/// Streams the whole file to check for NUL bytes or invalid UTF-8.
-/// Empty (0-byte) files are classified as `ItemfileType::Text`.
-pub fn detect_itemfile_type(path: &Path) -> Result<ItemfileType> {
-    let mut file = File::open(path).with_context(|| {
-        format!("failed to open itemfile {}", path.display())
-    })?;
+const GZ_ENDING: &str = ".gz";
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+
+/// Streams all of `reader` and rejects NUL bytes and invalid UTF-8.
+fn is_text(mut reader: impl Read) -> std::io::Result<bool> {
     let mut buf = [0u8; DETECT_BUF_SIZE];
     let mut pending = Vec::<u8>::new();
-
     loop {
-        let n = file.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
-            break;
+            return Ok(pending.is_empty());
         }
         let chunk = &buf[..n];
         if chunk.contains(&0) {
-            return Ok(ItemfileType::Binary);
+            return Ok(false);
         }
         pending.extend_from_slice(chunk);
         match std::str::from_utf8(&pending) {
             Ok(_) => pending.clear(),
+            Err(e) if e.error_len().is_some() => return Ok(false),
             Err(e) => {
-                if e.error_len().is_some() {
-                    return Ok(ItemfileType::Binary);
-                }
-                let valid = e.valid_up_to();
-                pending.drain(..valid);
+                pending.drain(..e.valid_up_to());
             }
         }
     }
+}
 
-    if !pending.is_empty() {
-        return Ok(ItemfileType::Binary);
+fn open_itemfile(path: &Path) -> Result<File> {
+    File::open(path)
+        .with_context(|| format!("failed to open itemfile {}", path.display()))
+}
+
+/// Tells `text` from `binary`; a gzip file is always `binary` here.
+/// Empty (0-byte) files are classified as `ItemfileType::Text`.
+pub fn detect_itemfile_type(path: &Path) -> Result<ItemfileType> {
+    Ok(match is_text(open_itemfile(path)?)? {
+        true => ItemfileType::Text,
+        false => ItemfileType::Binary,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataBody {
+    Bytes(Arc<[u8]>),
+    File(PathBuf),
+}
+
+impl From<Vec<u8>> for DataBody {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(bytes.into())
     }
-    Ok(ItemfileType::Text)
+}
+
+impl DataBody {
+    pub fn open(&self) -> Result<Box<dyn Read + '_>> {
+        Ok(match self {
+            Self::Bytes(bytes) => Box::new(&bytes[..]),
+            Self::File(path) => {
+                Box::new(File::open(path).with_context(|| {
+                    format!("failed to open {}", path.display())
+                })?)
+            }
+        })
+    }
+
+    pub fn size(&self) -> Result<u64> {
+        Ok(match self {
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::File(path) => fs::metadata(path)?.len(),
+        })
+    }
+
+    fn is_gzip(&self) -> Result<bool> {
+        let mut head = Vec::new();
+        self.open()?
+            .take(GZIP_MAGIC.len() as u64)
+            .read_to_end(&mut head)?;
+        Ok(head == GZIP_MAGIC)
+    }
+
+    pub fn same_as(&self, file: &Path) -> Result<bool> {
+        let other = Self::File(file.to_path_buf());
+        if self.size()? != other.size()? {
+            return Ok(false);
+        }
+        let mut pair = [self.open()?, other.open()?].map(BufReader::new);
+        loop {
+            let [a, b] = &mut pair;
+            let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+            let n = left.len().min(right.len());
+            if left[..n] != right[..n] {
+                return Ok(false);
+            }
+            if n == 0 {
+                return Ok(left.len() == right.len());
+            }
+            a.consume(n);
+            b.consume(n);
+        }
+    }
+}
+
+fn is_broken_gzip(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::InvalidInput
+            | ErrorKind::InvalidData
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+/// Classifies contents, telling a gzip that expands to text as `gztext`.
+pub fn classify(body: &DataBody) -> Result<ItemfileType> {
+    if !body.is_gzip()? {
+        return Ok(match is_text(body.open()?)? {
+            true => ItemfileType::Text,
+            false => ItemfileType::Binary,
+        });
+    }
+    match is_text(MultiGzDecoder::new(body.open()?)) {
+        Ok(true) => Ok(ItemfileType::Gztext),
+        Ok(false) => Ok(ItemfileType::Binary),
+        Err(e) if is_broken_gzip(&e) => Ok(ItemfileType::Binary),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// How bytes change on the way to their destination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Recode {
+    #[default]
+    Keep,
+    Compress,
+    Expand,
+}
+
+impl Recode {
+    /// `None` when `content` cannot be stored as `to`.
+    pub fn between(content: ItemfileType, to: ItemfileType) -> Option<Self> {
+        use ItemfileType::{Binary, Gztext, Text};
+        match (content, to) {
+            (_, Binary) | (Text, Text) | (Gztext, Gztext) => Some(Self::Keep),
+            (Text, Gztext) => Some(Self::Compress),
+            (Gztext, Text) => Some(Self::Expand),
+            (Binary, Text | Gztext) => None,
+        }
+    }
+}
+
+/// Text is compressed unless a type is asked for.
+pub fn default_type(content: ItemfileType) -> ItemfileType {
+    match content {
+        ItemfileType::Binary => ItemfileType::Binary,
+        ItemfileType::Text | ItemfileType::Gztext => ItemfileType::Gztext,
+    }
+}
+
+/// Decides how an `Itemfile` leaves for a regular file at `to`.
+pub fn recode_for_path(
+    body: &DataBody,
+    itemfile_type: ItemfileType,
+    to: &Path,
+) -> Result<Recode> {
+    let is_gztext = itemfile_type == ItemfileType::Gztext;
+    let is_gz_path = split_gz(&to.to_string_lossy()).is_some();
+    Ok(match (is_gz_path, is_gztext) {
+        (true, false) if !body.is_gzip()? => Recode::Compress,
+        (false, true) => Recode::Expand,
+        _ => Recode::Keep,
+    })
+}
+
+fn split_gz(name: &str) -> Option<&str> {
+    let at = name.len().checked_sub(GZ_ENDING.len())?;
+    let ending = name.get(at..)?;
+    ending
+        .eq_ignore_ascii_case(GZ_ENDING)
+        .then_some(&name[..at])
+}
+
+pub fn without_gz(name: &str) -> &str {
+    split_gz(name).filter(|n| !n.is_empty()).unwrap_or(name)
+}
+
+/// The name an `Itemfile` of `itemfile_type` gets for `name`.
+pub fn stored_filename(name: &str, itemfile_type: ItemfileType) -> String {
+    match itemfile_type {
+        ItemfileType::Gztext if split_gz(name).is_none() => {
+            format!("{name}{GZ_ENDING}")
+        }
+        ItemfileType::Text => without_gz(name).to_string(),
+        _ => name.to_string(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataWrite {
+    pub body: DataBody,
+    pub recode: Recode,
+    pub permissions_of: Option<PathBuf>,
+}
+
+impl DataWrite {
+    /// Moves the bytes of `from` elsewhere together with its permissions.
+    pub fn copy_of(from: &Path, recode: Recode) -> Self {
+        Self {
+            body: DataBody::File(from.to_path_buf()),
+            recode,
+            permissions_of: Some(from.to_path_buf()),
+        }
+    }
+
+    fn write_to(&self, out: &mut impl Write) -> Result<()> {
+        let input = self.body.open()?;
+        match self.recode {
+            Recode::Keep => {
+                std::io::copy(&mut BufReader::new(input), out)?;
+            }
+            Recode::Compress => {
+                let mut encoder = GzEncoder::new(out, Compression::default());
+                std::io::copy(&mut BufReader::new(input), &mut encoder)?;
+                encoder.finish()?;
+            }
+            Recode::Expand => {
+                std::io::copy(&mut MultiGzDecoder::new(input), out)
+                    .context("failed to decompress gztext")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fill(&self, mut file: File, path: &Path, sync: bool) -> Result<()> {
+        self.write_to(&mut file)?;
+        if sync {
+            file.sync_all()?;
+        }
+        if let Some(source) = &self.permissions_of {
+            fs::set_permissions(path, fs::metadata(source)?.permissions())?;
+        }
+        Ok(())
+    }
+
+    fn build(&self, to: &Path, sync: bool) -> Result<()> {
+        let file = OpenOptions::new().write(true).create_new(true).open(to)?;
+        self.fill(file, to, sync).inspect_err(|_| {
+            let _ = fs::remove_file(to);
+        })
+    }
+
+    /// Reads all of the contents once without writing them.
+    pub fn check(&self) -> Result<()> {
+        self.write_to(&mut std::io::sink())
+    }
+
+    /// Creates `to`, which must not exist, and leaves nothing on failure.
+    pub fn create(&self, to: &Path) -> Result<()> {
+        self.build(to, false)
+    }
+
+    /// Replaces `slot_file` by `to` in the same slot. The slot never holds two
+    /// files: the temporary file is built directly under `itemfile_root`.
+    pub fn replace(
+        &self,
+        itemfile_root: &Path,
+        slot_file: &Path,
+        to: &Path,
+    ) -> Result<()> {
+        let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp = itemfile_root
+            .join(format!("{TEMP_PREFIX}{}_{nonce}", std::process::id()));
+        self.build(&tmp, true)?;
+        let swap = || {
+            fs::rename(slot_file, to)?;
+            fs::rename(&tmp, to).inspect_err(|_| {
+                let _ = fs::rename(to, slot_file);
+            })
+        };
+        swap()
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })
+            .with_context(|| {
+                format!("failed to replace itemfile {}", slot_file.display())
+            })
+    }
 }
 
 /// Reads UTF-8 text from an `Itemfile`, bounding read/decompressed bytes.
@@ -104,7 +357,7 @@ pub fn read_itemdata(
     let limit = (max_bytes as u64).saturating_add(1);
     let mut bytes = Vec::new();
     if is_gz {
-        let decoder = GzDecoder::new(file);
+        let decoder = MultiGzDecoder::new(file);
         decoder
             .take(limit)
             .read_to_end(&mut bytes)
@@ -126,6 +379,44 @@ pub fn read_itemdata(
     String::from_utf8(bytes).with_context(|| {
         format!("itemfile is not valid UTF-8: {}", path.display())
     })
+}
+
+/// Reads only the start of an `Itemfile` and renders it on a single line.
+pub fn preview_itemdata(
+    path: &Path,
+    itemfile_type: ItemfileType,
+) -> Result<String> {
+    let file = open_itemfile(path)?;
+    let mut reader: Box<dyn Read> = match itemfile_type {
+        ItemfileType::Binary => return Ok("(binary)".to_string()),
+        ItemfileType::Text => Box::new(file),
+        ItemfileType::Gztext => Box::new(MultiGzDecoder::new(file)),
+    };
+    let max_bytes = (PREVIEW_CHARS + 1) * char::MAX.len_utf8();
+    let mut head = Vec::new();
+    reader
+        .by_ref()
+        .take(max_bytes as u64)
+        .read_to_end(&mut head)
+        .with_context(|| {
+            format!("failed to read itemfile {}", path.display())
+        })?;
+    let head = String::from_utf8_lossy(&head);
+    let mut chars = head.chars();
+    let shown: String = chars.by_ref().take(PREVIEW_CHARS).collect();
+    let mut out = String::new();
+    for c in escape_short_value(&shown).chars() {
+        // A terminal would act on raw control characters such as ESC.
+        if c.is_control() {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    Ok(out)
 }
 
 /// Ensures UTF-8 `itemdata` does not exceed `MAX_ITEMDATA_BYTES`.
@@ -150,78 +441,9 @@ pub fn validate_itemdata_content(data: &str) -> Result<()> {
     Ok(())
 }
 
-/// Compresses UTF-8 text with gzip after validating `itemdata`.
-pub fn compress_gz(data: &str) -> Result<Vec<u8>> {
-    validate_itemdata_content(data)?;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(data.as_bytes())?;
-    Ok(encoder.finish()?)
-}
-
 /// Returns `<itemfile_root>` for a slot file `<itemfile_root>/<id>/<filename>`.
 pub fn itemfile_root_for_slot(slot_file: &Path) -> Option<&Path> {
     slot_file.parent()?.parent()
-}
-
-/// Writes `data` atomically via a temp file directly under `itemfile_root`
-/// (outside the `$item_id/` slot) and renames it over `slot_file`.
-pub fn write_itemdata_atomic(
-    itemfile_root: &Path,
-    slot_file: &Path,
-    data: &str,
-    gz: bool,
-) -> Result<()> {
-    validate_itemdata_content(data)?;
-    let bytes = if gz {
-        compress_gz(data)?
-    } else {
-        data.as_bytes().to_vec()
-    };
-    write_bytes_atomic(itemfile_root, slot_file, &bytes)
-}
-
-/// Writes raw bytes atomically via a temp file directly under `itemfile_root`.
-pub fn write_bytes_atomic(
-    itemfile_root: &Path,
-    slot_file: &Path,
-    bytes: &[u8],
-) -> Result<()> {
-    fs::create_dir_all(itemfile_root)?;
-    if let Some(slot_dir) = slot_file.parent() {
-        fs::create_dir_all(slot_dir)?;
-    }
-    let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".tmp_itemdata_{}_{}", std::process::id(), nonce);
-    let tmp_path = itemfile_root.join(tmp_name);
-
-    let write_res = (|| -> Result<()> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp_path, slot_file) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| {
-            format!("failed to replace itemfile {}", slot_file.display())
-        });
-    }
-    Ok(())
-}
-
-/// Converts an `Itemfile` between `text` and `gztext` atomically,
-/// keeping its slot filename unchanged.
-pub fn convert_itemfile_type_atomic(
-    itemfile_root: &Path,
-    slot_file: &Path,
-    to_gz: bool,
-) -> Result<()> {
-    let text = read_itemdata(slot_file, !to_gz, MAX_ITEMDATA_BYTES)?;
-    write_itemdata_atomic(itemfile_root, slot_file, &text, to_gz)
 }
 
 /// Produces a safe `.txt.gz` filename for a saved Projection/Nest/calc result.
@@ -426,50 +648,45 @@ mod tests {
     }
 
     #[test]
-    fn read_write_and_convert_roundtrip_atomically() {
+    fn read_itemdata_enforces_size_limit() {
         let dir = tempdir().unwrap();
-        let root = dir.path().join("itemfile");
-        let slot = root.join("123").join("note.txt");
-        write_itemdata_atomic(&root, &slot, "hello\n世界", false).unwrap();
-        assert_eq!(
-            read_itemdata(&slot, false, MAX_ITEMDATA_BYTES).unwrap(),
-            "hello\n世界"
-        );
-        // No leftover temp files directly under itemfile_root.
-        let root_files: Vec<_> = fs::read_dir(&root)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file())
-            .collect();
-        assert!(root_files.is_empty());
-
-        convert_itemfile_type_atomic(&root, &slot, true).unwrap();
-        assert_eq!(
-            read_itemdata(&slot, true, MAX_ITEMDATA_BYTES).unwrap(),
-            "hello\n世界"
-        );
-        assert!(read_itemdata(&slot, false, MAX_ITEMDATA_BYTES).is_err());
-
-        convert_itemfile_type_atomic(&root, &slot, false).unwrap();
-        assert_eq!(
-            read_itemdata(&slot, false, MAX_ITEMDATA_BYTES).unwrap(),
-            "hello\n世界"
-        );
-
-        // Empty gztext round-trips cleanly.
-        write_itemdata_atomic(&root, &slot, "", true).unwrap();
-        assert_eq!(fs::metadata(&slot).unwrap().len() > 0, true);
-        assert_eq!(read_itemdata(&slot, true, MAX_ITEMDATA_BYTES).unwrap(), "");
+        let file = dir.path().join("big.txt.gz");
+        fs::write(&file, gz(b"abcdef")).unwrap();
+        assert!(read_itemdata(&file, true, 5).is_err());
+        assert_eq!(read_itemdata(&file, true, 6).unwrap(), "abcdef");
+        assert!(read_itemdata(&file, false, 100).is_err());
+        fs::write(&file, [gz(b"one"), gz(b"two")].concat()).unwrap();
+        assert_eq!(read_itemdata(&file, true, 6).unwrap(), "onetwo");
     }
 
     #[test]
-    fn read_itemdata_enforces_size_limit() {
+    fn a_preview_is_short_and_safe_to_print() {
         let dir = tempdir().unwrap();
-        let root = dir.path().join("itemfile");
-        let slot = root.join("1").join("big.txt");
-        write_itemdata_atomic(&root, &slot, "abcdef", true).unwrap();
-        assert!(read_itemdata(&slot, true, 5).is_err());
-        assert_eq!(read_itemdata(&slot, true, 6).unwrap(), "abcdef");
+        let path = dir.path().join("body");
+        let preview = |bytes: &[u8], itemfile_type| {
+            fs::write(&path, bytes).unwrap();
+            preview_itemdata(&path, itemfile_type)
+        };
+        let twenty = "あ".repeat(PREVIEW_CHARS);
+        let more = format!("{twenty}い");
+        for (body, shown) in [
+            ("", String::new()),
+            ("a\r\n\tb\\", r"a\r\n\tb\\".to_string()),
+            ("\x1b[31mred", r"\u{1b}[31mred".to_string()),
+            (&twenty, twenty.clone()),
+            (&more, format!("{twenty}…")),
+            (&more.repeat(1000), format!("{twenty}…")),
+        ] {
+            let plain = preview(body.as_bytes(), ItemfileType::Text);
+            assert_eq!(plain.unwrap(), shown);
+            let packed = preview(&gz(body.as_bytes()), ItemfileType::Gztext);
+            assert_eq!(packed.unwrap(), shown);
+        }
+        let binary = preview(&[0, 1, 2], ItemfileType::Binary);
+        assert_eq!(binary.unwrap(), "(binary)");
+        assert!(preview(b"not gzip", ItemfileType::Gztext).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(preview_itemdata(&path, ItemfileType::Text).is_err());
     }
 
     #[test]
@@ -486,10 +703,11 @@ mod tests {
     }
 
     #[test]
-    fn write_size_limit_rejects_oversized_itemdata() {
+    fn itemdata_text_is_limited_in_size_and_has_no_nul() {
         let big = "a".repeat(MAX_ITEMDATA_BYTES + 1);
-        assert!(ensure_itemdata_size(&big).is_err());
-        assert!(compress_gz(&big).is_err());
+        assert!(validate_itemdata_content(&big).is_err());
+        assert!(validate_itemdata_content("abc\0def").is_err());
+        assert!(validate_itemdata_content("abc").is_ok());
     }
 
     #[test]
@@ -498,18 +716,6 @@ mod tests {
             escape_itemdata_literal(r#"a*b?c[1]{2}"d\e"#),
             r#"a\*b\?c\[1\]\{2\}\"d\\e"#
         );
-    }
-
-    #[test]
-    fn validate_itemdata_content_rejects_nul_bytes() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("itemfile");
-        let slot = root.join("1").join("nul.txt");
-        let data = "abc\0def";
-        assert!(validate_itemdata_content(data).is_err());
-        assert!(compress_gz(data).is_err());
-        assert!(write_itemdata_atomic(&root, &slot, data, false).is_err());
-        assert!(write_itemdata_atomic(&root, &slot, data, true).is_err());
     }
 
     #[test]
@@ -552,5 +758,151 @@ mod tests {
         assert_eq!(escape_short_value(r#"a\nb"#), r#"a\\nb"#);
         assert_eq!(escape_short_value("a\r\nb\tc"), r#"a\r\nb\tc"#);
         assert_eq!(escape_short_value("日本語\n二行目"), r#"日本語\n二行目"#);
+    }
+
+    fn gz(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn contents_are_classified_through_gzip() {
+        use ItemfileType::*;
+        let mut truncated = gz(&vec![b'a'; 4096]);
+        truncated.truncate(truncated.len() - 6);
+        let two_members = [gz(b"one\n"), gz(b"two\n")].concat();
+        let late_binary = [gz(b"one\n"), gz(b"\0")].concat();
+        let trailing_garbage = [gz(b"one\n"), b"junk".to_vec()].concat();
+        for (bytes, want) in [
+            (b"".to_vec(), Text),
+            ("日本語".as_bytes().to_vec(), Text),
+            (b"a\0b".to_vec(), Binary),
+            (gz(b""), Gztext),
+            (gz(b"text"), Gztext),
+            (two_members, Gztext),
+            (gz(b"a\0b"), Binary),
+            (gz(&gz(b"text")), Binary),
+            (late_binary, Binary),
+            (trailing_garbage, Binary),
+            (truncated, Binary),
+            (b"\x1f\x8b".to_vec(), Binary),
+        ] {
+            let body = DataBody::from(bytes.clone());
+            assert_eq!(classify(&body).unwrap(), want, "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn the_gz_ending_follows_the_type() {
+        use ItemfileType::*;
+        for (name, ty, want) in [
+            ("a.txt", Gztext, "a.txt.gz"),
+            ("a.txt.gz", Gztext, "a.txt.gz"),
+            ("A.TXT.GZ", Gztext, "A.TXT.GZ"),
+            ("a.txt.gz", Text, "a.txt"),
+            ("a.txt", Text, "a.txt"),
+            (".gz", Text, ".gz"),
+            ("メモ", Gztext, "メモ.gz"),
+            ("a.tar.gz", Binary, "a.tar.gz"),
+            ("a.png", Binary, "a.png"),
+        ] {
+            assert_eq!(stored_filename(name, ty), want, "{name} {ty}");
+        }
+    }
+
+    #[test]
+    fn a_path_decides_how_contents_leave() {
+        use ItemfileType::*;
+        let packed = DataBody::from(gz(b"tar\0"));
+        let plain = DataBody::from(b"x".to_vec());
+        for (body, ty, to, want) in [
+            (&packed, Gztext, "/a.gz", Recode::Keep),
+            (&packed, Gztext, "/a.txt", Recode::Expand),
+            (&packed, Binary, "/a.gz", Recode::Keep),
+            (&packed, Binary, "/a.bin", Recode::Keep),
+            (&plain, Text, "/a.gz", Recode::Compress),
+            (&plain, Binary, "/a.GZ", Recode::Compress),
+            (&plain, Text, "/a.txt", Recode::Keep),
+        ] {
+            assert_eq!(
+                recode_for_path(body, ty, Path::new(to)).unwrap(),
+                want,
+                "{ty} {to}"
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_a_slot_renames_it_and_leaves_one_file() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("itemfile");
+        let slot = root.join("5").join("a.txt");
+        let write = |body: DataBody, recode| DataWrite {
+            body,
+            recode,
+            permissions_of: None,
+        };
+        let files = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        write(b"old".to_vec().into(), Recode::Keep)
+            .create(&slot)
+            .unwrap();
+        assert!(
+            write(b"again".to_vec().into(), Recode::Keep)
+                .create(&slot)
+                .is_err(),
+            "create never overwrites"
+        );
+
+        let packed = slot.with_file_name("a.txt.gz");
+        write(DataBody::File(slot.clone()), Recode::Compress)
+            .replace(&root, &slot, &packed)
+            .unwrap();
+        assert_eq!(files(slot.parent().unwrap()), ["a.txt.gz"]);
+        assert_eq!(files(&root), ["5"]);
+        assert_eq!(read_itemdata(&packed, true, 100).unwrap(), "old");
+
+        let broken = b"\x1f\x8b\x08broken".to_vec();
+        assert!(write(broken.into(), Recode::Expand)
+            .replace(&root, &packed, &slot)
+            .is_err());
+        assert_eq!(files(slot.parent().unwrap()), ["a.txt.gz"]);
+        assert_eq!(files(&root), ["5"], "no temporary file is left");
+        assert_eq!(read_itemdata(&packed, true, 100).unwrap(), "old");
+
+        fs::create_dir(&slot).unwrap();
+        fs::write(slot.join("blocker"), b"").unwrap();
+        assert!(write(b"new".to_vec().into(), Recode::Keep)
+            .replace(&root, &packed, &slot)
+            .is_err());
+        assert_eq!(read_itemdata(&packed, true, 100).unwrap(), "old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_copies_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir().unwrap();
+        let from = dir.path().join("run.sh");
+        fs::write(&from, b"echo").unwrap();
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o540)).unwrap();
+        let to = dir.path().join("run.sh.gz");
+        DataWrite {
+            body: DataBody::File(from.clone()),
+            recode: Recode::Compress,
+            permissions_of: Some(from),
+        }
+        .create(&to)
+        .unwrap();
+        let mode = fs::metadata(&to).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o540);
     }
 }

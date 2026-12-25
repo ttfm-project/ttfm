@@ -17,7 +17,7 @@
 
 use crate::db::{BiticalType, Col, CustomFunc, Pronoun, Pronoun::*};
 use crate::query::ast::{ArithmeticAggOp, ArithmeticOp, QueryNode};
-use crate::query::lens_resolver::ResolvedNode;
+use crate::query::lens_resolver::{LabelSetOpKind, ResolvedNode};
 use crate::query::lens_schema::StorageMapping;
 use crate::query::sql::definition::DefinitionBranch;
 use crate::types::Label;
@@ -135,52 +135,23 @@ pub(super) fn apply_arithmetic_agg(
     }
 }
 
-pub(super) fn build_storage_column_expr_for_row(
+pub(super) fn build_storage_column_expr(
     storage: &StorageMapping,
-    bitical_type: BiticalType,
-    row_type: Option<Pronoun>,
 ) -> SimpleExpr {
-    match storage {
-        StorageMapping::Fixed(col) => match row_type {
-            Some(p) => Expr::col((p, *col)).into(),
-            None => Expr::col(*col).into(),
-        },
-        StorageMapping::Basic { column, .. } if *column == Col::LabelStr => {
-            match bitical_type {
-                BiticalType::Integer => match row_type {
-                    Some(p) => Expr::col((p, Col::LabelInt))
-                        .cast_as(BiticalType::Double)
-                        .into(),
-                    None => Expr::col(Col::LabelInt)
-                        .cast_as(BiticalType::Double)
-                        .into(),
-                },
-                BiticalType::Double => match row_type {
-                    Some(p) => Expr::col((p, Col::LabelDouble)).into(),
-                    None => Expr::col(Col::LabelDouble).into(),
-                },
-                _ => coalesce_label_columns_as_string_for_row(row_type),
-            }
+    let column = match storage {
+        StorageMapping::Fixed(col) => *col,
+        StorageMapping::Basic { column, .. } if *column != Col::LabelStr => {
+            *column
         }
-        StorageMapping::Basic { column, .. } => match row_type {
-            Some(p) => Expr::col((p, *column)).into(),
-            None => Expr::col(*column).into(),
-        },
-        StorageMapping::Composite => {
-            coalesce_label_columns_as_string_for_row(row_type)
+        StorageMapping::Basic { .. } | StorageMapping::Composite => {
+            return coalesce_label_columns_as_string();
         }
         StorageMapping::Itemfile => unreachable!(
             "StorageMapping::Itemfile must be handled by Fetcher, \
              not SQL builders"
         ),
-    }
-}
-
-pub(super) fn build_storage_column_expr(
-    storage: &StorageMapping,
-    bitical_type: BiticalType,
-) -> SimpleExpr {
-    build_storage_column_expr_for_row(storage, bitical_type, None)
+    };
+    Expr::col(column).into()
 }
 
 pub(super) fn coalesce_label_columns_as_string_for_row(
@@ -242,6 +213,9 @@ pub struct AggregationContext {
     pub filter_nodes: HashMap<usize, ResolvedNode>,
     /// Phase 1 収集: Count inner ノード (Phase 2 で SQL 化して agg_inner_sqls へ移動)
     pub inner_nodes: HashMap<usize, ResolvedNode>,
+    /// Phase 1 収集: Count するラベル集合演算 (Phase 2 で SQL 化して agg_inner_sqls へ移動)
+    pub(crate) label_set_nodes:
+        HashMap<usize, (LabelSetOpKind, Vec<ResolvedNode>)>,
     /// Phase 1 収集: 定義枝 (Phase 2 で SQL 化して definition_counts へ移動)
     pub(crate) definition_count_nodes: HashMap<usize, Vec<DefinitionBranch>>,
 }
@@ -254,6 +228,7 @@ impl AggregationContext {
             definition_counts: HashMap::new(),
             filter_nodes: HashMap::new(),
             inner_nodes: HashMap::new(),
+            label_set_nodes: HashMap::new(),
             definition_count_nodes: HashMap::new(),
         }
     }
@@ -276,36 +251,6 @@ impl NestContext {
             contexts: HashMap::new(),
             context_nodes: HashMap::new(),
         }
-    }
-}
-
-/// StorageMapping から集計式を生成します（EAV 構造用の MAX CASE WHEN 形式）。
-pub(super) fn build_tag_value_agg_expr(
-    storage: &StorageMapping,
-    _sql_type: BiticalType,
-) -> SimpleExpr {
-    match storage {
-        StorageMapping::Fixed(col) => {
-            CustomFunc::any_value(Expr::col(*col)).into()
-        }
-        StorageMapping::Basic { column, tag_type } => {
-            let value_expr = if *column == Col::LabelStr {
-                coalesce_label_columns_as_string()
-            } else {
-                Expr::col(*column).into()
-            };
-            let cast_expr = CustomFunc::try_cast_double(value_expr);
-            let case_expr = Expr::case(
-                Expr::col(Col::Type).eq(tag_type.as_str()),
-                cast_expr,
-            );
-            Func::max(case_expr).into()
-        }
-        StorageMapping::Composite => CustomFunc::any_value(Expr::val(0)).into(),
-        StorageMapping::Itemfile => unreachable!(
-            "StorageMapping::Itemfile must be handled by Fetcher, \
-             not SQL builders"
-        ),
     }
 }
 
@@ -422,16 +367,11 @@ pub(super) fn pattern_to_regex(pattern: &str) -> String {
     }
 }
 
-fn build_label_grouping_extract_call_for_row(
+fn build_label_grouping_extract_call(
     storage: &StorageMapping,
     pattern: &str,
-    row_type: Option<Pronoun>,
 ) -> sea_query::FunctionCall {
-    let col_expr = build_storage_column_expr_for_row(
-        storage,
-        BiticalType::String,
-        row_type,
-    );
+    let col_expr = build_storage_column_expr(storage);
     let regex_pat = pattern_to_regex(pattern);
     Func::cust("regexp_extract")
         .arg(col_expr)
@@ -439,18 +379,16 @@ fn build_label_grouping_extract_call_for_row(
         .arg(Expr::val(1))
 }
 
-pub fn build_label_grouping_expr_for_row(
+pub fn build_label_grouping_expr(
     op: &crate::query::lens_resolver::ResolvedOperand,
-    row_type: Option<Pronoun>,
 ) -> SimpleExpr {
     use crate::query::lens_resolver::ResolvedOperand;
     match op {
         ResolvedOperand::LabelGrouping {
             pattern, storage, ..
         } => {
-            let extract_call = build_label_grouping_extract_call_for_row(
-                storage, pattern, row_type,
-            );
+            let extract_call =
+                build_label_grouping_extract_call(storage, pattern);
             Func::cust("NULLIF")
                 .arg(extract_call)
                 .arg(Expr::val(""))
@@ -460,29 +398,14 @@ pub fn build_label_grouping_expr_for_row(
     }
 }
 
-pub fn build_label_grouping_expr(
-    op: &crate::query::lens_resolver::ResolvedOperand,
-) -> SimpleExpr {
-    build_label_grouping_expr_for_row(op, None)
-}
-
-pub fn build_label_grouping_match_cond_for_row(
-    storage: &StorageMapping,
-    pattern: &str,
-    row_type: Option<Pronoun>,
-) -> Condition {
-    let extract_call =
-        build_label_grouping_extract_call_for_row(storage, pattern, row_type);
-    Condition::all()
-        .add(Expr::expr(extract_call.clone()).is_not_null())
-        .add(Expr::expr(extract_call).ne(Expr::val("")))
-}
-
 pub fn build_label_grouping_match_cond(
     storage: &StorageMapping,
     pattern: &str,
 ) -> Condition {
-    build_label_grouping_match_cond_for_row(storage, pattern, None)
+    let extract_call = build_label_grouping_extract_call(storage, pattern);
+    Condition::all()
+        .add(Expr::expr(extract_call.clone()).is_not_null())
+        .add(Expr::expr(extract_call).ne(Expr::val("")))
 }
 
 #[cfg(test)]

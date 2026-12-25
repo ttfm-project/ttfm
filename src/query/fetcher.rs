@@ -224,18 +224,21 @@ impl<'a> Fetcher<'a> {
         path: &Path,
         metadata: Option<&HashMap<String, String>>,
     ) -> Result<()> {
-        let pick = PickNode::new(
-            &Src::OneView,
-            &self.resolver.resolved_query,
-            &self.resolver.definition_storage,
-        );
-        let select_sql = crate::query::sql::build_flat_table_sql(
-            &Src::OneView,
-            &pick,
-            &self.resolver.expanded_query,
-            None,
-            None,
-        );
+        use crate::query::sql::{
+            build_flat_rows_sql, build_flat_table_sql, uses_aggregation,
+        };
+        let node = &self.resolver.resolved_query;
+        let query_node = &self.resolver.expanded_query;
+        let select_sql = if uses_aggregation(node) {
+            build_flat_rows_sql(&Src::OneView, query_node)
+        } else {
+            let pick = PickNode::new(
+                &Src::OneView,
+                node,
+                &self.resolver.definition_storage,
+            );
+            build_flat_table_sql(&Src::OneView, &pick, query_node, None, None)
+        };
         crate::util::save_parquet(self.conn, &select_sql, path, metadata)
     }
 
