@@ -26,7 +26,7 @@ use anyhow::Result;
 use duckdb::Connection;
 use path_slash::PathExt as _;
 use sea_query::{
-    CaseStatement, Condition, Expr, Func, Iden, JoinType, Order,
+    CaseStatement, Condition, Expr, Func, Iden, IntoIden, JoinType, Order,
     PostgresQueryBuilder, Query, SelectStatement, SimpleExpr, UnionType,
 };
 use std::path::{Path, PathBuf};
@@ -41,6 +41,7 @@ pub(crate) fn run_diff(
     roots: &[PathBuf],
     found_itemfile_ids: &[i64],
     accessible_itemfile_dirs: &[PathBuf],
+    created: &[String],
 ) -> Result<IndexDiff> {
     let scan_path = store.temp_scan_path();
     rediscover(conn, store, &scan_path)?;
@@ -68,6 +69,7 @@ pub(crate) fn run_diff(
         roots,
         found_itemfile_ids,
         accessible_itemfile_dirs,
+        created,
     );
     drop_temp_tables(conn);
     result
@@ -268,6 +270,23 @@ fn apply_rediscover(
         .and_where(Expr::col(Col::ItemId).not_in_subquery(restored))
         .to_owned()
         .save_parquet(conn, &store.path_for_target(TargetTable::RemovedFiles))
+}
+
+/// Drops the items and the files that `pairs` has more than once.
+fn one_to_one(pairs: SelectStatement) -> SelectStatement {
+    let counted = Query::select()
+        .column(sea_query::Asterisk)
+        .expr_as(partition_count(Pronoun::Key), Pronoun::L)
+        .expr_as(partition_count(Col::ItemId), Pronoun::R)
+        .from_subquery(pairs, Pronoun::Deduped)
+        .to_owned();
+    Query::select()
+        .column(Pronoun::Key)
+        .column(Col::ItemId)
+        .from_subquery(counted, Pronoun::Sub)
+        .and_where(Expr::col(Pronoun::L).eq(1i64))
+        .and_where(Expr::col(Pronoun::R).eq(1i64))
+        .to_owned()
 }
 
 fn count_table(conn: &Connection, table: impl Iden + 'static) -> Result<i64> {
@@ -504,7 +523,72 @@ impl DiffAuditor {
         Ok(())
     }
 
-    fn build_stage2_pairs(&self, conn: &Connection) -> Result<()> {
+    /// Gives lost items to the scanned files that no item has. The number of
+    /// those that only have the same path is returned.
+    fn build_pairs(
+        &self,
+        conn: &Connection,
+        roots: &[PathBuf],
+        created: &[String],
+    ) -> Result<usize> {
+        one_to_one(self.pairs_by_inode(roots))
+            .create_table_as(conn, Pronoun::Pairs)?;
+        let by_path = Query::insert()
+            .into_table(Pronoun::Pairs)
+            .columns([Pronoun::Key.into_iden(), Col::ItemId.into_iden()])
+            .select_from(one_to_one(self.pairs_by_path(created)))?
+            .to_string(PostgresQueryBuilder);
+        Ok(conn.execute(&by_path, [])?)
+    }
+
+    /// The device part of a `file_id` can change when a drive is mounted again,
+    /// so it is left out. The scanned file may then be a copy on another drive:
+    /// items that were found or have no location in `roots` are skipped.
+    fn pairs_by_inode(&self, roots: &[PathBuf]) -> SelectStatement {
+        let found = Query::select()
+            .column(Col::ItemId)
+            .from(Pronoun::Stage1)
+            .and_where(Expr::col(Col::ItemId).is_not_null())
+            .to_owned();
+        let live = Query::select()
+            .column(Col::ItemId)
+            .from_subquery(util::parquet_query(&self.live), Tbl::Live)
+            .to_owned();
+        let in_roots = Query::select()
+            .column(Col::ItemId)
+            .from_subquery(util::parquet_query(&self.locs), Tbl::Locations)
+            .cond_where(in_scope(Col::Path, roots))
+            .to_owned();
+        let lost = Query::select()
+            .columns([Col::ItemId, Col::FileId, Col::Btime, Col::IsDir])
+            .from(Pronoun::MatchFr)
+            .and_where(Expr::col(Col::ItemId).in_subquery(in_roots))
+            .and_where(Expr::col(Col::ItemId).not_in_subquery(live))
+            .and_where(Expr::col(Col::ItemId).not_in_subquery(found))
+            .to_owned();
+        let inode =
+            |tbl| CustomExpr::uuid_lower64(Expr::col((tbl, Col::FileId)));
+        let same = |col| {
+            Expr::col((Pronoun::Stage1, col)).eq(Expr::col((Pronoun::Sub, col)))
+        };
+        Query::select()
+            .distinct()
+            .expr_as(scanned_file_key(Pronoun::Stage1), Pronoun::Key)
+            .column((Pronoun::Sub, Col::ItemId))
+            .from(Pronoun::Stage1)
+            .join_subquery(
+                JoinType::InnerJoin,
+                lost,
+                Pronoun::Sub,
+                same(Col::Btime)
+                    .and(same(Col::IsDir))
+                    .and(inode(Pronoun::Stage1).eq(inode(Pronoun::Sub))),
+            )
+            .and_where(Expr::col((Pronoun::Stage1, Col::ItemId)).is_null())
+            .to_owned()
+    }
+
+    fn pairs_by_path(&self, created: &[String]) -> SelectStatement {
         let cand_ids = Query::select()
             .column(Col::ItemId)
             .from(Pronoun::CandDel)
@@ -523,7 +607,21 @@ impl DiffAuditor {
             .and_where(btime_compatible(Pronoun::LiveFr, Pronoun::Stage1))
             .to_owned();
 
-        let distinct_pairs = Query::select()
+        let created_files = Query::select()
+            .expr(scanned_file_key(Pronoun::Stage1))
+            .from(Pronoun::Stage1)
+            .and_where(Expr::col(Col::Path).is_in(created.to_vec()))
+            .to_owned();
+
+        let paired_items = Query::select()
+            .column(Col::ItemId)
+            .from(Pronoun::Pairs)
+            .to_owned();
+        let paired_files = Query::select()
+            .column(Pronoun::Key)
+            .from(Pronoun::Pairs)
+            .to_owned();
+        Query::select()
             .distinct()
             .expr_as(scanned_file_key(Pronoun::Stage1), Pronoun::Key)
             .column((Tbl::Locations, Col::ItemId))
@@ -547,28 +645,23 @@ impl DiffAuditor {
                 Expr::col((Tbl::Locations, Col::ItemId)).in_subquery(cand_ids),
             )
             .and_where(
+                Expr::col((Tbl::Locations, Col::ItemId))
+                    .not_in_subquery(paired_items),
+            )
+            .and_where(
+                Expr::expr(scanned_file_key(Pronoun::Stage1))
+                    .not_in_subquery(paired_files),
+            )
+            .and_where(
                 Expr::col((Pronoun::Stage1, Col::IsDir))
                     .eq(Expr::col((Tbl::FileReferences, Col::IsDir))),
             )
             .and_where(Expr::exists(colliding_alive).not())
-            .to_owned();
-
-        let counted = Query::select()
-            .column(sea_query::Asterisk)
-            .expr_as(partition_count(Pronoun::Key), Pronoun::L)
-            .expr_as(partition_count(Col::ItemId), Pronoun::R)
-            .from_subquery(distinct_pairs, Pronoun::Deduped)
-            .to_owned();
-
-        Query::select()
-            .column(Pronoun::Key)
-            .column(Col::ItemId)
-            .from_subquery(counted, Pronoun::Sub)
-            .and_where(Expr::col(Pronoun::L).eq(1i64))
-            .and_where(Expr::col(Pronoun::R).eq(1i64))
+            .and_where(
+                Expr::expr(scanned_file_key(Pronoun::Stage1))
+                    .not_in_subquery(created_files),
+            )
             .to_owned()
-            .create_table_as(conn, Pronoun::Pairs)?;
-        Ok(())
     }
 
     fn run_two_stage(
@@ -577,6 +670,7 @@ impl DiffAuditor {
         roots: &[PathBuf],
         found_itemfile_ids: &[i64],
         accessible_itemfile_dirs: &[PathBuf],
+        created: &[String],
     ) -> Result<IndexDiff> {
         drop_temp_tables(conn);
         self.build_matchable_fr(
@@ -591,9 +685,7 @@ impl DiffAuditor {
             found_itemfile_ids,
             accessible_itemfile_dirs,
         )?;
-        self.build_stage2_pairs(conn)?;
-
-        let inherited_by_path = count_table(conn, Pronoun::Pairs)? as usize;
+        let inherited_by_path = self.build_pairs(conn, roots, created)?;
 
         let dir_changed_exists = Query::select()
             .expr(Expr::val(1i64))
@@ -1038,6 +1130,7 @@ mod tests {
             &[PathBuf::from("/files")],
             &[],
             &[],
+            &[],
         )?;
         assert_eq!(diff.inherited_by_path, 1);
         assert!(diff.deleted_ids.is_empty());
@@ -1046,6 +1139,90 @@ mod tests {
             .to_process
             .iter()
             .all(|(id, _)| *id == Some(ItemId::Stored(10))));
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_lost_item_is_matched_without_the_device_number() -> Result<()> {
+        let dir = tempdir()?;
+        let reg = crate::tag::TagRegistry::with_standard();
+        let store = Store::open(dir.path().join("db"))?;
+        crate::indexing::Indexer::new(&store, &reg).initialize_tables()?;
+
+        let file_id = |device, inode| uuid::Uuid::from_u64_pair(device, inode);
+        let (moved, live, outside, no_btime, was_dir) = (10, 11, 12, 13, 14);
+        let items = [
+            (moved, "/r/a.txt", false, "7"),
+            (live, "/r/live.txt", false, "7"),
+            (outside, "/out/o.txt", false, "7"),
+            (no_btime, "/r/n.txt", false, "NULL"),
+            (was_dir, "/r/d", true, "7"),
+        ];
+        let scanned = [
+            ("/r/renamed.txt", moved, "7", Some(ItemId::Stored(moved))),
+            ("/r/link.txt", moved, "7", Some(ItemId::Stored(moved))),
+            ("/r/a.txt", 99, "8", None),
+            ("/r/snapshot.txt", live, "7", None),
+            ("/r/o.txt", outside, "7", None),
+            ("/r/n2.txt", no_btime, "NULL", None),
+            ("/r/f", was_dir, "7", None),
+        ];
+        let union = |rows: Vec<String>| rows.join(" UNION ALL ");
+        let refs = items.map(|(id, _, is_dir, btime)| {
+            let file_id = file_id(1, id as u64);
+            format!(
+                "SELECT {id}::BIGINT AS item_id, 0::BIGINT AS rank, \
+                 '{file_id}'::UUID AS file_id, {is_dir} AS is_dir, \
+                 5::BIGINT AS size, 10::BIGINT AS mtime, \
+                 {btime}::BIGINT AS btime"
+            )
+        });
+        let locations = items.map(|(id, path, ..)| {
+            format!(
+                "SELECT {id}::BIGINT AS item_id, '{path}' AS path, \
+                 '/' AS parentdir, 'x' AS filename, '' AS extension, \
+                 {id}::BIGINT AS scan_hash, {id}::BIGINT AS basename_scan_hash"
+            )
+        });
+        let scan = scanned.map(|(path, inode, btime, _)| {
+            let file_id = file_id(2, inode as u64);
+            format!(
+                "SELECT '{path}' AS path, '{file_id}'::UUID AS file_id, \
+                 5::BIGINT AS size, 10::BIGINT AS mtime, \
+                 900::BIGINT AS scan_hash, {inode}::BIGINT AS \
+                 basename_scan_hash, false AS is_dir, {btime}::BIGINT AS btime"
+            )
+        });
+        let live_ids =
+            format!("SELECT {live}::BIGINT AS item_id, 1::BIGINT AS scan_hash");
+        for (path, rows) in [
+            (
+                store.path_for_target(TargetTable::FileReferences),
+                refs.to_vec(),
+            ),
+            (
+                store.path_for_target(TargetTable::Locations),
+                locations.to_vec(),
+            ),
+            (store.temp_scan_path(), scan.to_vec()),
+            (store.temp_live_path(), vec![live_ids]),
+        ] {
+            write_parquet(&store.conn, &path, &union(rows))?;
+        }
+
+        let root = PathBuf::from("/r");
+        let diff = run_diff(&store.conn, &store, &[root], &[], &[], &[])?;
+        assert!(diff.dir_changed.is_empty());
+        for (path, _, _, expected) in scanned {
+            let mut found = diff.to_process.iter();
+            let (id, _) =
+                found.find(|(_, f)| f.entry.path.value == path).unwrap();
+            assert_eq!(*id, expected, "{path}");
+        }
+        let mut deleted = diff.deleted_ids;
+        deleted.sort();
+        assert_eq!(deleted, [no_btime, was_dir].map(ItemId::Stored));
+        assert_eq!(diff.inherited_by_path, 0);
         Ok(())
     }
 
@@ -1105,6 +1282,7 @@ mod tests {
             &[PathBuf::from("/files")],
             &[50],
             &[PathBuf::from("/home/itemfile")],
+            &[],
         )?;
         assert_eq!(diff.to_process.len(), 1);
         assert_eq!(diff.to_process[0].0, None);
@@ -1236,6 +1414,7 @@ mod tests {
             &store.conn,
             &store,
             &[PathBuf::from("/files")],
+            &[],
             &[],
             &[],
         )?;

@@ -36,6 +36,9 @@ use sea_query::{PostgresQueryBuilder, Query};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+const UNSUPPORTED_COMBINATION: &str =
+    "unsupported combination of 'itemdata:' with Projection/Nest query";
+
 /// Stable key across separate `Fetcher::fetch_from_sql` calls.
 /// `Volatile` items receive a fresh counter on every fetch, so match them
 /// by `(item_kind, raw_repr)` instead of transient `ItemId::Volatile(_)`.
@@ -161,6 +164,60 @@ fn collect_non_external_matches(
         _ => {}
     }
     Ok(())
+}
+
+/// The same items as `node`, with the `itemdata:` conditions of projections
+/// outside of them, as SQL cannot evaluate those.
+fn lift_external_contexts(node: &ResolvedNode) -> Result<ResolvedNode> {
+    if !node.uses_external_storage() {
+        return Ok(node.clone());
+    }
+    let lift_all = |nodes: &[ResolvedNode]| -> Result<Vec<_>> {
+        nodes.iter().map(lift_external_contexts).collect()
+    };
+    let lift = |node: &ResolvedNode| lift_external_contexts(node).map(Box::new);
+    Ok(match node {
+        ResolvedNode::ItemfileMatch { .. } => node.clone(),
+        ResolvedNode::ItemfileProjection { context } => {
+            ResolvedNode::ItemfileProjection {
+                context: context.as_deref().map(lift).transpose()?,
+            }
+        }
+        ResolvedNode::Nest {
+            keys,
+            context: Some(context),
+            ..
+        } => ResolvedNode::And(vec![
+            lift_external_contexts(context)?,
+            ResolvedNode::Nest {
+                keys: keys.clone(),
+                nvalue: None,
+                context: None,
+            },
+        ]),
+        ResolvedNode::And(nodes) => ResolvedNode::And(lift_all(nodes)?),
+        ResolvedNode::Or(nodes)
+        | ResolvedNode::LabelSetOp {
+            op: LabelSetOpKind::Union,
+            operands: nodes,
+        } => ResolvedNode::Or(lift_all(nodes)?),
+        ResolvedNode::Difference(l, r) => {
+            ResolvedNode::Difference(lift(l)?, lift(r)?)
+        }
+        _ => bail!(UNSUPPORTED_COMBINATION),
+    })
+}
+
+fn evaluable_resolver(
+    base: &Resolver,
+    resolved: &ResolvedNode,
+) -> Result<Resolver> {
+    let lifted = lift_external_contexts(resolved)?;
+    Ok(if std::ptr::eq(resolved, &base.resolved_query) {
+        base.with_subquery_preserving_options(lifted)
+    } else {
+        base.with_subquery(lifted)
+    })
 }
 
 struct LazyItemdata<'a> {
@@ -764,26 +821,18 @@ fn fetch_flat_itemfile_items(
     offset: usize,
     sink: &mut dyn WarningSink,
 ) -> Result<Vec<Item>> {
+    let resolver = evaluable_resolver(fetcher.resolver, resolved)?;
+    let resolved = &resolver.resolved_query;
     let mut sub_matches = HashMap::new();
     collect_non_external_matches(
         resolved,
-        fetcher.resolver,
+        &resolver,
         fetcher.conn,
         src,
         &mut sub_matches,
     )?;
-
-    let cand_resolver =
-        if std::ptr::eq(resolved, &fetcher.resolver.resolved_query) {
-            fetcher.resolver.candidate_resolver()
-        } else {
-            fetcher
-                .resolver
-                .with_subquery(resolved.clone())
-                .candidate_resolver()
-        };
-    let candidates =
-        Fetcher::new(&cand_resolver, fetcher.conn).fetch_from_sql(src, 0, 0)?;
+    let candidates = Fetcher::new(&resolver.candidate_resolver(), fetcher.conn)
+        .fetch_from_sql(src, 0, 0)?;
     let storage = &fetcher.resolver.itemfile_storage;
     let villas = &storage.villas;
     let db_hash = &storage.db_hash;
@@ -827,26 +876,18 @@ fn fetch_itemdata_projection(
     offset: usize,
     sink: &mut dyn WarningSink,
 ) -> Result<Vec<Item>> {
+    let resolver = evaluable_resolver(fetcher.resolver, resolved)?;
+    let resolved = &resolver.resolved_query;
     let mut sub_matches = HashMap::new();
     collect_non_external_matches(
         resolved,
-        fetcher.resolver,
+        &resolver,
         fetcher.conn,
         src,
         &mut sub_matches,
     )?;
-
-    let cand_resolver =
-        if std::ptr::eq(resolved, &fetcher.resolver.resolved_query) {
-            fetcher.resolver.candidate_resolver()
-        } else {
-            fetcher
-                .resolver
-                .with_subquery(resolved.clone())
-                .candidate_resolver()
-        };
-    let candidates =
-        Fetcher::new(&cand_resolver, fetcher.conn).fetch_from_sql(src, 0, 0)?;
+    let candidates = Fetcher::new(&resolver.candidate_resolver(), fetcher.conn)
+        .fetch_from_sql(src, 0, 0)?;
     let storage = &fetcher.resolver.itemfile_storage;
     let villas = &storage.villas;
     let db_hash = &storage.db_hash;
@@ -926,10 +967,7 @@ fn fetch_sql_projection_with_external_filter(
         return Ok(Vec::new());
     };
     if final_node.uses_external_storage() {
-        bail!(
-            "unsupported combination of 'itemdata:' \
-             with Projection/Nest query"
-        );
+        bail!(UNSUPPORTED_COMBINATION);
     }
     let sub_resolver = fetcher
         .resolver

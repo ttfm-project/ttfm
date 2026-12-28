@@ -17,8 +17,9 @@
 
 use super::{
     fs_operate::{
-        FsCreate, FsDelete, FsHouse, FsIssue, FsItemdata, FsMove, FsPlan,
-        NonEmptyDirPlan,
+        can_overwrite, entry_id, location_key, location_paths, source_keys,
+        FileIdentity, FsCreate, FsDelete, FsHouse, FsIssue, FsItemdata, FsMove,
+        FsPlan, NonEmptyDirPlan,
     },
     parse::EditQuery,
     write::{DeleteTarget, TagOp, WriteAction},
@@ -73,7 +74,7 @@ fn choose_replace_label(
             cache.insert((tag_type.clone(), distinct_strings), c.clone());
             Some(c)
         }
-        Some(ConflictPolicy::Abort) => {
+        Some(ConflictPolicy::Abort | ConflictPolicy::Overwrite) => {
             bail!(
                 "ambiguous Replace for tag type '{tag_type}' on item {item}: \
                  multiple distinct candidate values"
@@ -274,7 +275,7 @@ fn is_taken(p: &Path) -> bool {
     p.symlink_metadata().is_ok()
 }
 
-fn next_serial_path(target: &Path, reserved: &HashSet<PathBuf>) -> PathBuf {
+fn next_serial_path(target: &Path, reserved: &ClaimedPaths) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new(""));
     let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let ext = target.extension().and_then(|s| s.to_str());
@@ -286,7 +287,7 @@ fn next_serial_path(target: &Path, reserved: &HashSet<PathBuf>) -> PathBuf {
             None => format!("{}_{}", stem, n),
         };
         let cand = parent.join(name);
-        if !is_taken(&cand) && !reserved.contains(&cand) {
+        if !is_taken(&cand) && !reserved.contains(&location_key(&cand)) {
             return cand;
         }
         n += 1;
@@ -296,17 +297,27 @@ fn next_serial_path(target: &Path, reserved: &HashSet<PathBuf>) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetConflict {
     Exists,
+    Irreplaceable,
+    Used,
     Duplicate,
+}
+
+impl TargetConflict {
+    pub fn can_overwrite(self) -> bool {
+        self == Self::Exists
+    }
 }
 
 impl std::fmt::Display for TargetConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Exists => write!(f, "target already exists"),
-            Self::Duplicate => {
-                write!(f, "target duplicates another target in this edit")
+        f.write_str(match self {
+            Self::Exists => "target already exists",
+            Self::Irreplaceable => {
+                "target already exists and cannot be overwritten"
             }
-        }
+            Self::Used => "target already exists and is used by this edit",
+            Self::Duplicate => "target duplicates another target in this edit",
+        })
     }
 }
 
@@ -315,14 +326,18 @@ pub enum ConflictChoice {
     Abort,
     Skip,
     Serial,
+    Overwrite,
     SkipAll,
     SerialAll,
+    OverwriteAll,
 }
 
 trait Placed: Sized {
     fn item(&self) -> ItemId;
     fn to(&self) -> &Path;
+    fn source(&self) -> Option<&Path>;
     fn placed_at(self, to: PathBuf) -> Self;
+    fn overwriting(self) -> Self;
 }
 
 impl Placed for FsMove {
@@ -332,8 +347,17 @@ impl Placed for FsMove {
     fn to(&self) -> &Path {
         &self.to
     }
+    fn source(&self) -> Option<&Path> {
+        Some(&self.from)
+    }
     fn placed_at(self, to: PathBuf) -> Self {
         Self { to, ..self }
+    }
+    fn overwriting(self) -> Self {
+        Self {
+            overwrites: true,
+            ..self
+        }
     }
 }
 
@@ -344,15 +368,102 @@ impl Placed for FsCreate {
     fn to(&self) -> &Path {
         &self.to
     }
+    fn source(&self) -> Option<&Path> {
+        self.source_file()
+    }
     fn placed_at(self, to: PathBuf) -> Self {
         Self { to, ..self }
+    }
+    fn overwriting(self) -> Self {
+        Self {
+            overwrites: true,
+            ..self
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClaimedPaths {
+    paths: HashSet<PathBuf>,
+    entries: HashSet<(String, FileIdentity)>,
+}
+
+impl ClaimedPaths {
+    fn insert(&mut self, path: PathBuf) {
+        self.entries.extend(entry_id(&path));
+        self.paths.insert(path);
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.paths.contains(path)
+            || entry_id(path).is_some_and(|e| self.entries.contains(&e))
+    }
+}
+
+impl FromIterator<PathBuf> for ClaimedPaths {
+    fn from_iter<I: IntoIterator<Item = PathBuf>>(paths: I) -> Self {
+        let mut claimed = Self::default();
+        paths.into_iter().for_each(|p| claimed.insert(p));
+        claimed
     }
 }
 
 #[derive(Default)]
 struct ConflictState {
-    reserved: HashSet<PathBuf>,
+    sources: ClaimedPaths,
+    edited: ClaimedPaths,
+    reserved: ClaimedPaths,
     for_all: Option<ConflictChoice>,
+}
+
+impl ConflictState {
+    fn new(
+        plan: &FsPlan,
+        moves: &[FsMove],
+        item_edits: &[(Item, Option<EditQuery>)],
+    ) -> Self {
+        let mut targets = moves
+            .iter()
+            .map(Placed::to)
+            .chain(plan.creates.iter().map(Placed::to));
+        if !targets.any(is_taken) {
+            return Self::default();
+        }
+        let edited = item_edits.iter().filter(|(_, query)| query.is_some());
+        Self {
+            sources: source_keys(plan, moves).collect(),
+            edited: edited.flat_map(|(i, _)| location_paths(i)).collect(),
+            ..Self::default()
+        }
+    }
+
+    fn conflict_of(
+        &self,
+        entry: &impl Placed,
+        key: &Path,
+    ) -> Option<TargetConflict> {
+        if self.reserved.contains(key) {
+            return Some(TargetConflict::Duplicate);
+        }
+        if !is_taken(entry.to()) {
+            return None;
+        }
+        let is_used = self.edited.contains(key)
+            || key.ancestors().any(|p| self.sources.contains(p));
+        Some(if is_used {
+            TargetConflict::Used
+        } else if can_overwrite(entry.source(), entry.to()) {
+            TargetConflict::Exists
+        } else {
+            TargetConflict::Irreplaceable
+        })
+    }
+
+    fn decided(&self, conflict: TargetConflict) -> Option<ConflictChoice> {
+        self.for_all.filter(|c| {
+            *c != ConflictChoice::OverwriteAll || conflict.can_overwrite()
+        })
+    }
 }
 
 fn resolve_conflicts<T: Placed>(
@@ -367,52 +478,58 @@ fn resolve_conflicts<T: Placed>(
 
     for e in entries {
         let (item, to) = (e.item(), e.to().to_path_buf());
-        let conflict = if is_taken(&to) {
-            Some(TargetConflict::Exists)
-        } else if state.reserved.contains(&to) {
-            Some(TargetConflict::Duplicate)
-        } else {
-            None
-        };
-        if let Some(conflict) = conflict {
-            let choice = match policy_override {
-                Some(ConflictPolicy::Abort) => ConflictChoice::Abort,
-                Some(ConflictPolicy::Skip) => ConflictChoice::Skip,
-                Some(ConflictPolicy::Serial) => ConflictChoice::Serial,
-                Some(ConflictPolicy::First) => ConflictChoice::Abort,
-                None => match state.for_all {
-                    Some(c) => c,
-                    None if interactive => {
-                        let c = prompt
-                            .ask_conflict_resolution(&item, &to, conflict)?;
-                        if matches!(
-                            c,
-                            ConflictChoice::SkipAll | ConflictChoice::SerialAll
-                        ) {
-                            state.for_all = Some(c);
-                        }
-                        c
-                    }
-                    None => ConflictChoice::Abort,
-                },
-            };
-
-            match choice {
-                ConflictChoice::Abort => {
-                    bail!("{conflict}: {}", to.display());
-                }
-                ConflictChoice::Skip | ConflictChoice::SkipAll => {
-                    skipped_items.insert(item);
-                }
-                ConflictChoice::Serial | ConflictChoice::SerialAll => {
-                    let new_to = next_serial_path(&to, &state.reserved);
-                    state.reserved.insert(new_to.clone());
-                    resolved.push(e.placed_at(new_to));
-                }
-            }
-        } else {
-            state.reserved.insert(to);
+        let key = location_key(&to);
+        let Some(conflict) = state.conflict_of(&e, &key) else {
+            state.reserved.insert(key);
             resolved.push(e);
+            continue;
+        };
+        let choice = match policy_override {
+            Some(ConflictPolicy::Abort | ConflictPolicy::First) => {
+                ConflictChoice::Abort
+            }
+            Some(ConflictPolicy::Skip) => ConflictChoice::Skip,
+            Some(ConflictPolicy::Serial) => ConflictChoice::Serial,
+            Some(ConflictPolicy::Overwrite) => ConflictChoice::Overwrite,
+            None => match state.decided(conflict) {
+                Some(c) => c,
+                None if interactive => {
+                    let c =
+                        prompt.ask_conflict_resolution(&item, &to, conflict)?;
+                    if matches!(
+                        c,
+                        ConflictChoice::SkipAll
+                            | ConflictChoice::SerialAll
+                            | ConflictChoice::OverwriteAll
+                    ) {
+                        state.for_all = Some(c);
+                    }
+                    c
+                }
+                None => ConflictChoice::Abort,
+            },
+        };
+
+        match choice {
+            ConflictChoice::Skip | ConflictChoice::SkipAll => {
+                skipped_items.insert(item);
+            }
+            ConflictChoice::Serial | ConflictChoice::SerialAll => {
+                let new_to = next_serial_path(&to, &state.reserved);
+                state.reserved.insert(location_key(&new_to));
+                resolved.push(e.placed_at(new_to));
+            }
+            ConflictChoice::Overwrite | ConflictChoice::OverwriteAll
+                if conflict.can_overwrite() =>
+            {
+                state.reserved.insert(key);
+                resolved.push(e.overwriting());
+            }
+            ConflictChoice::Abort
+            | ConflictChoice::Overwrite
+            | ConflictChoice::OverwriteAll => {
+                bail!("{conflict}: {}", to.display());
+            }
         }
     }
     Ok(resolved)
@@ -619,7 +736,29 @@ pub struct ConfirmSummary {
     pub cast_info: Option<CastSummary>,
     pub replacing: Option<ReplaceSummary>,
     pub replaced_files: Vec<PathBuf>,
+    pub overwritten_files: Vec<PathBuf>,
+    pub emptied_files: Vec<PathBuf>,
     pub type_changes: Vec<TypeChange>,
+}
+
+fn write_file_warning(
+    f: &mut std::fmt::Formatter<'_>,
+    files: &[PathBuf],
+    state: &str,
+) -> std::fmt::Result {
+    match files {
+        [] => Ok(()),
+        [only] => {
+            write!(f, "\n[WARNING: file {state}: {}]", only.display())
+        }
+        [first, rest @ ..] => write!(
+            f,
+            "\n[WARNING: {} files {state}: {} and {} more]",
+            files.len(),
+            first.display(),
+            rest.len()
+        ),
+    }
 }
 
 impl std::fmt::Display for ConfirmSummary {
@@ -680,25 +819,13 @@ impl std::fmt::Display for ConfirmSummary {
         for change in &self.type_changes {
             write!(f, "\n{change}")?;
         }
-        if let Some(first) = self.replaced_files.first() {
-            if self.replaced_files.len() == 1 {
-                write!(
-                    f,
-                    "\n[WARNING: file replaced since last index: {}]",
-                    first.display()
-                )?;
-            } else {
-                write!(
-                    f,
-                    "\n[WARNING: {} files replaced since last index: \
-                     {} and {} more]",
-                    self.replaced_files.len(),
-                    first.display(),
-                    self.replaced_files.len() - 1
-                )?;
-            }
-        }
-        Ok(())
+        write_file_warning(f, &self.overwritten_files, "will be overwritten")?;
+        write_file_warning(
+            f,
+            &self.emptied_files,
+            "will be replaced with an empty file",
+        )?;
+        write_file_warning(f, &self.replaced_files, "replaced since last index")
     }
 }
 
@@ -897,11 +1024,15 @@ impl<'a, R: BufRead, W: Write> ConfirmPrompt for IoConfirmPrompt<'a, R, W> {
             "Conflict for item {item}: {conflict}: {}",
             target.display()
         )?;
+        let (overwrite, last) = match conflict.can_overwrite() {
+            true => (", [6] overwrite, [7] overwrite all", 7),
+            false => ("", 5),
+        };
         writeln!(
             self.output,
-            "Resolve conflict: [1] abort (default), [2] skip, [3] serial, [4] skip all, [5] serial all"
+            "Resolve conflict: [1] abort (default), [2] skip, [3] serial, [4] skip all, [5] serial all{overwrite}"
         )?;
-        write!(self.output, "Choice [1-5]: ")?;
+        write!(self.output, "Choice [1-{last}]: ")?;
         self.output.flush()?;
         let mut buf = String::new();
         self.input.read_line(&mut buf)?;
@@ -910,6 +1041,8 @@ impl<'a, R: BufRead, W: Write> ConfirmPrompt for IoConfirmPrompt<'a, R, W> {
             "3" => Ok(ConflictChoice::Serial),
             "4" => Ok(ConflictChoice::SkipAll),
             "5" => Ok(ConflictChoice::SerialAll),
+            "6" if conflict.can_overwrite() => Ok(ConflictChoice::Overwrite),
+            "7" if conflict.can_overwrite() => Ok(ConflictChoice::OverwriteAll),
             _ => Ok(ConflictChoice::Abort),
         }
     }
@@ -1438,7 +1571,7 @@ fn resolve_housing_names(
                 cache.insert(h.candidate_names.clone(), c.clone());
                 Some(c)
             }
-            Some(ConflictPolicy::Abort) => {
+            Some(ConflictPolicy::Abort | ConflictPolicy::Overwrite) => {
                 bail!(
                     "ambiguous filename for itemfile on item {}: \
                      multiple distinct hardlink filenames",
@@ -1505,7 +1638,7 @@ pub(super) fn confirm_resolved(
         &mut skipped,
         &mut fs_plan.mkdirs,
     )?;
-    let mut conflicts = ConflictState::default();
+    let mut conflicts = ConflictState::new(&fs_plan, &moves, item_edits);
     let moves = resolve_conflicts(
         moves,
         options.on_conflict,
@@ -1603,6 +1736,10 @@ pub(super) fn confirm_resolved(
         super::fs_operate::check_free_space(&mut fs_plan)?;
         check_fatal_issues(&fs_plan.issues)?;
     }
+    super::fs_operate::check_index_targets(
+        &fs_plan,
+        &actions.iter().map(WriteAction::item).collect(),
+    )?;
 
     if is_interactive {
         let mut asked = HashSet::new();
@@ -1685,6 +1822,17 @@ pub(super) fn confirm_resolved(
         } else {
             item_edits.len()
         };
+        let moved_over = fs_plan
+            .moves
+            .iter()
+            .filter(|m| m.overwrites)
+            .map(|m| m.to.clone());
+        let (emptied, filled): (Vec<&FsCreate>, Vec<&FsCreate>) = fs_plan
+            .creates
+            .iter()
+            .filter(|c| c.overwrites)
+            .partition(|c| c.is_empty_file());
+        let created_over = filled.iter().map(|c| c.to.clone());
         let summary = ConfirmSummary {
             matched_items,
             fs_ops,
@@ -1697,6 +1845,8 @@ pub(super) fn confirm_resolved(
             cast_info: notes.cast_info,
             replacing: notes.replacing,
             replaced_files,
+            overwritten_files: moved_over.chain(created_over).collect(),
+            emptied_files: emptied.iter().map(|c| c.to.clone()).collect(),
             type_changes: count_type_changes(&fs_plan.itemdatas),
         };
         if !prompt.ask_confirmation(&summary)? {
@@ -1789,7 +1939,7 @@ mod tests {
     fn test_next_serial_path() {
         let dir = tempdir().unwrap();
         let p = dir.path().join("foo.txt");
-        let reserved = HashSet::new();
+        let reserved = ClaimedPaths::default();
         assert_eq!(
             next_serial_path(&p, &reserved),
             dir.path().join("foo_1.txt")
@@ -1871,6 +2021,8 @@ mod tests {
             carried: vec![],
             user_type: Default::default(),
             index_dir: dir.to_path_buf(),
+            overwrites: false,
+            is_decal: false,
         }
     }
 
@@ -1897,6 +2049,7 @@ mod tests {
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
+            overwrites: false,
         };
         let plan = FsPlan {
             moves: vec![mv],
@@ -2000,6 +2153,145 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_target_is_overwritten_once_and_never_while_it_is_used() {
+        use super::super::fs_operate::CreateSource;
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let p = |name: &str| base.join(name);
+        for name in ["a", "b", "taken", "real", "dir/x"] {
+            std::fs::create_dir_all(p(name).parent().unwrap()).unwrap();
+            std::fs::write(p(name), name).unwrap();
+        }
+        std::os::unix::fs::symlink(&base, p("alias")).unwrap();
+        std::os::unix::fs::symlink(p("real"), p("link")).unwrap();
+        // Stands for another spelling on a case-insensitive file system.
+        std::fs::hard_link(p("taken"), p("TAKEN")).unwrap();
+        let mv = |from: &str, to: &str| FsMove {
+            item: ItemId::new_volatile(),
+            from: p(from),
+            to: p(to),
+            ..a_move(&base)
+        };
+        let copy = |from: &str, to: &str| FsCreate {
+            source: CreateSource::Copy(p(from)),
+            ..creation(ItemId::new_volatile(), p(to), &base)
+        };
+        let moves = |moves: Vec<FsMove>| FsPlan {
+            moves,
+            ..FsPlan::default()
+        };
+        let creates = |creates: Vec<FsCreate>| FsPlan {
+            creates,
+            ..FsPlan::default()
+        };
+        let options =
+            WriteOptions::noconfirm().on_conflict(ConflictPolicy::Overwrite);
+        let confirm = |plan: FsPlan| {
+            let prompt = &mut DummyPrompt;
+            confirm_with_prompt(plan, vec![], &[], &options, None, prompt)
+        };
+
+        let (done, _) =
+            confirm(moves(vec![mv("a", "taken")])).unwrap().unwrap();
+        assert!(done.moves[0].overwrites);
+        let (done, _) =
+            confirm(creates(vec![copy("a", "taken"), copy("a", "new")]))
+                .unwrap()
+                .unwrap();
+        let overwrites: Vec<bool> =
+            done.creates.iter().map(|c| c.overwrites).collect();
+        assert_eq!(overwrites, [true, false]);
+
+        let duplicate = "duplicates another target";
+        let used = "already exists and is used by this edit";
+        let refused = "cannot be overwritten";
+        for (i, (plan, text)) in [
+            (moves(vec![mv("a", "taken"), mv("b", "taken")]), duplicate),
+            (
+                moves(vec![mv("a", "taken"), mv("b", "alias/taken")]),
+                duplicate,
+            ),
+            (moves(vec![mv("a", "taken"), mv("b", "TAKEN")]), duplicate),
+            (moves(vec![mv("a", "TAKEN"), mv("taken", "new")]), used),
+            (moves(vec![mv("a", "dir/x"), mv("dir", "new")]), used),
+            (moves(vec![mv("a", "dir")]), refused),
+            (creates(vec![copy("a", "b"), copy("b", "new")]), used),
+            (creates(vec![copy("a", "real"), copy("link", "new")]), used),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = confirm(plan).err().unwrap().to_string();
+            assert!(err.contains(text), "{i}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_last_answer_for_all_wins() {
+        let dir = tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name);
+        for name in ["a", "b", "c", "to1", "dir/x", "to2"] {
+            std::fs::create_dir_all(p(name).parent().unwrap()).unwrap();
+            std::fs::write(p(name), name).unwrap();
+        }
+        for (answers, done) in [
+            ("7\n4\ny\n", vec!["to1"]),
+            ("7\n2\ny\n", vec!["to1", "to2"]),
+        ] {
+            let moves = [("a", "to1"), ("b", "dir"), ("c", "to2")]
+                .map(|(from, to)| FsMove {
+                    item: ItemId::new_volatile(),
+                    from: p(from),
+                    to: p(to),
+                    ..a_move(dir.path())
+                })
+                .to_vec();
+            let plan = FsPlan {
+                moves,
+                ..FsPlan::default()
+            };
+            let mut output = Vec::new();
+            let mut prompt = IoConfirmPrompt {
+                input: &mut std::io::Cursor::new(answers),
+                output: &mut output,
+            };
+            let options =
+                WriteOptions::interactive().on_confirm(ConfirmMode::Always);
+            let (plan, _) = confirm_with_prompt(
+                plan,
+                vec![],
+                &[],
+                &options,
+                None,
+                &mut prompt,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(targets(&plan.moves), done);
+            let asked = String::from_utf8(output).unwrap();
+            assert_eq!(asked.matches("Conflict for item").count(), 2);
+        }
+    }
+
+    fn a_move(dir: &Path) -> FsMove {
+        FsMove {
+            item: ItemId::Stored(1),
+            from: dir.join("from"),
+            to: dir.join("to"),
+            crossed: false,
+            recode: Default::default(),
+            index_dir: dir.to_path_buf(),
+            is_itemfile_restore: false,
+            clears_user_itemfile_type: false,
+            needs_rebind: false,
+            replaced_notice: false,
+            rebind_target: None,
+            overwrites: false,
+        }
+    }
+
     #[test]
     fn test_resolve_conflicts_serial() {
         let dir = tempdir().unwrap();
@@ -2019,6 +2311,7 @@ mod tests {
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
+            overwrites: false,
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -2056,6 +2349,7 @@ mod tests {
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
+            overwrites: false,
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -2091,6 +2385,7 @@ mod tests {
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
+            overwrites: false,
         }];
         let mut skipped = HashSet::new();
         let mut prompt = DummyPrompt;
@@ -2122,6 +2417,7 @@ mod tests {
                 needs_rebind: false,
                 replaced_notice: false,
                 rebind_target: None,
+                overwrites: false,
             },
             FsMove {
                 item: ItemId::Stored(1),
@@ -2135,6 +2431,7 @@ mod tests {
                 needs_rebind: false,
                 replaced_notice: false,
                 rebind_target: None,
+                overwrites: false,
             },
         ];
         let issues = vec![FsIssue::MultipleLocations(
@@ -2249,6 +2546,8 @@ mod tests {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            overwritten_files: vec![],
+            emptied_files: vec![],
             type_changes: Vec::new(),
         };
         assert_eq!(
@@ -2273,6 +2572,8 @@ mod tests {
             }),
             replacing: None,
             replaced_files: Vec::new(),
+            overwritten_files: vec![],
+            emptied_files: vec![],
             type_changes: Vec::new(),
         };
         assert!(cast_summary.to_string().contains(
@@ -2294,6 +2595,8 @@ mod tests {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            overwritten_files: vec![],
+            emptied_files: vec![],
             type_changes: Vec::new(),
         };
         assert_eq!(
@@ -2313,6 +2616,8 @@ mod tests {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            overwritten_files: vec![],
+            emptied_files: vec![],
             type_changes: Vec::new(),
         };
         assert!(housed_summary
@@ -2427,6 +2732,7 @@ mod tests {
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
+            overwrites: false,
         };
         let fs_plan = FsPlan {
             moves: vec![mv("a.txt", 1), mv("b.txt", 2)],
@@ -2517,6 +2823,8 @@ mod tests {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            overwritten_files: vec![],
+            emptied_files: vec![],
             type_changes: Vec::new(),
         }
     }
@@ -2564,6 +2872,7 @@ mod tests {
             needs_rebind: false,
             replaced_notice: true,
             rebind_target: None,
+            overwrites: false,
         };
         let opts = WriteOptions::noconfirm()
             .on_confirm(ConfirmMode::Always)
@@ -3028,6 +3337,7 @@ mod tests {
                     needs_rebind: false,
                     replaced_notice: false,
                     rebind_target: None,
+                    overwrites: false,
                 }],
                 attrs: vec![super::super::fs_operate::FsAttr {
                     item: attr_skipped,

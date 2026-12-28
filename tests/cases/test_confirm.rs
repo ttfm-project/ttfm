@@ -15,7 +15,9 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use crate::cases::{apply_tags_batch, find, path_q, reindex, setup};
+use crate::cases::{
+    apply_tags_batch, find, one, path_q, reindex, run_tag, setup, values,
+};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use ttfm::{
@@ -236,6 +238,8 @@ fn prompt_yes_applies_changes_with_structured_summary() {
             cast_info: None,
             replacing: None,
             replaced_files: Vec::new(),
+            overwritten_files: Vec::new(),
+            emptied_files: Vec::new(),
             type_changes: Vec::new(),
         })
     );
@@ -738,4 +742,178 @@ fn decal_with_prompt_asks_include_dir_during_planning() {
     assert_eq!(prompt.include_dir_asked.len(), 1);
     assert_eq!(prompt.confirmations, 1);
     assert!(root.join("to/sub/a.txt").exists());
+}
+
+fn overwriting() -> WriteOptions {
+    WriteOptions::noconfirm().on_conflict(ConflictPolicy::Overwrite)
+}
+
+fn read(path: PathBuf) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn an_overwriting_move_keeps_its_item_and_removes_the_overwritten_one() {
+    let (store, registry, _d, root) =
+        setup(&["a.txt", "b.txt", "c.txt", "d.txt"]);
+    let p = |name: &str| root.join(name);
+    std::os::unix::fs::symlink(p("a.txt"), p("soft.txt")).unwrap();
+    reindex(&store, &registry, &root);
+    let specs = [
+        (p("a.txt"), "project:A memo:old"),
+        (p("b.txt"), "project:B rank:5"),
+    ];
+    apply_tags_batch(&store, &registry, &specs).unwrap();
+    let get = |q: &str| one(&store, &registry, q);
+    let [a, b, c, d] = ["a.txt", "b.txt", "c.txt", "d.txt"]
+        .map(|n| get(&format!("filename:{n}")).id);
+
+    for (q, e) in [
+        ("filename:b.txt", "filename:a.txt status:new"),
+        ("filename:c.txt", "filename:d.txt"),
+    ] {
+        run_tag(&store, &registry, q, e, overwriting()).unwrap();
+    }
+
+    for _ in 0..2 {
+        let moved = get("filename:a.txt");
+        assert_eq!((moved.id, moved.rank), (b, 5));
+        assert_eq!(values(&moved, "project"), ["B"]);
+        assert_eq!(values(&moved, "status"), ["new"]);
+        assert!(values(&moved, "memo").is_empty());
+        assert_eq!(get("filename:soft.txt").id, b);
+
+        let removed = get("removed_file:true");
+        assert_eq!(removed.id, a);
+        assert_eq!(values(&removed, "project"), ["A"]);
+        assert_eq!(values(&removed, "memo"), ["old"]);
+        assert!(values(&removed, "path").is_empty());
+
+        assert_eq!(get("filename:d.txt").id, c);
+        assert!(find(&store, &registry, &format!("item_id:{d}")).is_empty());
+        reindex(&store, &registry, &root);
+    }
+    assert_eq!(
+        (read(p("a.txt")), read(p("d.txt"))),
+        ("b.txt".into(), "c.txt".into())
+    );
+    assert!(!p("b.txt").exists() && !p("c.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_overwritten_hard_link_leaves_the_item_on_its_other_paths() {
+    let (store, registry, _d, root) = setup(&["a.txt", "b.txt"]);
+    std::fs::hard_link(root.join("a.txt"), root.join("link.txt")).unwrap();
+    reindex(&store, &registry, &root);
+    let get = |q: &str| one(&store, &registry, q);
+    let (a, b) = (get("filename:link.txt").id, get("filename:b.txt").id);
+
+    let (q, e) = ("filename:b.txt", "filename:a.txt");
+    run_tag(&store, &registry, q, e, overwriting()).unwrap();
+
+    assert_eq!(get("filename:link.txt").id, a);
+    assert_eq!(read(root.join("link.txt")), "a.txt");
+    assert_eq!(get("filename:a.txt").id, b);
+    assert!(find(&store, &registry, "removed_file:true").is_empty());
+}
+
+#[test]
+fn overwriting_is_refused_where_no_single_file_can_be_replaced() {
+    let names = ["a.txt", "b.txt", "c.txt", "dir/x.txt"];
+    let (store, registry, _d, root) = setup(&names);
+    let specs = [(root.join("a.txt"), "project:A project:B")];
+    apply_tags_batch(&store, &registry, &specs).unwrap();
+    let duplicate = "duplicates another target";
+    let refused = "cannot be overwritten";
+    let used = "is used by this edit";
+    for (q, e, text) in [
+        ("filename:b.txt", "filename:dir", refused),
+        (
+            "filename:b.txt | filename:c.txt",
+            "filename:new.txt",
+            duplicate,
+        ),
+        (
+            "filename:b.txt | filename:c.txt",
+            "filename:a.txt",
+            duplicate,
+        ),
+        ("filename:a.txt | filename:b.txt", "filename:a.txt", used),
+        (
+            "filename:a.txt & project:*",
+            "name:{1}",
+            "ambiguous Replace",
+        ),
+    ] {
+        let err = run_tag(&store, &registry, q, e, overwriting())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(text), "{q} {e}: {err}");
+    }
+    for name in names {
+        assert_eq!(read(root.join(name)), name);
+    }
+}
+
+#[test]
+fn the_prompt_offers_overwriting_only_for_files() {
+    let (store, registry, _d, root) = setup(&[
+        "1.txt",
+        "2.txt",
+        "3.txt",
+        "dir/x.txt",
+        "to/1.txt",
+        "to/2.txt",
+        "to/3.txt",
+    ]);
+    let p = |name: &str| root.join(name);
+    let ask = |q: &str, e: &str, answers: &str| {
+        let mut output = Vec::new();
+        let opts = WriteOptions::interactive().on_confirm(ConfirmMode::Always);
+        let done = edit_with_io(
+            &store,
+            &registry,
+            op_of(q, e, QueryType::Tag),
+            opts,
+            &mut Vec::new(),
+            &mut Cursor::new(answers.as_bytes()),
+            &mut output,
+        )
+        .is_ok();
+        (done, String::from_utf8(output).unwrap())
+    };
+
+    let (done, asked) = ask(&path_q(&p("3.txt")), "filename:dir", "6\n");
+    assert!(!done && asked.contains("Choice [1-5]"), "{asked}");
+    assert!(!asked.contains("overwrite"), "{asked}");
+
+    let to = path_q(&p("to/3.txt"));
+    let (done, asked) = ask(&path_q(&p("3.txt")), &to, "6\ny\n");
+    assert!(done && asked.contains("[6] overwrite, [7] overwrite all"));
+    let warning = "[WARNING: file will be overwritten: ";
+    let warning = format!("{warning}{}]", p("to/3.txt").display());
+    assert!(asked.contains(&warning), "{asked}");
+
+    let both = format!("{} | {}", path_q(&p("1.txt")), path_q(&p("2.txt")));
+    let to = format!("parentdir:{}", p("to").display());
+    let (done, asked) = ask(&both, &to, "7\ny\n");
+    assert!(done, "{asked}");
+    assert_eq!(asked.matches("Conflict for item").count(), 1);
+    assert!(asked.contains("[WARNING: 2 files will be overwritten: "));
+    for name in ["1.txt", "2.txt", "3.txt"] {
+        assert_eq!(read(p("to").join(name)), name);
+    }
+
+    let (done, asked) = ask(
+        &format!("new::{}", p("to/1.txt").display()),
+        "memo:x",
+        "6\ny\n",
+    );
+    let warning = "[WARNING: file will be replaced with an empty file: ";
+    let warning = format!("{warning}{}]", p("to/1.txt").display());
+    assert!(done && asked.contains(&warning), "{asked}");
+    assert_eq!(read(p("to/1.txt")), "");
 }

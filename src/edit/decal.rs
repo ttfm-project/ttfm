@@ -720,6 +720,8 @@ impl Decal<'_> {
         )?;
         let created =
             fs_operate::plan_creates(self.store, self.registry, draft.creates)?;
+        let mut fs_plan = fs_plan.merge(created);
+        fs_plan.creates.iter_mut().for_each(|c| c.is_decal = true);
         let notes = SummaryNotes {
             cast_info: cast,
             skipped_types: distinct(
@@ -728,7 +730,7 @@ impl Decal<'_> {
             ..Default::default()
         };
         Ok(PlanOutcome::Ready(PreparedPlan {
-            fs_plan: fs_plan.merge(created),
+            fs_plan,
             actions,
             confirm_items: queries,
             notes,

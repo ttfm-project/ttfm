@@ -626,3 +626,30 @@ pub(super) fn values(item: &Item, tag_type: &str) -> Vec<String> {
     v.sort();
     v
 }
+
+/// Leaves the records as they are after the drive got another device number.
+pub fn change_recorded_device(store: &Store) {
+    for (table, replaced) in [
+        (
+            "file_references",
+            "('00000000-0000-0999-' || substr(file_id::VARCHAR, 20))::UUID \
+             AS file_id",
+        ),
+        ("locations", "xor(scan_hash, 1) AS scan_hash"),
+    ] {
+        let records = store.db_dir.join(format!("{table}.parquet"));
+        let rewritten = records.with_extension("new");
+        let sql = format!(
+            "COPY (SELECT * REPLACE ({replaced}) FROM read_parquet('{}')) \
+             TO '{}' (FORMAT PARQUET)",
+            records.display(),
+            rewritten.display()
+        );
+        store.conn.execute_batch(&sql).unwrap();
+        std::fs::rename(rewritten, records).unwrap();
+    }
+}
+
+pub fn btime_supported(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).and_then(|m| m.created()).is_ok()
+}

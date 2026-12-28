@@ -17,7 +17,9 @@
 
 use super::{append_to_target, union_and_save};
 use crate::db::{BiticalType, Col, CustomFunc, Store, TargetTable, Tbl};
-use crate::indexing::indexer::TaggingResult;
+use crate::indexing::indexer::{
+    calc_basename_scan_hash, calc_scanhash, TaggingResult,
+};
 use crate::tag::TagRegistry;
 use crate::types::{Bitical, ItemId, SType};
 use crate::util::{self, ExecuteSql, IdenExt, SelectExt};
@@ -28,11 +30,23 @@ use sea_query::{
     SelectStatement, UnionType,
 };
 // use sea_query::{JoinType, SimpleExpr};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 // ========================================================
 // Merge Phase Orchestrator
 // ========================================================
+
+/// A file that an edit removed, as it was just before.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RemovedState {
+    pub(crate) size: i64,
+    pub(crate) mtime: i64,
+    /// False when another file had taken the place of the indexed one.
+    pub(crate) is_indexed_file: bool,
+}
+
+pub(crate) type RemovedStates = HashMap<ItemId, RemovedState>;
 
 pub(crate) struct MergeOutcome {
     pub(crate) modified_item_ids: Vec<i64>,
@@ -46,6 +60,7 @@ pub(crate) fn run_merge(
     results: Vec<TaggingResult>,
     dir_changed: Vec<TaggingResult>,
     deleted_ids: Vec<ItemId>,
+    removed_states: &RemovedStates,
     temp_scan_path: &Path,
     temp_live_path: &Path,
     roots: &[PathBuf],
@@ -54,7 +69,8 @@ pub(crate) fn run_merge(
     // 各テーブルの取り込みと同期を実行
 
     // 実体・場所テーブルが上書きされる前に退避する必要がある。
-    let removed_tagged = record_removed_files(conn, store, &deleted_ids)?;
+    let removed_tagged =
+        record_removed_files(conn, store, &deleted_ids, removed_states)?;
 
     // A. 実体テーブル: 新規登録と、削除 ID の行の除去。
     let ent = FileEntityMerger {
@@ -647,19 +663,23 @@ pub(crate) fn record_removed_files(
     conn: &Connection,
     store: &Store,
     deleted_ids: &[ItemId],
+    states: &RemovedStates,
 ) -> Result<usize> {
-    record_removed_files_impl(conn, store, deleted_ids, true)
+    record_removed_files_impl(conn, store, deleted_ids, states, true)
 }
 
 pub(crate) fn record_removed_files_unconditional(
     conn: &Connection,
     store: &Store,
     deleted_ids: &[ItemId],
+    states: &RemovedStates,
 ) -> Result<usize> {
-    record_removed_files_impl(conn, store, deleted_ids, false)
+    record_removed_files_impl(conn, store, deleted_ids, states, false)
 }
 
-fn protected_ids(user_tags: impl Fn() -> SelectStatement) -> SelectStatement {
+pub(crate) fn protected_ids(
+    user_tags: impl Fn() -> SelectStatement,
+) -> SelectStatement {
     let linked = Query::select()
         .expr_as(Expr::col(Col::LabelInt), Col::ItemId)
         .from_subquery(user_tags(), Tbl::UserTags)
@@ -672,10 +692,73 @@ fn protected_ids(user_tags: impl Fn() -> SelectStatement) -> SelectStatement {
         .to_owned()
 }
 
+/// Leaves `file_id` and `btime` alone: the indexed file may still exist
+/// elsewhere, and its item is found again by them.
+fn update_removed_states(
+    conn: &Connection,
+    states: &RemovedStates,
+) -> Result<()> {
+    if states.is_empty() {
+        return Ok(());
+    }
+    let table = crate::db::Pronoun::Rediscover;
+    let sql = Query::select()
+        .columns([
+            Col::ItemId,
+            Col::Path,
+            Col::Size,
+            Col::Mtime,
+            Col::BasenameScanHash,
+            Col::Btime,
+        ])
+        .expr(Expr::col(Col::FileId).cast_as(BiticalType::String))
+        .from(table)
+        .to_string(sea_query::PostgresQueryBuilder);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                (r.get::<_, i64>(0)?, r.get::<_, String>(1)?),
+                [r.get::<_, Option<i64>>(2)?, r.get(3)?, r.get(4)?],
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })?
+        .collect::<duckdb::Result<Vec<_>>>()?;
+    for ((id, path), [size, mtime, basename_hash], btime, file_id) in rows {
+        let Some(state) = states.get(&ItemId::Stored(id)) else {
+            continue;
+        };
+        if (size, mtime) == (Some(state.size), Some(state.mtime)) {
+            continue;
+        }
+        let mut update = Query::update();
+        update
+            .table(table)
+            .value(Col::Size, state.size)
+            .value(Col::Mtime, state.mtime)
+            .and_where(Expr::col(Col::ItemId).eq(id))
+            .and_where(Expr::col(Col::Path).eq(path.clone()));
+        if state.is_indexed_file && basename_hash != Some(0) {
+            let file_id =
+                file_id.map(|f| uuid::Uuid::parse_str(&f)).transpose()?;
+            let (size, mtime) = (state.size, state.mtime);
+            let whole = calc_scanhash(&path, mtime, size, file_id, btime);
+            let base = calc_basename_scan_hash(&path, mtime, size, file_id);
+            update
+                .value(Col::ScanHash, whole.0)
+                .value(Col::BasenameScanHash, base.0);
+        }
+        conn.execute(&update.to_string(sea_query::PostgresQueryBuilder), [])?;
+    }
+    Ok(())
+}
+
 fn record_removed_files_impl(
     conn: &Connection,
     store: &Store,
     deleted_ids: &[ItemId],
+    states: &RemovedStates,
     only_protected: bool,
 ) -> Result<usize> {
     if deleted_ids.is_empty() {
@@ -786,6 +869,7 @@ fn record_removed_files_impl(
             .to_string(sea_query::PostgresQueryBuilder);
         let removed_count: i64 =
             conn.query_row(&count_sql, [], |r| r.get(0))?;
+        update_removed_states(conn, states)?;
         let select_all = Query::select()
             .column(sea_query::Asterisk)
             .from(crate::db::Pronoun::Rediscover)
@@ -1356,6 +1440,7 @@ mod tests {
             &store.conn,
             &store,
             &[ItemId::Stored(77)],
+            &RemovedStates::new(),
         )?;
         let rem_p = store.path_for_target(TargetTable::RemovedFiles);
         let (id, path): (i64, String) = store.conn.query_row(
@@ -1389,6 +1474,7 @@ mod tests {
             &store.conn,
             &store,
             &[ItemId::Stored(77)],
+            &RemovedStates::new(),
         )?;
         let after = chrono::Utc::now().timestamp();
 
@@ -1491,6 +1577,7 @@ mod tests {
             &store.conn,
             &store,
             &[ItemId::Stored(10), ItemId::Stored(11)],
+            &RemovedStates::new(),
         )?;
         assert_eq!(removed_file_ids(&store)?, [10]);
         Ok(())

@@ -98,7 +98,9 @@ DuckDB の `COPY` コマンドを使用して Parquet を書き出す際、対�
     - **Rediscover**: `removed_files` のうち `(inode, btime)`（`btime` 取得不可時は `basename_scan_hash`）が一致する実体を`file_references` へ戻す。
     - **DiffAuditor** を用いて、`current_scan.parquet` と既存データを比較する。
       - 既存 Item との紐付けは `(file_id, btime)`一致を優先する。
-      - 一致しない場合も同パス上の置き換え保存であれば元の Item を引き継ぐ。
+      - 一致しない場合は、走査範囲内で失われた Item に限り、`(inode, btime)`の一致で引き継ぐ。
+        - 一致しない場合も同パス上の置き換え保存であれば元の Item を引き継ぐ。
+      - 同パス上の置き換え保存であれば元の Item を引き継ぐ。
       - 以下の通り分類を行う
         - **To Process**: 新規、または内容/Mtime/Size/ファイル名が変化したファイル。
         - **DirChanged**: `(file_id, btime)` が不変で、パスのみが変化したファイル（ディレクトリ移動のみ）。

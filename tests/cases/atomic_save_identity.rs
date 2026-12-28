@@ -15,7 +15,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use crate::cases::{find, path_q};
+use crate::cases::{btime_supported, change_recorded_device, find, path_q};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -98,10 +98,6 @@ fn item_id_of(store: &Store, registry: &TagRegistry, path: &Path) -> ItemId {
     let items = find(store, registry, &path_q(path));
     assert_eq!(items.len(), 1, "expected 1 item for {}", path.display());
     items[0].id
-}
-
-fn btime_supported(path: &Path) -> bool {
-    std::fs::metadata(path).and_then(|m| m.created()).is_ok()
 }
 
 fn has_tagged_ids(
@@ -317,6 +313,34 @@ fn moved_outside_and_renamed_rediscovers_by_inode_and_btime() {
     assert_eq!(item_id_of(&store, &registry, &moved), orig_id);
     assert!(find(&store, &registry, "removed_file:true").is_empty());
     assert!(has_tagged_ids(&store, &registry, "p:moved", &[orig_id]));
+}
+
+#[test]
+fn renamed_files_keep_their_items_after_the_device_number_changed() {
+    let (store, registry, _d, root) =
+        setup_ext4(&[("a.txt", "a"), ("d/b.txt", "b"), ("c.txt", "c")]);
+    let p = |name: &str| root.join(name);
+    if !btime_supported(&p("a.txt")) {
+        return;
+    }
+    run_index(&store, &registry, &[&root]);
+    let names = ["a.txt", "d/b.txt", "c.txt"];
+    let ids = names.map(|name| {
+        tag(&store, &registry, &path_q(&p(name)), "p:kept");
+        item_id_of(&store, &registry, &p(name))
+    });
+    change_recorded_device(&store);
+
+    std::fs::rename(p("a.txt"), p("a2.txt")).unwrap();
+    std::fs::write(p("a.txt"), "another file").unwrap();
+    std::fs::rename(p("d"), p("e")).unwrap();
+    atomic_replace(&p("c.txt"), "saved");
+    run_index(&store, &registry, &[&root]);
+    for (name, id) in ["a2.txt", "e/b.txt", "c.txt"].into_iter().zip(ids) {
+        assert_eq!(item_id_of(&store, &registry, &p(name)), id, "{name}");
+    }
+    assert!(has_tagged_ids(&store, &registry, "p:kept", &ids));
+    assert!(find(&store, &registry, "removed_file:true").is_empty());
 }
 
 #[test]

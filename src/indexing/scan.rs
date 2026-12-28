@@ -29,6 +29,8 @@ use rustc_hash::FxHashMap;
 use sea_query::{Expr, Iden, Query, Table};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod ignore_rules;
+
 // ========================================================
 // Scan Phase Orchestrator
 // ========================================================
@@ -96,6 +98,12 @@ pub(crate) struct FileScanner<'a, 'r> {
     pub(crate) tx: Option<std::sync::mpsc::Sender<ScanMessage>>,
 }
 
+fn walk_builder(root: &Path) -> ignore::WalkBuilder {
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder.hidden(false).git_ignore(true);
+    builder
+}
+
 fn push_with_canonical(out: &mut Vec<PathBuf>, p: PathBuf) {
     if let Ok(canon) = p.canonicalize() {
         if canon != p {
@@ -136,14 +144,12 @@ impl<'a, 'r> FileScanner<'a, 'r> {
         let walker = if roots.is_empty() {
             None
         } else {
-            let mut builder = ignore::WalkBuilder::new(&roots[0]);
+            let mut builder = walk_builder(&roots[0]);
             for r in &roots[1..] {
                 builder.add(r);
             }
             Some(
                 builder
-                    .hidden(false)
-                    .git_ignore(true)
                     .filter_entry(move |entry| {
                         !crate::itemfile::is_managed_excluded_path_fast(
                             entry.path(),

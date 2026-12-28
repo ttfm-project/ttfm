@@ -23,6 +23,7 @@ use sea_query::{
     TableCreateStatement, TableDropStatement, UpdateStatement,
 };
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 
 // --- 1. 通常の関数 (ロジックの実体) ---
@@ -71,6 +72,56 @@ pub fn save_parquet(
     conn.execute(&copy_sql, [])?;
     std::fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_mtime(path: &Path, mtime: filetime::FileTime) -> io::Result<()> {
+    filetime::set_file_mtime(path, mtime)
+}
+
+/// Works on read-only files too, which `filetime::set_file_mtime` cannot open.
+#[cfg(windows)]
+pub fn set_mtime(path: &Path, mtime: filetime::FileTime) -> io::Result<()> {
+    let file = open_attributes(path)?;
+    filetime::set_file_handle_times(&file, None, Some(mtime))
+}
+
+#[cfg(windows)]
+fn open_attributes(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Replaces a read-only `to` too, which `std::fs::rename` refuses.
+#[cfg(windows)]
+pub fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    let read_only = to
+        .symlink_metadata()
+        .ok()
+        .filter(|m| m.is_file() && m.permissions().readonly())
+        .map(|m| m.permissions());
+    let Some(read_only) = read_only else {
+        return std::fs::rename(from, to);
+    };
+    let old = open_attributes(to)?;
+    let mut writable = read_only.clone();
+    writable.set_readonly(false);
+    old.set_permissions(writable)?;
+    let renamed = std::fs::rename(from, to);
+    // On success `old` may live on as another hard link.
+    let _ = old.set_permissions(read_only);
+    renamed
 }
 
 /// `SelectStatement` をインライン副問合せ式 (`SimpleExpr`) に変換します。
@@ -627,6 +678,29 @@ pub fn split_path_words(s: &str) -> Vec<PathWord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_files_can_be_dated_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let [new, old] = ["new", "old"].map(|name| dir.path().join(name));
+        for file in [&new, &old] {
+            std::fs::write(file, file.file_name().unwrap().as_encoded_bytes())
+                .unwrap();
+            let mut read_only = std::fs::metadata(file).unwrap().permissions();
+            read_only.set_readonly(true);
+            std::fs::set_permissions(file, read_only).unwrap();
+        }
+        let mtime = filetime::FileTime::from_unix_time(1_500_000_000, 0);
+        set_mtime(&new, mtime).unwrap();
+        rename_over(&new, &old).unwrap();
+
+        let meta = std::fs::metadata(&old).unwrap();
+        assert_eq!(std::fs::read(&old).unwrap(), b"new");
+        assert!(meta.permissions().readonly());
+        let set = filetime::FileTime::from_last_modification_time(&meta);
+        assert_eq!(set, mtime);
+        assert!(!new.exists());
+    }
 
     #[test]
     fn hive_escape_value_matches_duckdb_partition_directories() {

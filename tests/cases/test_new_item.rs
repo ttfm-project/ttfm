@@ -116,7 +116,8 @@ fn what_cannot_be_created_is_rejected_and_changes_nothing() {
 
 #[test]
 fn path_turns_a_note_into_a_file_with_a_new_id() {
-    let (store, registry, _d, root) = setup(&["a.txt", "repo/.gitignore"]);
+    let (store, registry, _d, root) =
+        setup(&["a.txt", "c.txt", "repo/.gitignore"]);
     std::fs::create_dir(root.join("repo/.git")).unwrap();
     std::fs::write(root.join("repo/.gitignore"), "*.log").unwrap();
     let tag = |q: &str, e: &str| tag(&store, &registry, q, e);
@@ -150,6 +151,60 @@ fn path_turns_a_note_into_a_file_with_a_new_id() {
         .unwrap();
     assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"a.txt");
     assert_eq!(std::fs::read(root.join("a_1.txt")).unwrap(), b"body");
+
+    let overwriting =
+        || WriteOptions::noconfirm().on_conflict(ConflictPolicy::Overwrite);
+    let c = one(&store, &registry, "filename:c.txt").id;
+    tag("filename:c.txt", "project:C").unwrap();
+    tag("new::", "project:N rank:7").unwrap();
+    let edit = path("c.txt");
+    run_tag(&store, &registry, "project:N", &edit, overwriting()).unwrap();
+    let created = one(&store, &registry, "filename:c.txt");
+    assert_eq!(
+        (values(&created, "project"), created.rank),
+        (vec!["N".into()], 7)
+    );
+    assert_eq!(std::fs::read(root.join("c.txt")).unwrap(), b"");
+    assert_eq!(one(&store, &registry, "removed_file:true").id, c);
+    assert_eq!(one(&store, &registry, "project:C").id, c);
+
+    let new_file = format!("new::{}", root.join("c.txt").display());
+    let (edit, options) = ("project:M rank:3", overwriting());
+    let resp = run_tag(&store, &registry, &new_file, edit, options).unwrap();
+    assert_eq!(resp.new_items, 1);
+    let item = one(&store, &registry, "filename:c.txt");
+    assert_eq!((values(&item, "project"), item.rank), (vec!["M".into()], 3));
+    assert_eq!(find(&store, &registry, "removed_file:true").len(), 2);
+
+    for (target, project, rank, new_items) in
+        [(new_file.as_str(), "Q", 8, 1), ("project:P", "P", 9, 0)]
+    {
+        let gone = one(&store, &registry, "filename:c.txt").id;
+        std::fs::remove_file(root.join("c.txt")).unwrap();
+        let mut edit = format!("project:{project} rank:{rank}");
+        if target != new_file {
+            tag("new::", &edit).unwrap();
+            edit = path("c.txt");
+        }
+        let resp = tag(target, &edit).unwrap();
+        assert_eq!(resp.new_items, new_items, "{target}");
+        let item = one(&store, &registry, "filename:c.txt");
+        assert_ne!(item.id, gone, "{target}");
+        assert_eq!(values(&item, "project"), [project]);
+        assert_eq!((values(&item, "rank").len(), item.rank), (1, rank));
+        let removed = format!("item_id:{gone} & removed_file:true");
+        assert_eq!(find(&store, &registry, &removed).len(), 1, "{target}");
+    }
+    let item = one(&store, &registry, "filename:c.txt");
+
+    let kept = ItemId::Stored(create_note(&store, &registry, "over").unwrap());
+    let query = format!("item_id:{kept}");
+    let edit = path("c.txt");
+    run_tag(&store, &registry, &query, &edit, overwriting()).unwrap();
+    assert_eq!(std::fs::read(root.join("c.txt")).unwrap(), b"over");
+    assert_eq!(one(&store, &registry, "filename:c.txt").id, kept);
+    let removed = one(&store, &registry, "project:P & removed_file:true");
+    assert_eq!(removed.id, item.id);
 }
 
 #[test]

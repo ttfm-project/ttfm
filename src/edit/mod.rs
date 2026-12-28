@@ -709,6 +709,7 @@ fn run_edit(
     let has_skipped =
         plan.has_skipped || !fs_skipped.is_empty() || has_itemfile_skipped;
     let cast_summary = plan.notes.cast_info.clone();
+    fs_operate::prepare_index_check(store, registry, &mut plan.fs_plan)?;
     let Some((mut fs_plan, actions)) = confirm::confirm_resolved(
         plan.fs_plan,
         actions,
@@ -773,16 +774,19 @@ fn renumber_items(
         };
         pairs.push((c.item, id));
         if !c.carried.is_empty() {
-            actions.push(write::WriteAction::Add {
+            let add = write::WriteAction::Add {
                 item: id,
                 kind: ItemKind::File,
                 tags: c
                     .carried
                     .iter()
-                    .cloned()
-                    .map(write::TagOp::Append)
+                    .map(|t| write::TagOp::of(registry, t.clone()))
                     .collect(),
-            });
+            };
+            match outcome.inherited_items.contains(&id) {
+                true => actions.extend(add.onto_existing(id)),
+                false => actions.push(add),
+            }
         }
         actions.push(write::WriteAction::Delete {
             item: c.item,
@@ -808,9 +812,13 @@ fn bind_created(
         .collect();
     actions
         .into_iter()
-        .filter_map(|a| match outcome.new_ids.get(&a.item()) {
-            Some(id) => Some(a.with_item(*id)),
-            None => (!created.contains(&a.item())).then_some(a),
+        .flat_map(|a| match outcome.new_ids.get(&a.item()) {
+            Some(id) if outcome.inherited_items.contains(id) => {
+                a.onto_existing(*id)
+            }
+            Some(id) => vec![a.with_item(*id)],
+            None if created.contains(&a.item()) => vec![],
+            None => vec![a],
         })
         .collect()
 }
@@ -861,8 +869,21 @@ fn apply_confirmed(
         crate::search::clear_cache(&store.db_dir);
     }
     if !unindexed.is_empty() {
+        let overwritten: Vec<std::path::PathBuf> = outcome
+            .overwritten
+            .iter()
+            .map(|o| o.path.clone())
+            .filter(|p| unindexed.contains(p))
+            .collect();
+        let note = match overwritten.is_empty() {
+            true => String::new(),
+            false => format!(
+                " (overwritten: {})",
+                crate::util::list_paths(&overwritten)
+            ),
+        };
         bail!(
-            "created {}, but the index leaves them out (check .gitignore); their tags were not written",
+            "created {}{note}, but the index leaves them out (check .gitignore); their tags were not written",
             crate::util::list_paths(&unindexed)
         );
     }
@@ -882,8 +903,14 @@ fn apply_confirmed(
         cleared_itemdata,
         housed_items,
         removed_location_tags,
-        new_items: resp.new_item_ids.len() + outcome.new_ids.len()
-            - renumbered.len(),
+        new_items: resp.new_item_ids.len()
+            + outcome
+                .new_ids
+                .iter()
+                .filter(|(item, id)| {
+                    !item.is_stored() && !outcome.inherited_items.contains(id)
+                })
+                .count(),
         has_skipped: has_skipped_unsupported
             || processed_items.len() < original_item_count,
         edited_items,

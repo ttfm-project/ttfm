@@ -43,6 +43,7 @@ pub enum ConflictPolicy {
     Abort,
     Skip,
     Serial,
+    Overwrite,
     First,
 }
 

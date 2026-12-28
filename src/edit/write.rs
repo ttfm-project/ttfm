@@ -1,5 +1,6 @@
 use super::sql::{self, UserTagDelete};
 use crate::db::{Col, Store, TargetTable, Tbl};
+use crate::tag::EditStrategy;
 use crate::types::{
     BiticalType, ItemId, ItemKind, Origin, SType, TagType, TypedTag,
 };
@@ -41,6 +42,41 @@ impl WriteAction {
         }
     }
 
+    /// Gives the tags to an item that already has tags of its own.
+    pub(crate) fn onto_existing(self, item: ItemId) -> Vec<Self> {
+        let WriteAction::Add { kind, tags, .. } = self else {
+            return vec![self.with_item(item)];
+        };
+        let own_link = TypedTag::new(SType::Filelink, item.as_i64());
+        let tags: Vec<TagOp> = tags
+            .into_iter()
+            .filter(|op| *op.tag() != own_link)
+            .collect();
+        let replaced = tags
+            .iter()
+            .map(|op| match op {
+                TagOp::Append(t) => DeleteTarget::Tag(t.clone()),
+                TagOp::Replace(t) => DeleteTarget::Type(t.tag_type()),
+            })
+            .collect();
+        vec![
+            WriteAction::Delete {
+                item,
+                kind,
+                tags: replaced,
+            },
+            WriteAction::Add { item, kind, tags },
+        ]
+    }
+
+    fn added_tags(&self) -> impl Iterator<Item = (ItemId, &TypedTag)> {
+        let (item, ops) = match self {
+            WriteAction::Add { item, tags, .. } => (*item, tags.as_slice()),
+            WriteAction::Delete { item, .. } => (*item, &[][..]),
+        };
+        ops.iter().map(move |op| (item, op.tag()))
+    }
+
     pub(crate) fn replaced_tags(
         &self,
     ) -> impl Iterator<Item = (ItemId, &TypedTag)> {
@@ -62,6 +98,19 @@ pub enum TagOp {
 }
 
 impl TagOp {
+    pub(crate) fn of(
+        registry: &crate::tag::TagRegistry,
+        tag: TypedTag,
+    ) -> Self {
+        let strategy = registry
+            .edit_of(&tag.tag_type())
+            .map(|edit| edit.strategy());
+        match strategy {
+            Ok(EditStrategy::Replace) => TagOp::Replace(tag),
+            _ => TagOp::Append(tag),
+        }
+    }
+
     pub(crate) fn tag(&self) -> &TypedTag {
         match self {
             TagOp::Append(t) | TagOp::Replace(t) => t,
@@ -282,6 +331,12 @@ fn write_file_and_removed_ranks_set(
 fn count_changes(actions: &[WriteAction]) -> (usize, usize) {
     use std::collections::HashSet;
     let mut updated = 0;
+    let key = |item: ItemId, t: &TypedTag| (item, t.tag_type(), t.as_str());
+    let added: HashSet<(ItemId, TagType, String)> = actions
+        .iter()
+        .flat_map(WriteAction::added_tags)
+        .map(|(item, t)| key(item, t))
+        .collect();
     let mut removed_tags = 0;
     let mut removed_types: HashSet<(ItemId, &TagType)> = HashSet::new();
     for action in actions {
@@ -290,6 +345,8 @@ fn count_changes(actions: &[WriteAction]) -> (usize, usize) {
             WriteAction::Delete { item, tags, .. } => {
                 for target in tags {
                     match target {
+                        DeleteTarget::Tag(t)
+                            if added.contains(&key(*item, t)) => {}
                         DeleteTarget::Tag(_) => removed_tags += 1,
                         DeleteTarget::Type(t) => {
                             removed_types.insert((*item, t));
@@ -796,6 +853,62 @@ mod tests {
             del(1, vec![DeleteTarget::Tag(TypedTag::new("project", "A"))]),
         ];
         assert_eq!(count_changes(&actions), (1, 1));
+    }
+
+    #[test]
+    fn tags_given_to_an_existing_item_do_not_pile_up() {
+        let reg = TagRegistry::with_standard();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        crate::indexing::Indexer::new(&store, &reg)
+            .initialize_tables()
+            .unwrap();
+        let id = Origin::File.block_lo() + 7;
+        let append = |t: &str, l: &str| TagOp::Append(TypedTag::new(t, l));
+        let own = vec![
+            append("project", "S"),
+            append("status", "old"),
+            append("memo", "kept"),
+        ];
+        write(&store, &reg, vec![add(id, own)], None).unwrap();
+        let given = add(
+            0,
+            vec![
+                append("project", "B"),
+                append("project", "S"),
+                TagOp::Replace(TypedTag::new("status", "new")),
+                TagOp::Append(TypedTag::new(SType::Filelink, id)),
+            ],
+        );
+        for _ in 0..2 {
+            let actions = given.clone().onto_existing(ItemId::Stored(id));
+            assert_eq!(count_changes(&actions), (3, 0));
+            write(&store, &reg, actions, None).unwrap();
+            let path = store.path_for_target(TargetTable::UserTags);
+            let sql = Query::select()
+                .column(Col::Type)
+                .expr(BiticalType::label_coalesce_expr())
+                .from_subquery(
+                    parquet_query(&path.to_string_lossy()),
+                    Tbl::UserTags,
+                )
+                .to_string(PostgresQueryBuilder);
+            let mut stmt = store.conn.prepare(&sql).unwrap();
+            let mut tags: Vec<String> = stmt
+                .query_map([], |r| {
+                    let (tag_type, label): (String, String) =
+                        (r.get(0)?, r.get(1)?);
+                    Ok(format!("{tag_type}:{label}"))
+                })
+                .unwrap()
+                .collect::<duckdb::Result<_>>()
+                .unwrap();
+            tags.sort();
+            assert_eq!(
+                tags,
+                ["memo:kept", "project:B", "project:S", "status:new"]
+            );
+        }
     }
 
     #[test]

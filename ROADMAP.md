@@ -161,6 +161,7 @@ Remaining features, optimizations, and long-term vision.
       - Search results are registered as tag/type definition items in `item_references`, naturally building a suggestion cache over time.
     - Enhanced Help: Syntax examples in `--help` and detailed Query syntax guide.
 - [ ] **Query Strictness**: Investigate implementing tag existence verification in `lens_resolver` to improve query strictness and detect typos.
+- [ ] **Unified Set Operations**: Evaluate set operations in one place for both ordinary tags (SQL) and `itemdata:` (Rust), so that nested `&`, `|` and `-:` between Projections always work on labels as defined in QUERY.md.
 
 ### System & Maintenance
 - [ ] **Query SQL Lensification**: Move SQL construction out of the `fetcher`/`query::sql` builders and behind the Lens. The builders should only compose Lens-provided functions/combinators (as `NameFn` composes `Prefer`), leaving physical SQL construction entirely to the Lens. This makes read uniformly go through the StorageMapping abstraction (STORE.md §5) instead of touching `oneview` directly.

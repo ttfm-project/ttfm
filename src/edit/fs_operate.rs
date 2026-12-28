@@ -4,8 +4,11 @@ use crate::edit::new_data::{
     self, NewData, Slot, Stored, UserType, WantedData,
 };
 use crate::edit::QueryType;
-use crate::indexing::indexer::top_level;
-use crate::itemdata::{DataWrite, ItemfileType, Recode};
+use crate::indexing::diff::in_scope;
+use crate::indexing::indexer::{top_level, KnownChanges};
+use crate::indexing::merge::{self, RemovedState, RemovedStates};
+use crate::indexing::scan::ignore_rules::{IgnoreRules, Relocated};
+use crate::itemdata::{DataBody, DataWrite, ItemfileType, Recode};
 use crate::itemfile::{
     contains_managed_dir, detect_absent_villa, device_of, existing_parent,
     is_managed_excluded_path, resolve_itemfile_destination,
@@ -22,7 +25,7 @@ use crate::util::parquet_query;
 use anyhow::{anyhow, bail, Context, Result};
 use path_slash::PathExt as _;
 use sea_query::{Expr, PostgresQueryBuilder, Query};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::{self, Formatter};
 use std::path::{Path, PathBuf};
@@ -96,7 +99,8 @@ pub struct FsMove {
     pub clears_user_itemfile_type: bool,
     pub needs_rebind: bool,
     pub replaced_notice: bool,
-    pub rebind_target: Option<(crate::types::FileRef, Option<i64>, bool)>,
+    pub rebind_target: Option<FileIdentity>,
+    pub overwrites: bool,
 }
 
 impl FsMove {
@@ -152,6 +156,8 @@ pub struct FsCreate {
     pub carried: Vec<TypedTag>,
     pub user_type: UserType,
     pub(super) index_dir: PathBuf,
+    pub overwrites: bool,
+    pub is_decal: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,6 +195,20 @@ impl FsItemdata {
 }
 
 impl FsCreate {
+    pub(super) fn source_file(&self) -> Option<&Path> {
+        match &self.source {
+            CreateSource::Copy(from) => Some(from),
+            CreateSource::Data(write) => match &write.body {
+                DataBody::File(from) => Some(from),
+                DataBody::Bytes(_) => None,
+            },
+        }
+    }
+
+    pub(super) fn is_empty_file(&self) -> bool {
+        self.source == CreateSource::empty()
+    }
+
     pub fn entries(&self) -> impl Iterator<Item = (ItemId, PathBuf)> + '_ {
         std::iter::once((self.item, self.to.clone())).chain(
             self.members
@@ -305,6 +325,16 @@ pub struct FsPlan {
     pub issues: Vec<FsIssue>,
     pub outside_index: HashSet<PathBuf>,
     pub replaced_files: Vec<(ItemId, PathBuf)>,
+    /// The files with user tags below each directory to move.
+    pub(super) tagged_below: HashMap<PathBuf, Vec<PathBuf>>,
+    /// The indexed directories among the parents of what the plan touches.
+    pub(super) indexed_parents: HashSet<PathBuf>,
+}
+
+impl Overwritten {
+    fn identity(&self) -> Option<FileIdentity> {
+        self.old_file.map(|f| f.identity)
+    }
 }
 
 impl FsPlan {
@@ -323,6 +353,8 @@ impl FsPlan {
         self.issues.extend(other.issues);
         self.outside_index.extend(other.outside_index);
         self.replaced_files.extend(other.replaced_files);
+        self.tagged_below.extend(other.tagged_below);
+        self.indexed_parents.extend(other.indexed_parents);
         self
     }
 
@@ -403,6 +435,14 @@ pub struct AttrSet {
     pub cleared_itemdata: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overwritten {
+    pub path: PathBuf,
+    index_dir: PathBuf,
+    old_file: Option<FileState>,
+    is_decal: bool,
+}
+
 #[derive(Default, Debug)]
 pub struct FsOutcome {
     pub moved: Vec<Moved>,
@@ -412,9 +452,18 @@ pub struct FsOutcome {
     pub deleted: Vec<FsDelete>,
     pub housed: Vec<FsHouse>,
     pub deleted_itemfiles: Vec<FsDeleteItemfile>,
+    pub overwritten: Vec<Overwritten>,
+    pub inherited_items: HashSet<ItemId>,
+    pub(super) deleted_states: HashMap<ItemId, FileState>,
 }
 
 impl FsOutcome {
+    fn see_before_delete(&mut self, item: ItemId, path: &Path) {
+        if let Some(state) = file_state(path) {
+            self.deleted_states.insert(item, state);
+        }
+    }
+
     pub fn target_of(&self, item: &ItemId) -> Option<&PathBuf> {
         let moved = self.moved.iter().map(|m| (&m.item, &m.to));
         let created = self.created.iter().map(|c| (&c.item, &c.to));
@@ -437,7 +486,7 @@ impl FsOutcome {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.count() == 0
+        self.count() == 0 && self.overwritten.is_empty()
     }
 }
 
@@ -529,7 +578,7 @@ fn apply_node(parts: &mut PathComponents, comps: &[SType], value: &str) {
     }
 }
 
-fn location_paths(item: &Item) -> Vec<PathBuf> {
+pub(super) fn location_paths(item: &Item) -> Vec<PathBuf> {
     item.tags
         .get_values(&TagType::Base(SType::Path))
         .iter()
@@ -627,6 +676,47 @@ fn canonical_location(p: &Path) -> Option<PathBuf> {
     let abs = std::path::absolute(p).ok()?;
     let name = abs.file_name()?;
     Some(canonicalize_lenient(abs.parent()?).ok()?.join(name))
+}
+
+pub(super) fn location_key(p: &Path) -> PathBuf {
+    canonical_location(p).unwrap_or_else(|| p.to_path_buf())
+}
+
+/// Equal for two spellings of one entry of a case-insensitive file system.
+pub(super) fn entry_id(p: &Path) -> Option<(String, FileIdentity)> {
+    Some((p.to_string_lossy().to_lowercase(), actual_identity(p)?))
+}
+
+pub(super) fn can_overwrite(source: Option<&Path>, to: &Path) -> bool {
+    let is_entry = to
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() || m.is_symlink());
+    let is_same_file = |from: &Path| {
+        actual_identity(from).is_some_and(|id| actual_identity(to) == Some(id))
+    };
+    is_entry
+        && !to.is_dir()
+        && source.is_none_or(|from| !from.is_dir() && !is_same_file(from))
+}
+
+/// The paths that this edit still reads or removes.
+pub(super) fn source_keys<'a>(
+    plan: &'a FsPlan,
+    moves: &'a [FsMove],
+) -> impl Iterator<Item = PathBuf> + 'a {
+    let moved = moves.iter().map(|m| m.from.as_path());
+    let copied = plan.creates.iter().filter_map(FsCreate::source_file);
+    let housed = plan.houses.iter().map(|h| h.real_path.as_path());
+    let deleted = plan.deletes.iter().map(|d| d.path.as_path());
+    moved
+        .chain(copied)
+        .chain(housed)
+        .chain(deleted)
+        .flat_map(|p| std::iter::once(location_key(p)).chain(p.canonicalize()))
+}
+
+fn slash_key(p: &Path) -> String {
+    p.to_slash_lossy().to_string()
 }
 
 fn delete_targets(item: &Item, nodes: &[ResolvedNode]) -> Vec<PathBuf> {
@@ -747,14 +837,31 @@ fn identity_mismatch(
     db.btime.is_some() && actual_btime.is_some() && db.btime != actual_btime
 }
 
-fn actual_identity(
-    path: &Path,
-) -> Option<(crate::types::FileRef, Option<i64>, bool)> {
+pub(super) type FileIdentity = (crate::types::FileRef, Option<i64>, bool);
+
+fn actual_identity(path: &Path) -> Option<FileIdentity> {
     // 欠損・権限不可など取得不可の場合は呼び出し側が None として扱う
     let meta = std::fs::metadata(path).ok()?;
     let fid = crate::get_file_ref(path).ok()?;
     let btime = crate::util::SafeMetadata::new(&meta).btime();
     Some((fid, btime, meta.is_dir()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileState {
+    identity: FileIdentity,
+    size: i64,
+    mtime: i64,
+}
+
+fn file_state(path: &Path) -> Option<FileState> {
+    let meta = std::fs::metadata(path).ok()?;
+    let meta = crate::util::SafeMetadata::new(&meta);
+    Some(FileState {
+        identity: actual_identity(path)?,
+        size: meta.len(),
+        mtime: meta.modified(),
+    })
 }
 
 fn record_if_replaced(
@@ -1116,6 +1223,41 @@ fn query_locations_by_items(
         map.entry(id).or_default().push(PathBuf::from(p));
     }
     Ok(map)
+}
+
+fn query_locations_below(
+    store: &Store,
+    dirs: &[PathBuf],
+    only_tagged: bool,
+) -> Result<Vec<(i64, PathBuf)>> {
+    let locations = store.path_for_target(TargetTable::Locations);
+    if dirs.is_empty() || !locations.exists() {
+        return Ok(vec![]);
+    }
+    let mut query = Query::select();
+    query
+        .columns([Col::ItemId, Col::Path])
+        .from_subquery(
+            parquet_query(&locations.to_string_lossy()),
+            Tbl::Locations,
+        )
+        .cond_where(in_scope(Col::Path, dirs));
+    if only_tagged {
+        let user_tags = store.path_for_target(TargetTable::UserTags);
+        if !user_tags.exists() {
+            return Ok(vec![]);
+        }
+        let tagged = merge::protected_ids(|| {
+            parquet_query(&user_tags.to_string_lossy())
+        });
+        query.and_where(Expr::col(Col::ItemId).in_subquery(tagged));
+    }
+    let mut stmt =
+        store.conn.prepare(&query.to_string(PostgresQueryBuilder))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?)))
+    })?;
+    Ok(rows.collect::<duckdb::Result<_>>()?)
 }
 
 fn query_items_with_user_name(
@@ -1743,6 +1885,8 @@ fn place_at_path(
         carried: req.carried,
         user_type: req.user_type,
         index_dir,
+        overwrites: false,
+        is_decal: false,
     });
     Ok(())
 }
@@ -1775,6 +1919,8 @@ fn place_in_itemfile(
         carried: req.carried,
         user_type: req.user_type,
         index_dir: slot_dir,
+        overwrites: false,
+        is_decal: false,
     });
     Ok(())
 }
@@ -2378,6 +2524,7 @@ fn checked_move(
         needs_rebind: false,
         replaced_notice: false,
         rebind_target: None,
+        overwrites: false,
     }))
 }
 
@@ -2497,7 +2644,7 @@ fn copy_file(from: &Path, to: &Path, mtime: CopiedMtime) -> Result<()> {
         }
         CopiedMtime::Now => filetime::FileTime::now(),
     };
-    filetime::set_file_mtime(to, time).map_err(Into::into)
+    crate::util::set_mtime(to, time).map_err(Into::into)
 }
 
 #[cfg(unix)]
@@ -2536,21 +2683,131 @@ fn copy_tree(from: &Path, to: &Path, mtime: CopiedMtime) -> Result<()> {
     Ok(())
 }
 
+fn delete_source(from: &Path) -> Result<()> {
+    match from.is_file() {
+        true => std::fs::remove_file(from),
+        false => std::fs::remove_dir_all(from),
+    }
+    .map_err(Into::into)
+}
+
 fn copy_and_delete(from: &Path, to: &Path) -> Result<()> {
-    copy_tree(from, to, CopiedMtime::Keep)?;
-    if from.is_file() {
-        std::fs::remove_file(from)?;
-    } else {
-        std::fs::remove_dir_all(from)?;
+    write_verified(from, to, Recode::Keep, || {
+        copy_tree(from, to, CopiedMtime::Keep)
+    })?;
+    delete_source(from)
+}
+
+/// The source may be deleted after this. A copy that is incomplete or differs
+/// is removed.
+fn write_verified(
+    from: &Path,
+    to: &Path,
+    recode: Recode,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let existed = to.symlink_metadata().is_ok();
+    write()
+        .and_then(|()| ensure_copied(from, to, recode))
+        .inspect_err(|_| {
+            if !existed {
+                let _ = delete_source(to);
+            }
+        })
+}
+
+fn ensure_copied(from: &Path, to: &Path, recode: Recode) -> Result<()> {
+    for entry in walkdir::WalkDir::new(from) {
+        let entry = entry?;
+        let source = entry.path();
+        let rest = source.strip_prefix(from)?;
+        let copy = match rest.as_os_str().is_empty() {
+            true => to.to_path_buf(),
+            false => to.join(rest),
+        };
+        let is_root = source == from;
+        let is_copied = if is_real_dir(source) || is_root && from.is_dir() {
+            copy.is_dir()
+        } else if entry.file_type().is_symlink() && !is_root {
+            std::fs::read_link(source)? == std::fs::read_link(&copy)?
+        } else {
+            sync_file(&copy)?;
+            DataWrite::copy_of(source, recode).is_written_to(&copy)?
+        };
+        if !is_copied {
+            bail!("the copy at {copy:?} differs from {source:?}");
+        }
     }
     Ok(())
+}
+
+fn ensure_vacant(to: &Path) -> Result<()> {
+    if to.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        bail!("{to:?} already exists");
+    }
+    Ok(())
+}
+
+fn sync_file(path: &Path) -> Result<()> {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+
+    let needs_write = cfg!(windows);
+    if needs_write && std::fs::metadata(path)?.permissions().readonly() {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(needs_write)
+        .open(path)?;
+    match file.sync_all() {
+        Err(e) if matches!(e.kind(), InvalidInput | Unsupported) => Ok(()),
+        synced => synced.map_err(Into::into),
+    }
+}
+
+/// `write` never sees the file to overwrite: it writes to a path in the same
+/// directory, which then takes the place of `to` at once.
+fn place(
+    to: &Path,
+    overwrites: bool,
+    keeps_mode: bool,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    if !overwrites {
+        ensure_vacant(to)?;
+        return write(to);
+    }
+    let (Some(dir), Some(name)) = (to.parent(), to.file_name()) else {
+        bail!("{to:?} does not name a file");
+    };
+    let staging = tempfile::Builder::new()
+        .prefix(".tmp_overwrite_")
+        .tempdir_in(dir)?;
+    let staged = staging.path().join(name);
+    write(&staged)?;
+    sync_file(&staged)?;
+    if let (true, Ok(old)) = (keeps_mode, std::fs::metadata(to)) {
+        std::fs::set_permissions(&staged, access_mode(&old))?;
+    }
+    crate::util::rename_over(&staged, to).map_err(Into::into)
+}
+
+#[cfg(unix)]
+fn access_mode(file: &std::fs::Metadata) -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::Permissions::from_mode(file.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn access_mode(file: &std::fs::Metadata) -> std::fs::Permissions {
+    file.permissions()
 }
 
 fn set_attr(path: &Path, attr: &FileAttr) -> Result<()> {
     match attr {
         FileAttr::Mtime(ts) => {
             let ft = filetime::FileTime::from_unix_time(ts.0, 0);
-            filetime::set_file_mtime(path, ft)?;
+            crate::util::set_mtime(path, ft)?;
             Ok(())
         }
     }
@@ -2580,7 +2837,191 @@ fn update_file_ref_identity(
     Ok(())
 }
 
-fn rebind(store: &crate::db::Store, outcome: &FsOutcome) -> Result<()> {
+fn query_items_by_files(
+    store: &Store,
+    files: &[FileIdentity],
+) -> Result<HashMap<FileIdentity, i64>> {
+    let path = store.path_for_target(TargetTable::FileReferences);
+    if !path.exists() || files.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let file_ids = files.iter().map(|(file_id, ..)| {
+        crate::types::Bitical::Uuid(*file_id)
+            .to_simple_expr()
+            .cast_as(crate::db::BiticalType::Uuid)
+    });
+    let sql = Query::select()
+        .column(Col::ItemId)
+        .from_subquery(
+            parquet_query(&path.to_string_lossy()),
+            Tbl::FileReferences,
+        )
+        .and_where(Expr::col(Col::FileId).is_in(file_ids))
+        .order_by(Col::ItemId, sea_query::Order::Asc)
+        .to_string(PostgresQueryBuilder);
+    let mut stmt = store.conn.prepare(&sql)?;
+    let ids: Vec<i64> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<duckdb::Result<_>>()?;
+    let records = query_file_refs_by_items(store, &ids)?;
+    let mut by_file_id: HashMap<_, Vec<(i64, &FileRefRecord)>> = HashMap::new();
+    for id in ids {
+        if let Some(record) = records.get(&id) {
+            by_file_id
+                .entry(record.file_id)
+                .or_default()
+                .push((id, record));
+        }
+    }
+    Ok(files
+        .iter()
+        .filter_map(|file| {
+            let mut same = by_file_id.get(&Some(file.0))?.iter();
+            let (id, _) = same.find(|(_, r)| is_same_record(r, file))?;
+            Some((*file, *id))
+        })
+        .collect())
+}
+
+fn is_same_record(db: &FileRefRecord, file: &FileIdentity) -> bool {
+    let (file_id, btime, is_dir) = *file;
+    db.is_dir == is_dir && !identity_mismatch(db, file_id, btime)
+}
+
+#[derive(Default)]
+struct OverwrittenItems {
+    rebound: BTreeMap<i64, PathBuf>,
+    lost: Vec<ItemId>,
+    states: HashMap<ItemId, FileState>,
+    /// The items that a decal leaves in place.
+    kept: HashSet<ItemId>,
+}
+
+fn overwritten_items(
+    store: &Store,
+    outcome: &FsOutcome,
+) -> Result<OverwrittenItems> {
+    let targets: Vec<(PathBuf, &Overwritten)> = outcome
+        .overwritten
+        .iter()
+        .map(|o| (location_key(&o.path), o))
+        .collect();
+    let paths: HashSet<&PathBuf> = targets.iter().map(|(p, _)| p).collect();
+    let keys: Vec<String> = paths.iter().map(|p| slash_key(p)).collect();
+    let files: Vec<FileIdentity> =
+        targets.iter().filter_map(|(_, o)| o.identity()).collect();
+    let by_file = query_items_by_files(store, &files)?;
+    let by_path = query_locations_by_paths(store, &keys)?;
+    let moved: HashSet<i64> =
+        outcome.moved.iter().map(|m| m.item.as_i64()).collect();
+
+    let mut owned: Vec<(i64, &PathBuf, &Overwritten)> = Vec::new();
+    for (path, o) in &targets {
+        let file_owner = o.identity().and_then(|f| by_file.get(&f));
+        let path_owner = by_path
+            .get(&slash_key(path))
+            .filter(|_| !o.is_decal || file_owner.is_none());
+        let owners = file_owner.into_iter().chain(path_owner);
+        owned.extend(
+            owners
+                .filter(|id| !moved.contains(id))
+                .map(|id| (*id, path, *o)),
+        );
+    }
+
+    let ids: Vec<i64> = crate::util::distinct(owned.iter().map(|(id, ..)| *id));
+    let locations = query_locations_by_items(store, &ids)?;
+    let records = query_file_refs_by_items(store, &ids)?;
+    let has_file = |id: &i64, file: Option<FileIdentity>| {
+        records
+            .get(id)
+            .zip(file)
+            .is_some_and(|(r, f)| is_same_record(r, &f))
+    };
+    let survives = |id: &i64| {
+        let locations = locations.get(id).into_iter().flatten();
+        locations
+            .filter(|p| !paths.contains(p))
+            .any(|p| has_file(id, actual_identity(p)))
+    };
+    let mut lost: BTreeSet<i64> =
+        ids.into_iter().filter(|id| !survives(id)).collect();
+    let states = owned
+        .iter()
+        .filter_map(|(id, _, o)| Some((ItemId::Stored(*id), o.old_file?)))
+        .collect();
+    let kept: Vec<_> = owned
+        .into_iter()
+        .filter(|(id, _, o)| o.is_decal && lost.contains(id))
+        .collect();
+    for (id, ..) in &kept {
+        lost.remove(id);
+    }
+    Ok(OverwrittenItems {
+        kept: kept.iter().map(|(id, ..)| ItemId::Stored(*id)).collect(),
+        rebound: kept
+            .into_iter()
+            .filter(|(id, _, o)| has_file(id, o.identity()))
+            .map(|(id, path, _)| (id, path.clone()))
+            .collect(),
+        lost: lost.into_iter().map(ItemId::Stored).collect(),
+        states,
+    })
+}
+
+fn removed_states(
+    store: &Store,
+    states: &HashMap<ItemId, FileState>,
+) -> Result<RemovedStates> {
+    let ids: Vec<i64> = states.keys().map(|id| id.as_i64()).collect();
+    let records = query_file_refs_by_items(store, &ids)?;
+    Ok(states
+        .iter()
+        .map(|(item, state)| {
+            let removed = RemovedState {
+                size: state.size,
+                mtime: state.mtime,
+                is_indexed_file: records
+                    .get(&item.as_i64())
+                    .is_some_and(|r| is_same_record(r, &state.identity)),
+            };
+            (*item, removed)
+        })
+        .collect())
+}
+
+/// The files that a copied directory holds instead of the indexed ones. An
+/// item that also has a location elsewhere keeps its file there.
+fn copied_below(
+    store: &Store,
+    outcome: &FsOutcome,
+) -> Result<BTreeMap<i64, PathBuf>> {
+    let dirs: Vec<&Moved> = outcome
+        .moved
+        .iter()
+        .filter(|m| m.is_new_file && is_real_dir(&m.to))
+        .collect();
+    let sources: Vec<PathBuf> = dirs.iter().map(|m| m.from.clone()).collect();
+    let below = query_locations_below(store, &sources, false)?;
+    let ids: Vec<i64> = below.iter().map(|(id, _)| *id).collect();
+    let locations = query_locations_by_items(store, &ids)?;
+    let has_left = |path: &PathBuf| sources.iter().any(|d| path.starts_with(d));
+    Ok(below
+        .into_iter()
+        .filter(|(id, _)| locations[id].iter().all(has_left))
+        .filter_map(|(id, path)| {
+            let m = dirs.iter().find(|m| path.starts_with(&m.from))?;
+            Some((id, m.to.join(path.strip_prefix(&m.from).ok()?)))
+        })
+        .filter(|(_, copy)| !copy.is_symlink())
+        .collect())
+}
+
+fn rebind(
+    store: &crate::db::Store,
+    outcome: &FsOutcome,
+    rebound: &BTreeMap<i64, PathBuf>,
+) -> Result<()> {
     let mut seen = HashSet::new();
     let mut updates: Vec<(i64, crate::types::Bitical, Option<i64>)> =
         Vec::new();
@@ -2625,6 +3066,12 @@ fn rebind(store: &crate::db::Store, outcome: &FsOutcome) -> Result<()> {
             btime,
         ));
     }
+    let mut below = copied_below(store, outcome)?;
+    below.retain(|id, _| !seen.contains(id));
+    updates.extend(rebound.iter().chain(&below).filter_map(|(id, path)| {
+        let (file_id, btime, _) = actual_identity(path)?;
+        Some((*id, crate::types::Bitical::Uuid(file_id), btime))
+    }));
     if updates.is_empty() {
         return Ok(());
     }
@@ -2682,6 +3129,108 @@ pub fn mark_outside_index(
     Ok(())
 }
 
+/// Collects what `check_index_targets` needs from the database.
+pub(super) fn prepare_index_check(
+    store: &Store,
+    registry: &TagRegistry,
+    plan: &mut FsPlan,
+) -> Result<()> {
+    let undecided = plan.issues.iter().flat_map(|i| match i {
+        FsIssue::MultipleLocations(_, _, moves) => moves.as_slice(),
+        _ => &[],
+    });
+    let undecided = undecided
+        .map(|m| m.from.as_path())
+        .chain(plan.non_empty_dirs.iter().map(|d| d.dir_path.as_path()));
+    let mut parents = Touched::planned(plan).parents();
+    parents.extend(undecided.filter_map(Path::parent).map(Path::to_path_buf));
+    let indexed = crate::indexing::indexer::Indexer::new(store, registry)
+        .indexed_paths(&parents)?;
+
+    let dirs: Vec<PathBuf> = plan
+        .moves
+        .iter()
+        .map(|m| m.from.clone())
+        .filter(|p| is_real_dir(p))
+        .collect();
+    let tagged = query_locations_below(store, &dirs, true)?;
+    for dir in dirs {
+        let below = tagged
+            .iter()
+            .filter_map(|(_, p)| Some(p.strip_prefix(&dir).ok()?.to_path_buf()))
+            .collect();
+        plan.tagged_below.insert(dir, below);
+    }
+    plan.indexed_parents = indexed;
+    Ok(())
+}
+
+/// Fails while nothing has been changed yet if the index would not register
+/// the files at their new places.
+pub(super) fn check_index_targets(
+    plan: &FsPlan,
+    tagged: &HashSet<ItemId>,
+) -> Result<()> {
+    let (dirs, gone) = Touched::planned(plan).ranges(&plan.indexed_parents);
+    let roots = top_level(dirs.into_iter().chain(gone).collect());
+    let mut rules = IgnoreRules::new();
+    let mut skips =
+        |path: &Path, is_dir: bool, relocated: Option<Relocated>| {
+            let root = roots.iter().find(|root| path.starts_with(root));
+            root.is_some_and(|root| rules.skips(root, path, is_dir, relocated))
+        };
+    let mut left_out = Vec::new();
+    for m in &plan.moves {
+        let to = location_key(&m.to);
+        let is_dir = is_real_dir(&m.from);
+        let relocated = is_dir.then_some(Relocated {
+            from: &m.from,
+            to: &to,
+        });
+        if skips(&to, is_dir, relocated) {
+            left_out.push(m.to.clone());
+            continue;
+        }
+        for rest in plan.tagged_below.get(&m.from).into_iter().flatten() {
+            let is_dir = is_real_dir(&m.from.join(rest));
+            if skips(&to.join(rest), is_dir, relocated) {
+                left_out.push(m.to.join(rest));
+            }
+        }
+    }
+    for c in plan.creates.iter().filter(|c| c.slot.is_none()) {
+        let to = location_key(&c.to);
+        let source = match &c.source {
+            CreateSource::Copy(from) if is_real_dir(from) => Some(from),
+            _ => None,
+        };
+        let relocated = source.map(|from| Relocated { from, to: &to });
+        let files = std::iter::once((c.item, Path::new("")))
+            .chain(c.members.iter().map(|(rest, id)| (*id, rest.as_path())));
+        for (item, rest) in files {
+            let is_target = rest.as_os_str().is_empty();
+            if !is_target && !tagged.contains(&item) {
+                continue;
+            }
+            let at = |dir: &Path| match is_target {
+                true => dir.to_path_buf(),
+                false => dir.join(rest),
+            };
+            let is_dir = source.is_some_and(|from| is_real_dir(&at(from)));
+            if skips(&at(&to), is_dir, relocated) {
+                left_out.push(at(&c.to));
+            }
+        }
+    }
+    if left_out.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "the index would leave out {} (check .gitignore); nothing was changed",
+        crate::util::list_paths(&left_out)
+    )
+}
+
 fn delete_path(path: &Path) -> Result<()> {
     if is_real_dir(path) {
         std::fs::remove_dir(path)?;
@@ -2716,33 +3265,102 @@ fn attr_root(path: PathBuf, indexed: &HashSet<PathBuf>) -> PathBuf {
     indexed_parent(&path, indexed).unwrap_or(path)
 }
 
-fn vacated<'a>(_plan: &'a FsPlan, outcome: &'a FsOutcome) -> Vec<&'a Path> {
-    outcome
-        .moved
-        .iter()
-        .filter(|m| !m.is_itemfile_restore)
-        .map(|m| m.from.as_path())
-        .chain(
-            outcome
-                .deleted
-                .iter()
-                .filter(|d| !d.is_itemfile)
-                .map(|d| d.path.as_path()),
-        )
-        .chain(outcome.housed.iter().flat_map(|h| {
-            std::iter::once(h.real_path.as_path())
-                .chain(h.symlinks.iter().map(PathBuf::as_path))
-        }))
-        .collect()
+/// The places where the index has to follow an edit.
+struct Touched<'a> {
+    vacated: Vec<&'a Path>,
+    index_dirs: Vec<&'a PathBuf>,
+    attrs: Vec<PathBuf>,
 }
 
-fn attr_paths(outcome: &FsOutcome) -> Vec<PathBuf> {
-    outcome
-        .attrs_set
-        .iter()
-        .filter(|a| !a.is_itemfile)
-        .map(|a| canonical_location(&a.path).unwrap_or_else(|| a.path.clone()))
-        .collect()
+impl<'a> Touched<'a> {
+    fn planned(plan: &'a FsPlan) -> Self {
+        let moves = plan.moves.iter();
+        let attrs = plan.attrs.iter().filter(|a| !a.is_itemfile);
+        Self::new(
+            moves.map(|m| (&m.from, &m.index_dir, m.is_itemfile_restore)),
+            &plan.creates,
+            &plan.deletes,
+            &plan.houses,
+            attrs.map(|a| &a.from),
+        )
+    }
+
+    fn done(outcome: &'a FsOutcome) -> Self {
+        let moved = outcome.moved.iter();
+        let attrs = outcome.attrs_set.iter().filter(|a| !a.is_itemfile);
+        let mut touched = Self::new(
+            moved.map(|m| (&m.from, &m.index_dir, m.is_itemfile_restore)),
+            &outcome.created,
+            &outcome.deleted,
+            &outcome.housed,
+            attrs.map(|a| &a.path),
+        );
+        let overwritten = outcome.overwritten.iter().map(|o| &o.index_dir);
+        touched.index_dirs.extend(overwritten);
+        touched
+    }
+
+    fn new(
+        moves: impl Iterator<Item = (&'a PathBuf, &'a PathBuf, bool)>,
+        creates: &'a [FsCreate],
+        deletes: &'a [FsDelete],
+        houses: &'a [FsHouse],
+        attrs: impl Iterator<Item = &'a PathBuf>,
+    ) -> Self {
+        let mut vacated: Vec<&Path> = Vec::new();
+        let mut index_dirs: Vec<&PathBuf> = Vec::new();
+        for (from, index_dir, is_itemfile_restore) in moves {
+            index_dirs.push(index_dir);
+            if !is_itemfile_restore {
+                vacated.push(from);
+            }
+        }
+        let created = creates.iter().filter(|c| c.slot.is_none());
+        index_dirs.extend(created.map(|c| &c.index_dir));
+        let deleted = deletes.iter().filter(|d| !d.is_itemfile);
+        vacated.extend(deleted.map(|d| d.path.as_path()));
+        for h in houses {
+            vacated.push(&h.real_path);
+            vacated.extend(h.symlinks.iter().map(PathBuf::as_path));
+        }
+        let attrs = attrs
+            .map(|p| canonical_location(p).unwrap_or_else(|| p.clone()))
+            .collect();
+        Self {
+            vacated,
+            index_dirs,
+            attrs,
+        }
+    }
+
+    fn parents(&self) -> Vec<PathBuf> {
+        self.vacated
+            .iter()
+            .copied()
+            .chain(self.attrs.iter().map(PathBuf::as_path))
+            .filter_map(|p| p.parent().map(Path::to_path_buf))
+            .collect()
+    }
+
+    /// The directories to scan, and the paths that are gone without an indexed
+    /// parent. `indexed` holds the indexed ones among `parents`.
+    fn ranges(
+        self,
+        indexed: &HashSet<PathBuf>,
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let (parents, gone) = vacated_ranges(self.vacated, indexed);
+        let attrs = self.attrs.into_iter().map(|p| attr_root(p, indexed));
+        let mut dirs: Vec<PathBuf> = self
+            .index_dirs
+            .into_iter()
+            .cloned()
+            .chain(attrs)
+            .chain(parents)
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        (dirs, gone)
+    }
 }
 
 fn has_itemfile_activity(outcome: &FsOutcome) -> bool {
@@ -2753,31 +3371,33 @@ fn has_itemfile_activity(outcome: &FsOutcome) -> bool {
         || outcome.deleted.iter().any(|d| d.is_itemfile)
 }
 
-fn apply_deleted_itemfiles(
+fn remove_file_items(
     store: &Store,
     registry: &TagRegistry,
-    outcome: &FsOutcome,
+    ids: &[ItemId],
+    states: &HashMap<ItemId, FileState>,
+    record: impl FnOnce(
+        &duckdb::Connection,
+        &Store,
+        &[ItemId],
+        &RemovedStates,
+    ) -> Result<usize>,
 ) -> Result<()> {
-    if outcome.deleted_itemfiles.is_empty() {
+    if ids.is_empty() {
         return Ok(());
     }
-    let ids: Vec<ItemId> =
-        outcome.deleted_itemfiles.iter().map(|d| d.item).collect();
     let affected_types: rustc_hash::FxHashSet<String> =
         crate::edit::write::collect_types_for_items(
             &store.conn,
             store,
             registry,
-            &ids,
+            ids,
         )?
         .into_iter()
         .collect();
-    crate::indexing::merge::record_removed_files_unconditional(
-        &store.conn,
-        store,
-        &ids,
-    )?;
-    crate::edit::write::cascade_delete_file_tables(store, &ids)?;
+    let states = removed_states(store, states)?;
+    record(&store.conn, store, ids, &states)?;
+    crate::edit::write::cascade_delete_file_tables(store, ids)?;
     if !affected_types.is_empty() {
         crate::edit::write::sync_tags_partitions(
             store,
@@ -2788,32 +3408,20 @@ fn apply_deleted_itemfiles(
     Ok(())
 }
 
-fn reindex_ranges(
-    plan: &FsPlan,
+fn apply_deleted_itemfiles(
+    store: &Store,
+    registry: &TagRegistry,
     outcome: &FsOutcome,
-    indexed: &HashSet<PathBuf>,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let (parents, gone) = vacated_ranges(vacated(plan, outcome), indexed);
-    let attr_roots = attr_paths(outcome)
-        .into_iter()
-        .map(|p| attr_root(p, indexed));
-    let mut dirs: Vec<PathBuf> = outcome
-        .moved
-        .iter()
-        .map(|m| m.index_dir.clone())
-        .chain(
-            outcome
-                .created
-                .iter()
-                .filter(|c| c.slot.is_none())
-                .map(|c| c.index_dir.clone()),
-        )
-        .chain(attr_roots)
-        .chain(parents)
-        .collect();
-    dirs.sort();
-    dirs.dedup();
-    (dirs, gone)
+) -> Result<()> {
+    let ids: Vec<ItemId> =
+        outcome.deleted_itemfiles.iter().map(|d| d.item).collect();
+    remove_file_items(
+        store,
+        registry,
+        &ids,
+        &outcome.deleted_states,
+        merge::record_removed_files_unconditional,
+    )
 }
 
 fn user_type_actions(
@@ -2873,11 +3481,10 @@ fn itemfile_type_write_actions(
 fn reindex(
     store: &crate::db::Store,
     registry: &TagRegistry,
-    plan: &FsPlan,
     outcome: &FsOutcome,
-) -> Result<()> {
+) -> Result<OverwrittenItems> {
     if outcome.is_empty() {
-        return Ok(());
+        return Ok(OverwrittenItems::default());
     }
     // user_tags の itemfile_type 更新を再 index の直前に実行し、
     // triage_itemfiles が常に最新の user 由来の itemfile_type を参照できるようにする。
@@ -2887,17 +3494,25 @@ fn reindex(
     if !type_actions.is_empty() {
         crate::edit::write::write(store, registry, type_actions, None)?;
     }
-    rebind(store, outcome)?;
+    let overwritten = overwritten_items(store, outcome)?;
+    rebind(store, outcome, &overwritten.rebound)?;
+    remove_file_items(
+        store,
+        registry,
+        &overwritten.lost,
+        &overwritten.states,
+        merge::record_removed_files,
+    )?;
     apply_deleted_itemfiles(store, registry, outcome)?;
-    let parents: Vec<PathBuf> = top_level(vacated(plan, outcome))
-        .into_iter()
-        .map(Path::to_path_buf)
-        .chain(attr_paths(outcome))
-        .filter_map(|p| p.parent().map(Path::to_path_buf))
-        .collect();
-    let indexer = crate::indexing::indexer::Indexer::new(store, registry);
-    let indexed = indexer.indexed_paths(&parents)?;
-    let (dirs, gone) = reindex_ranges(plan, outcome, &indexed);
+    let touched = Touched::done(outcome);
+    let known = KnownChanges {
+        created: new_file_paths(outcome),
+        removed: removed_states(store, &outcome.deleted_states)?,
+    };
+    let indexer = crate::indexing::indexer::Indexer::new(store, registry)
+        .after_edit(known);
+    let indexed = indexer.indexed_paths(&touched.parents())?;
+    let (dirs, gone) = touched.ranges(&indexed);
     let sync_if = has_itemfile_activity(outcome);
     if !dirs.is_empty() || !gone.is_empty() {
         indexer
@@ -2917,18 +3532,17 @@ fn reindex(
             &store.db_dir,
         )?;
     }
-    Ok(())
+    Ok(overwritten)
 }
 
 fn abort(
     store: &crate::db::Store,
     registry: &TagRegistry,
-    plan: &FsPlan,
     outcome: FsOutcome,
     failed: &Path,
     cause: anyhow::Error,
 ) -> Result<FsOutcome> {
-    reindex(store, registry, plan, &outcome)?;
+    reindex(store, registry, &outcome)?;
     let done: Vec<String> = outcome
         .moved
         .iter()
@@ -2957,6 +3571,12 @@ fn abort(
                 .iter()
                 .map(|d| format!("{:?} (deleted)", d.path)),
         )
+        .chain(
+            outcome
+                .overwritten
+                .iter()
+                .map(|o| format!("{:?} (overwritten)", o.path)),
+        )
         .collect();
     bail!(
         "failed on {failed:?}: {cause}\ncompleted before the failure:\n{}",
@@ -2968,29 +3588,52 @@ fn create_one(c: &FsCreate) -> Result<()> {
     if let (Some(_), Some(slot_dir)) = (c.slot, c.to.parent()) {
         std::fs::create_dir_all(slot_dir)?;
     }
-    match &c.source {
-        CreateSource::Data(write) => write.create(&c.to),
-        CreateSource::Copy(from) => copy_tree(from, &c.to, CopiedMtime::Now),
-    }
+    place(&c.to, c.overwrites, true, |at| match &c.source {
+        CreateSource::Data(write) => write.create(at),
+        CreateSource::Copy(from) => copy_tree(from, at, CopiedMtime::Now),
+    })
 }
 
-fn recode_and_delete(m: &FsMove) -> Result<()> {
-    let mtime = std::fs::metadata(&m.from)?;
-    let mtime = filetime::FileTime::from_last_modification_time(&mtime);
-    DataWrite::copy_of(&m.from, m.recode).create(&m.to)?;
-    filetime::set_file_mtime(&m.to, mtime)?;
-    std::fs::remove_file(&m.from).map_err(Into::into)
+fn write_moved(m: &FsMove, at: &Path) -> Result<()> {
+    write_verified(&m.from, at, m.recode, || {
+        if m.recode == Recode::Keep {
+            return copy_tree(&m.from, at, CopiedMtime::Keep);
+        }
+        let mtime = std::fs::metadata(&m.from)?;
+        let mtime = filetime::FileTime::from_last_modification_time(&mtime);
+        DataWrite::copy_of(&m.from, m.recode).create(at)?;
+        crate::util::set_mtime(at, mtime).map_err(Into::into)
+    })
 }
 
-fn move_path(m: &FsMove) -> Result<()> {
-    if m.recode != Recode::Keep {
-        return recode_and_delete(m);
-    }
-    if m.crossed {
-        copy_and_delete(&m.from, &m.to)
+fn move_path(m: &FsMove, overwritten: &mut Vec<Overwritten>) -> Result<()> {
+    let source = actual_identity(&m.from);
+    let old_file = file_state(&m.to);
+    if m.makes_new_file() {
+        place(&m.to, m.overwrites, false, |at| write_moved(m, at))?;
+        if m.overwrites && actual_identity(&m.from) != source {
+            bail!("{:?} and {:?} are the same file", m.from, m.to);
+        }
     } else {
-        std::fs::rename(&m.from, &m.to).map_err(Into::into)
+        if m.overwrites {
+            crate::util::rename_over(&m.from, &m.to)?;
+        } else {
+            ensure_vacant(&m.to)?;
+            std::fs::rename(&m.from, &m.to)?;
+        }
     }
+    if m.overwrites {
+        overwritten.push(Overwritten {
+            path: m.to.clone(),
+            index_dir: m.index_dir.clone(),
+            old_file,
+            is_decal: false,
+        });
+    }
+    if m.makes_new_file() {
+        delete_source(&m.from)?;
+    }
+    Ok(())
 }
 
 fn house_one(
@@ -3037,7 +3680,8 @@ fn perform(
     outcome: &mut FsOutcome,
 ) -> std::result::Result<(), (PathBuf, anyhow::Error)> {
     for m in &plan.moves {
-        move_path(m).map_err(|e| (m.from.clone(), e))?;
+        move_path(m, &mut outcome.overwritten)
+            .map_err(|e| (m.from.clone(), e))?;
         if m.is_itemfile_restore {
             crate::itemfile::remove_empty_itemfile_slot(&m.from);
         }
@@ -3054,9 +3698,18 @@ fn perform(
         });
     }
     for c in &plan.creates {
+        let old_file = file_state(&c.to);
         if let Err(e) = create_one(c) {
             crate::itemfile::remove_empty_itemfile_slot(&c.to);
             return Err((c.to.clone(), e));
+        }
+        if c.overwrites {
+            outcome.overwritten.push(Overwritten {
+                path: c.to.clone(),
+                index_dir: c.index_dir.clone(),
+                old_file,
+                is_decal: c.is_decal,
+            });
         }
         outcome.created.push(c.clone());
     }
@@ -3087,6 +3740,7 @@ fn perform(
         house_one(h, outcome)?;
     }
     for d in &plan.deletes {
+        outcome.see_before_delete(d.item, &d.path);
         delete_path(&d.path).map_err(|e| (d.path.clone(), e))?;
         if d.is_itemfile {
             crate::itemfile::remove_empty_itemfile_slot(&d.path);
@@ -3094,6 +3748,7 @@ fn perform(
         outcome.deleted.push(d.clone());
     }
     for d in &plan.delete_itemfiles {
+        outcome.see_before_delete(d.item, &d.path);
         std::fs::remove_file(&d.path)
             .map_err(|e| (d.path.clone(), e.into()))?;
         crate::itemfile::remove_empty_itemfile_slot(&d.path);
@@ -3102,21 +3757,37 @@ fn perform(
     Ok(())
 }
 
-fn created_ids(
-    store: &Store,
-    created: &[FsCreate],
-) -> Result<HashMap<ItemId, ItemId>> {
-    let keys: Vec<(ItemId, String)> = created
+fn created_paths(created: &[FsCreate]) -> Vec<(ItemId, String)> {
+    created
         .iter()
         .filter(|c| c.slot.is_none())
         .flat_map(FsCreate::entries)
         .filter_map(|(item, path)| {
-            Some((
-                item,
-                canonical_location(&path)?.to_slash_lossy().to_string(),
-            ))
+            Some((item, slash_key(&canonical_location(&path)?)))
         })
+        .collect()
+}
+
+/// The created files that did not overwrite the file of a kept item.
+fn new_file_paths(outcome: &FsOutcome) -> Vec<String> {
+    let kept: HashSet<String> = outcome
+        .overwritten
+        .iter()
+        .filter(|o| o.is_decal)
+        .map(|o| slash_key(&location_key(&o.path)))
         .collect();
+    created_paths(&outcome.created)
+        .into_iter()
+        .map(|(_, path)| path)
+        .filter(|path| !kept.contains(path))
+        .collect()
+}
+
+fn created_ids(
+    store: &Store,
+    created: &[FsCreate],
+) -> Result<HashMap<ItemId, ItemId>> {
+    let keys = created_paths(created);
     let paths: Vec<String> = keys.iter().map(|(_, p)| p.clone()).collect();
     let by_path = query_locations_by_paths(store, &paths)?;
     let indexed = keys.iter().filter_map(|(item, p)| {
@@ -3167,10 +3838,12 @@ pub fn apply(
     }
     let mut outcome = FsOutcome::default();
     if let Err((failed, cause)) = perform(&plan, &mut outcome) {
-        return abort(store, registry, &plan, outcome, &failed, cause);
+        return abort(store, registry, outcome, &failed, cause);
     }
-    reindex(store, registry, &plan, &outcome)?;
+    let OverwrittenItems { kept, .. } = reindex(store, registry, &outcome)?;
     outcome.new_ids = created_ids(store, &outcome.created)?;
+    let new_ids: HashSet<ItemId> = outcome.new_ids.values().copied().collect();
+    outcome.inherited_items = &kept & &new_ids;
     Ok(outcome)
 }
 
@@ -3333,7 +4006,9 @@ mod tests {
         let base = dir.path().canonicalize().unwrap().join("files");
         std::fs::create_dir_all(&base).unwrap();
         for n in names {
-            std::fs::write(base.join(n), n).unwrap();
+            let path = base.join(n);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, n).unwrap();
         }
         let store = open_test_store(&dir.path().join("home/db"), &reg);
         crate::indexing::indexer::Indexer::new(&store, &reg)
@@ -3353,6 +4028,8 @@ mod tests {
             carried: vec![],
             user_type: UserType::Unchanged,
             index_dir,
+            overwrites: false,
+            is_decal: false,
         }
     }
 
@@ -3392,6 +4069,497 @@ mod tests {
         );
         assert!(outcome.new_ids[&x].is_file() && outcome.new_ids[&y].is_file());
         assert_ne!(outcome.new_ids[&x], outcome.new_ids[&y]);
+    }
+
+    fn id_at(store: &Store, path: &Path) -> Option<i64> {
+        let key = path.to_slash_lossy().to_string();
+        let found = query_locations_by_paths(store, &[key.clone()]).unwrap();
+        found.get(&key).copied()
+    }
+
+    fn tagged_id_at(store: &Store, reg: &TagRegistry, path: &Path) -> i64 {
+        let id = id_at(store, path).unwrap();
+        let add = crate::edit::write::WriteAction::Add {
+            item: ItemId::Stored(id),
+            kind: ItemKind::File,
+            tags: vec![crate::edit::write::TagOp::Append(TypedTag::new(
+                "project", "A",
+            ))],
+        };
+        crate::edit::write::write(store, reg, vec![add], None).unwrap();
+        id
+    }
+
+    fn removed_ids(store: &Store) -> Vec<i64> {
+        let path = store.path_for_target(TargetTable::RemovedFiles);
+        let sql = Query::select()
+            .column(Col::ItemId)
+            .from_subquery(
+                parquet_query(&path.to_string_lossy()),
+                Tbl::RemovedFiles,
+            )
+            .to_string(PostgresQueryBuilder);
+        let mut stmt = store.conn.prepare(&sql).unwrap();
+        let ids = stmt.query_map([], |r| r.get(0)).unwrap();
+        ids.collect::<duckdb::Result<_>>().unwrap()
+    }
+
+    fn read(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Rename,
+        Cross,
+        Recode,
+        Note,
+        New,
+        DecalNew,
+        DecalCopy,
+    }
+
+    impl Way {
+        const ALL: [Self; 7] = [
+            Self::Rename,
+            Self::Cross,
+            Self::Recode,
+            Self::Note,
+            Self::New,
+            Self::DecalNew,
+            Self::DecalCopy,
+        ];
+
+        fn is_move(self) -> bool {
+            matches!(self, Self::Rename | Self::Cross | Self::Recode)
+        }
+
+        fn is_decal(self) -> bool {
+            matches!(self, Self::DecalNew | Self::DecalCopy)
+        }
+
+        fn plan(self, store: &Store, from: &Path, to: &Path) -> FsPlan {
+            let index_dir = to.parent().unwrap().to_path_buf();
+            if self.is_move() {
+                return FsPlan {
+                    moves: vec![FsMove {
+                        item: ItemId::Stored(id_at(store, from).unwrap()),
+                        from: from.to_path_buf(),
+                        to: to.to_path_buf(),
+                        crossed: self == Self::Cross,
+                        recode: match self {
+                            Self::Recode => Recode::Compress,
+                            _ => Recode::Keep,
+                        },
+                        index_dir,
+                        ..a_move()
+                    }],
+                    ..FsPlan::default()
+                };
+            }
+            let item = match self {
+                Self::Note => ItemId::Stored(0),
+                _ => ItemId::new_volatile(),
+            };
+            let source = match self {
+                Self::DecalCopy => CreateSource::Copy(from.to_path_buf()),
+                _ => CreateSource::empty(),
+            };
+            FsPlan {
+                creates: vec![FsCreate {
+                    is_decal: self.is_decal(),
+                    ..create(item, source, to.to_path_buf())
+                }],
+                ..FsPlan::default()
+            }
+        }
+
+        fn overwriting(self, store: &Store, from: &Path, to: &Path) -> FsPlan {
+            let mut plan = self.plan(store, from, to);
+            plan.moves.iter_mut().for_each(|m| m.overwrites = true);
+            plan.creates.iter_mut().for_each(|c| c.overwrites = true);
+            plan
+        }
+    }
+
+    #[test]
+    fn overwriting_replaces_the_file_and_only_a_decal_keeps_its_item() {
+        for way in Way::ALL {
+            let (store, reg, _dir, base) =
+                indexed_store(&["1.txt", "2.txt", "tagged.txt", "bare.txt"]);
+            let p = |name: &str| base.join(name);
+            let from = id_at(&store, &p("1.txt")).unwrap();
+            let tagged = tagged_id_at(&store, &reg, &p("tagged.txt"));
+            let bare = id_at(&store, &p("bare.txt")).unwrap();
+            let old = actual_identity(&p("tagged.txt"));
+            let mut read_only =
+                std::fs::metadata(p("bare.txt")).unwrap().permissions();
+            read_only.set_readonly(true);
+            std::fs::set_permissions(p("bare.txt"), read_only).unwrap();
+
+            let first = way.overwriting(&store, &p("1.txt"), &p("tagged.txt"));
+            let mut second =
+                way.overwriting(&store, &p("2.txt"), &p("bare.txt"));
+            second.creates.iter_mut().for_each(|c| {
+                c.item = ItemId::new_volatile();
+            });
+            let outcome = apply(&store, &reg, first.merge(second)).unwrap();
+
+            let body = std::fs::read(p("tagged.txt")).unwrap();
+            match way {
+                Way::Rename | Way::Cross | Way::DecalCopy => {
+                    assert_eq!(body, b"1.txt", "{way:?}")
+                }
+                Way::Recode => {
+                    assert!(body.starts_with(&[0x1f, 0x8b]), "{way:?}")
+                }
+                Way::Note | Way::New | Way::DecalNew => {
+                    assert!(body.is_empty(), "{way:?}")
+                }
+            }
+            assert_ne!(actual_identity(&p("tagged.txt")), old, "{way:?}");
+            assert_eq!(p("1.txt").exists(), !way.is_move(), "{way:?}");
+            assert_eq!(std::fs::read_dir(&base).unwrap().count(), {
+                if way.is_move() {
+                    2
+                } else {
+                    4
+                }
+            });
+            assert_eq!(
+                outcome
+                    .overwritten
+                    .iter()
+                    .map(|o| &o.path)
+                    .collect::<Vec<_>>(),
+                [&p("tagged.txt"), &p("bare.txt")],
+                "{way:?}"
+            );
+
+            let now = id_at(&store, &p("tagged.txt")).unwrap();
+            assert_eq!(now == tagged, way.is_decal(), "{way:?}");
+            assert_eq!(now == from, way.is_move(), "{way:?}");
+            let (removed, inherited) = match way.is_decal() {
+                true => (vec![], vec![tagged, bare]),
+                false => (vec![tagged], vec![]),
+            };
+            assert_eq!(removed_ids(&store), removed, "{way:?}");
+            let inherited: HashSet<ItemId> =
+                inherited.into_iter().map(ItemId::Stored).collect();
+            assert_eq!(outcome.inherited_items, inherited, "{way:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_another_file_can_be_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |name: &str| dir.path().join(name);
+        std::fs::create_dir(p("dir")).unwrap();
+        std::fs::write(p("a"), "a").unwrap();
+        std::fs::write(p("b"), "b").unwrap();
+        std::fs::hard_link(p("a"), p("hard")).unwrap();
+        std::os::unix::fs::symlink(p("a"), p("soft")).unwrap();
+        std::os::unix::fs::symlink(p("dir"), p("soft_dir")).unwrap();
+        std::os::unix::fs::symlink(p("gone"), p("dangling")).unwrap();
+        let _socket =
+            std::os::unix::net::UnixListener::bind(p("socket")).unwrap();
+        for (from, to, expected) in [
+            (Some("a"), "b", true),
+            (None, "b", true),
+            (Some("a"), "dangling", true),
+            (Some("a"), "dir", false),
+            (Some("a"), "soft_dir", false),
+            (Some("dir"), "b", false),
+            (Some("a"), "socket", false),
+            (Some("a"), "hard", false),
+            (Some("soft"), "a", false),
+        ] {
+            let from = from.map(p);
+            let can = can_overwrite(from.as_deref(), &p(to));
+            assert_eq!(can, expected, "{from:?} {to}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_appeared_at_the_target_is_not_replaced() {
+        let (store, reg, _dir, base) = indexed_store(&["from.txt", "to.txt"]);
+        let (from, to) = (base.join("from.txt"), base.join("to.txt"));
+        for way in Way::ALL {
+            assert!(apply(&store, &reg, way.plan(&store, &from, &to)).is_err());
+            assert_eq!(read(from.clone()), "from.txt", "{way:?}");
+            assert_eq!(read(to.clone()), "to.txt", "{way:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_created_file_keeps_the_permissions_of_the_file_it_overwrites() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (store, reg, _dir, base) = indexed_store(&["from.txt", "to.txt"]);
+        let (from, to) = (base.join("from.txt"), base.join("to.txt"));
+        for (way, mode) in [
+            (Way::DecalCopy, 0o600),
+            (Way::New, 0o200),
+            (Way::DecalNew, 0o4700),
+        ] {
+            let old = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&to, old).unwrap();
+            apply(&store, &reg, way.overwriting(&store, &from, &to)).unwrap();
+            let now = std::fs::metadata(&to).unwrap().permissions().mode();
+            assert_eq!(now & 0o7777, mode & 0o777, "{way:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_overwrite_loses_no_file() {
+        let (store, reg, dir, base) = indexed_store(&["from.gz", "to.txt"]);
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&base, &alias).unwrap();
+        let (from, to) = (base.join("from.gz"), base.join("to.txt"));
+
+        let mut broken = Way::Recode.overwriting(&store, &from, &to);
+        broken.moves[0].recode = Recode::Expand;
+        let mut itself = Way::Cross.overwriting(&store, &to, &to);
+        itself.moves[0].from = alias.join("to.txt");
+        for plan in [broken, itself] {
+            assert!(apply(&store, &reg, plan).is_err());
+            assert_eq!(read(from.clone()), "from.gz");
+            assert_eq!(read(to.clone()), "to.txt");
+            assert_eq!(std::fs::read_dir(&base).unwrap().count(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_decal_follows_the_files_changed_since_the_last_index() {
+        let rename = |base: &Path, from: &str, to: &str| {
+            std::fs::rename(base.join(from), base.join(to)).unwrap()
+        };
+        let save = |base: &Path, name: &str| {
+            let written = base.with_file_name("written");
+            std::fs::write(&written, "saved").unwrap();
+            std::fs::rename(written, base.join(name)).unwrap();
+        };
+        type Change<'a> = &'a dyn Fn(&Path);
+        let cases: [(bool, Change, &str, &str); 6] = [
+            (
+                false,
+                &|b| {
+                    rename(b, "to.txt", "old.txt");
+                    save(b, "to.txt");
+                },
+                "to.txt",
+                "old.txt",
+            ),
+            (false, &|b| save(b, "to.txt"), "to.txt", "to.txt"),
+            (
+                false,
+                &|b| rename(b, "to.txt", "new.txt"),
+                "new.txt",
+                "new.txt",
+            ),
+            (
+                false,
+                &|b| {
+                    rename(b, "to.txt", "swap");
+                    rename(b, "other.txt", "to.txt");
+                    rename(b, "swap", "other.txt");
+                },
+                "other.txt",
+                "other.txt",
+            ),
+            (true, &|b| save(b, "link.txt"), "to.txt", "to.txt"),
+            (true, &|b| save(b, "to.txt"), "to.txt", "link.txt"),
+        ];
+        for (i, (is_linked, change, target, holder)) in
+            cases.into_iter().enumerate()
+        {
+            let (store, reg, _dir, base) =
+                indexed_store(&["from.txt", "to.txt", "other.txt"]);
+            if is_linked {
+                std::fs::hard_link(base.join("to.txt"), base.join("link.txt"))
+                    .unwrap();
+                crate::indexing::indexer::Indexer::new(&store, &reg)
+                    .run(&[&base], None, false)
+                    .unwrap();
+            }
+            let id = tagged_id_at(&store, &reg, &base.join("to.txt"));
+            change(&base);
+            let (from, to) = (base.join("from.txt"), base.join(target));
+            let plan = Way::DecalCopy.overwriting(&store, &from, &to);
+            let outcome = apply(&store, &reg, plan).unwrap();
+            assert_eq!(read(to), "from.txt", "{i}");
+            assert_eq!(id_at(&store, &base.join(holder)), Some(id), "{i}");
+            assert!(removed_ids(&store).is_empty(), "{i}");
+            assert_eq!(
+                outcome.inherited_items.contains(&ItemId::Stored(id)),
+                holder == target,
+                "{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_decal_at_a_vacated_path_makes_a_new_item() {
+        let (store, reg, _dir, base) = indexed_store(&["from.txt", "to.txt"]);
+        let (from, to) = (base.join("from.txt"), base.join("to.txt"));
+        let id = tagged_id_at(&store, &reg, &to);
+        std::fs::remove_file(&to).unwrap();
+        let plan = Way::DecalCopy.plan(&store, &from, &to);
+        let outcome = apply(&store, &reg, plan).unwrap();
+        assert!(id_at(&store, &to).is_some_and(|new| new != id));
+        assert_eq!(removed_ids(&store), [id]);
+        assert!(outcome.inherited_items.is_empty());
+    }
+
+    #[test]
+    fn the_items_below_a_directory_follow_it_to_another_device() {
+        let (store, reg, _dir, base) =
+            indexed_store(&["d/sub/x.txt", "d/shared.txt"]);
+        let shared = base.join("shared.txt");
+        std::fs::hard_link(base.join("d/shared.txt"), &shared).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            base.join("d/sub/x.txt"),
+            base.join("d/sub/z_link"),
+        )
+        .unwrap();
+        crate::indexing::indexer::Indexer::new(&store, &reg)
+            .run(&[&base], None, false)
+            .unwrap();
+        let below = tagged_id_at(&store, &reg, &base.join("d/sub/x.txt"));
+        let kept = tagged_id_at(&store, &reg, &shared);
+        let plan = Way::Cross.plan(&store, &base.join("d"), &base.join("to"));
+        apply(&store, &reg, plan).unwrap();
+        assert_eq!(id_at(&store, &base.join("to/sub/x.txt")), Some(below));
+        assert_eq!(id_at(&store, &shared), Some(kept));
+        assert!(removed_ids(&store).is_empty());
+    }
+
+    #[test]
+    fn a_copy_that_differs_is_removed_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("a.txt"), "text").unwrap();
+        DataWrite::copy_of(&at("a.txt"), Recode::Compress)
+            .create(&at("a.gz"))
+            .unwrap();
+        std::fs::create_dir_all(at("d/sub")).unwrap();
+        std::fs::write(at("d/sub/x.txt"), "x").unwrap();
+        #[cfg(unix)]
+        for (target, link) in [("sub/x.txt", "d/link"), ("d", "dir_link")] {
+            std::os::unix::fs::symlink(target, at(link)).unwrap();
+        }
+
+        let to = at("to");
+        let write = |from: &str, recode: Recode| match recode {
+            Recode::Keep => copy_tree(&at(from), &to, CopiedMtime::Keep),
+            _ => DataWrite::copy_of(&at(from), recode).create(&to),
+        };
+        fn spoil(file: PathBuf) -> std::io::Result<()> {
+            std::fs::write(file, "txet")
+        }
+        type Damage = fn(&Path) -> std::io::Result<()>;
+        let spoil_file: Damage = |to| spoil(to.to_path_buf());
+        let spoil_below: Damage = |to| spoil(to.join("sub/x.txt"));
+        let mut cases: Vec<(&str, Recode, Damage)> = vec![
+            ("a.txt", Recode::Keep, spoil_file),
+            ("a.txt", Recode::Compress, spoil_file),
+            ("a.gz", Recode::Expand, spoil_file),
+            ("d", Recode::Keep, spoil_below),
+            ("d", Recode::Keep, |to| {
+                std::fs::remove_file(to.join("sub/x.txt"))
+            }),
+        ];
+        #[cfg(unix)]
+        cases.extend::<[(&str, Recode, Damage); 2]>([
+            ("d", Recode::Keep, |to| {
+                std::fs::remove_file(to.join("link"))?;
+                std::os::unix::fs::symlink("elsewhere", to.join("link"))
+            }),
+            ("dir_link", Recode::Keep, spoil_below),
+        ]);
+        for (i, (from, recode, damage)) in cases.into_iter().enumerate() {
+            write_verified(&at(from), &to, recode, || write(from, recode))
+                .unwrap_or_else(|e| panic!("{i}: {e}"));
+            delete_source(&to).unwrap();
+            for fails_itself in [false, true] {
+                let copied = write_verified(&at(from), &to, recode, || {
+                    write(from, recode)?;
+                    damage(&to)?;
+                    match fails_itself {
+                        true => bail!("no space left"),
+                        false => Ok(()),
+                    }
+                });
+                assert!(copied.is_err(), "{i} {fails_itself}");
+                assert!(to.symlink_metadata().is_err(), "{i} {fails_itself}");
+                assert!(at(from).exists(), "{i}");
+            }
+        }
+
+        std::fs::write(&to, "of another program").unwrap();
+        let recode = Recode::Compress;
+        write_verified(&at("a.txt"), &to, recode, || write("a.txt", recode))
+            .unwrap_err();
+        assert_eq!(read(to), "of another program");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_path_with_the_old_file_keeps_an_item_alive() {
+        for survives in [true, false] {
+            let (store, reg, dir, base) =
+                indexed_store(&["from.txt", "to.txt"]);
+            let to = base.join("to.txt");
+            let elsewhere = dir.path().canonicalize().unwrap().join("other");
+            std::fs::create_dir(&elsewhere).unwrap();
+            let link = elsewhere.join("link.txt");
+            match survives {
+                true => std::fs::hard_link(&to, &link).unwrap(),
+                false => std::os::unix::fs::symlink(&to, &link).unwrap(),
+            }
+            crate::indexing::indexer::Indexer::new(&store, &reg)
+                .run(&[&elsewhere], None, false)
+                .unwrap();
+            let id = tagged_id_at(&store, &reg, &to);
+            assert_eq!(id_at(&store, &link), Some(id));
+
+            let from = base.join("from.txt");
+            let plan = Way::Rename.overwriting(&store, &from, &to);
+            apply(&store, &reg, plan).unwrap();
+            assert_eq!(removed_ids(&store).is_empty(), survives);
+            assert_eq!(id_at(&store, &link) == Some(id), survives);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_overwrite_is_reflected_even_if_the_source_cannot_be_deleted() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (store, reg, _dir, base) =
+            indexed_store(&["locked/from.txt", "to.txt"]);
+        let (from, to) = (base.join("locked/from.txt"), base.join("to.txt"));
+        let source = id_at(&store, &from).unwrap();
+        let id = tagged_id_at(&store, &reg, &to);
+        let allow = |mode: u32| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(base.join("locked"), mode).unwrap()
+        };
+        let plan = Way::Cross.overwriting(&store, &from, &to);
+        allow(0o555);
+        let failed = apply(&store, &reg, plan).err().unwrap().to_string();
+        allow(0o755);
+        assert!(failed.contains("(overwritten)"), "{failed}");
+        assert_eq!((read(from.clone()), read(to.clone())), {
+            let body = String::from("locked/from.txt");
+            (body.clone(), body)
+        });
+        assert_eq!(removed_ids(&store), [id]);
+        assert_eq!(id_at(&store, &from), Some(source));
+        assert!(id_at(&store, &to).is_some_and(|now| now != source));
     }
 
     #[test]
@@ -3895,6 +5063,7 @@ mod tests {
                 needs_rebind: false,
                 replaced_notice: false,
                 rebind_target: None,
+                overwrites: false,
             }],
             mkdirs: vec![dir.path().join("sub")],
             ..FsPlan::default()
@@ -4081,6 +5250,7 @@ mod tests {
             needs_rebind: false,
             replaced_notice: false,
             rebind_target: None,
+            overwrites: false,
         }
     }
 
@@ -4109,12 +5279,8 @@ mod tests {
             moved: vec![moved(&m)],
             ..FsOutcome::default()
         };
-        let plan = FsPlan {
-            moves: vec![m],
-            ..FsPlan::default()
-        };
         let (dirs, gone) =
-            reindex_ranges(&plan, &outcome, &indexed(&["/r", "/s"]));
+            Touched::done(&outcome).ranges(&indexed(&["/r", "/s"]));
         assert_eq!(dirs, ["/r", "/s"].map(PathBuf::from).to_vec());
         assert!(gone.is_empty());
     }
@@ -4126,11 +5292,7 @@ mod tests {
             moved: vec![moved(&m)],
             ..FsOutcome::default()
         };
-        let plan = FsPlan {
-            moves: vec![m],
-            ..FsPlan::default()
-        };
-        let (dirs, gone) = reindex_ranges(&plan, &outcome, &indexed(&["/s"]));
+        let (dirs, gone) = Touched::done(&outcome).ranges(&indexed(&["/s"]));
         assert_eq!(dirs, vec![PathBuf::from("/s")]);
         assert_eq!(gone, vec![PathBuf::from("/r")]);
     }
@@ -4149,8 +5311,7 @@ mod tests {
             }],
             ..FsOutcome::default()
         };
-        let (dirs, gone) =
-            reindex_ranges(&FsPlan::default(), &outcome, &HashSet::new());
+        let (dirs, gone) = Touched::done(&outcome).ranges(&HashSet::new());
         assert_eq!(dirs, vec![path]);
         assert!(gone.is_empty());
     }
@@ -4172,10 +5333,54 @@ mod tests {
             ],
             ..FsOutcome::default()
         };
-        let (dirs, gone) =
-            reindex_ranges(&FsPlan::default(), &outcome, &indexed(&["/r"]));
+        let (dirs, gone) = Touched::done(&outcome).ranges(&indexed(&["/r"]));
         assert_eq!(dirs, vec![PathBuf::from("/r")]);
         assert_eq!(gone, vec![PathBuf::from("/top")]);
+    }
+
+    #[test]
+    fn a_plan_and_its_outcome_touch_the_same_places() {
+        let house = FsHouse {
+            item: ItemId::Stored(2),
+            real_path: PathBuf::from("/h/a.txt"),
+            symlinks: vec![PathBuf::from("/links/a.txt")],
+            itemfile_path: PathBuf::from("/if/2/a.txt"),
+            crossed: false,
+            candidate_names: vec![],
+            resolved_name: None,
+        };
+        let restored = FsMove {
+            is_itemfile_restore: true,
+            ..planned_move("/if/3/b.txt", "/t/b.txt", "/t")
+        };
+        let moves = vec![planned_move("/r/a.txt", "/s/a.txt", "/s"), restored];
+        let deletes = vec![FsDelete {
+            item: ItemId::Stored(4),
+            path: PathBuf::from("/top"),
+            is_itemfile: false,
+        }];
+        let outcome = FsOutcome {
+            moved: moves.iter().map(moved).collect(),
+            housed: vec![house.clone()],
+            deleted: deletes.clone(),
+            ..FsOutcome::default()
+        };
+        let plan = FsPlan {
+            moves,
+            houses: vec![house],
+            deletes,
+            ..FsPlan::default()
+        };
+
+        let indexed = indexed(&["/r", "/h", "/links"]);
+        let expected = (
+            ["/h", "/links", "/r", "/s", "/t"]
+                .map(PathBuf::from)
+                .to_vec(),
+            vec![PathBuf::from("/top")],
+        );
+        assert_eq!(Touched::planned(&plan).ranges(&indexed), expected);
+        assert_eq!(Touched::done(&outcome).ranges(&indexed), expected);
     }
 
     fn a_move() -> FsMove {
@@ -4595,6 +5800,8 @@ mod tests {
             carried: vec![],
             user_type,
             index_dir: PathBuf::from("/if/s"),
+            overwrites: false,
+            is_decal: false,
         };
         let mk_attr = |id: i64, user_type: UserType| AttrSet {
             item: ItemId::Stored(id),

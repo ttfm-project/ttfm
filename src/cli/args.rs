@@ -55,7 +55,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub confirm: Option<ConfirmMode>,
 
-    /// 移動先の重複・衝突時のポリシー (abort, skip, serial, first)
+    /// 移動先の重複・衝突時のポリシー (abort, skip, serial, overwrite, first)
     #[arg(long, global = true)]
     pub on_conflict: Option<ConflictPolicy>,
 

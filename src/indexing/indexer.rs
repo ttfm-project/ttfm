@@ -33,7 +33,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::diff;
-use super::merge;
+use super::merge::{self, RemovedStates};
 // use super::merge::MergeQueryParts;
 use super::scan;
 use super::triage;
@@ -102,6 +102,15 @@ pub enum IndexProgress {
 pub struct Indexer<'a> {
     pub(crate) store: &'a Store,
     pub(crate) registry: &'a TagRegistry,
+    known: KnownChanges,
+}
+
+/// What an edit did itself, which a scan alone cannot tell.
+#[derive(Default)]
+pub(crate) struct KnownChanges {
+    /// Files that were created rather than saved again.
+    pub(crate) created: Vec<String>,
+    pub(crate) removed: RemovedStates,
 }
 
 fn normalize_roots<P: AsRef<Path>>(
@@ -129,7 +138,16 @@ pub(crate) fn top_level<P: AsRef<Path>>(mut paths: Vec<P>) -> Vec<P> {
 
 impl<'a> Indexer<'a> {
     pub fn new(store: &'a Store, registry: &'a TagRegistry) -> Self {
-        Self { store, registry }
+        Self {
+            store,
+            registry,
+            known: KnownChanges::default(),
+        }
+    }
+
+    pub(crate) fn after_edit(mut self, known: KnownChanges) -> Self {
+        self.known = known;
+        self
     }
 
     /// インデックス作成の全体ワークフローを実行します。
@@ -275,6 +293,7 @@ impl<'a> Indexer<'a> {
             &roots,
             &itemfile_scan.found_ids,
             &itemfile_scan.accessible_dirs,
+            &self.known.created,
         )?;
 
         // 3. Triage Phase
@@ -353,6 +372,7 @@ impl<'a> Indexer<'a> {
             results,
             dir_changed_results,
             diff.deleted_ids,
+            &self.known.removed,
             &self.store.temp_scan_path(),
             &self.store.temp_live_path(),
             &roots,

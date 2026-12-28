@@ -140,23 +140,24 @@ impl DataBody {
 
     pub fn same_as(&self, file: &Path) -> Result<bool> {
         let other = Self::File(file.to_path_buf());
-        if self.size()? != other.size()? {
+        Ok(self.size()? == other.size()?
+            && same_bytes(self.open()?, other.open()?)?)
+    }
+}
+
+fn same_bytes(left: impl Read, right: impl Read) -> std::io::Result<bool> {
+    let (mut a, mut b) = (BufReader::new(left), BufReader::new(right));
+    loop {
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let n = left.len().min(right.len());
+        if left[..n] != right[..n] {
             return Ok(false);
         }
-        let mut pair = [self.open()?, other.open()?].map(BufReader::new);
-        loop {
-            let [a, b] = &mut pair;
-            let (left, right) = (a.fill_buf()?, b.fill_buf()?);
-            let n = left.len().min(right.len());
-            if left[..n] != right[..n] {
-                return Ok(false);
-            }
-            if n == 0 {
-                return Ok(left.len() == right.len());
-            }
-            a.consume(n);
-            b.consume(n);
+        if n == 0 {
+            return Ok(left.len() == right.len());
         }
+        a.consume(n);
+        b.consume(n);
     }
 }
 
@@ -312,6 +313,26 @@ impl DataWrite {
         self.write_to(&mut std::io::sink())
     }
 
+    /// Whether `file` holds what this write puts there.
+    pub fn is_written_to(&self, file: &Path) -> Result<bool> {
+        let written = DataBody::File(file.to_path_buf());
+        let same = match self.recode {
+            Recode::Keep => return self.body.same_as(file),
+            Recode::Compress => same_bytes(
+                self.body.open()?,
+                MultiGzDecoder::new(written.open()?),
+            ),
+            Recode::Expand => same_bytes(
+                MultiGzDecoder::new(self.body.open()?),
+                written.open()?,
+            ),
+        };
+        match same {
+            Err(e) if is_broken_gzip(&e) => Ok(false),
+            same => Ok(same?),
+        }
+    }
+
     /// Creates `to`, which must not exist, and leaves nothing on failure.
     pub fn create(&self, to: &Path) -> Result<()> {
         self.build(to, false)
@@ -331,7 +352,7 @@ impl DataWrite {
         self.build(&tmp, true)?;
         let swap = || {
             fs::rename(slot_file, to)?;
-            fs::rename(&tmp, to).inspect_err(|_| {
+            crate::util::rename_over(&tmp, to).inspect_err(|_| {
                 let _ = fs::rename(to, slot_file);
             })
         };

@@ -200,10 +200,18 @@ fn an_edit_error_shows_its_cause_and_keeps_the_results_until_writing_starts() {
     assert_eq!(err.matches("Error: ").count(), 4, "{err}");
     assert!(!err.contains("unavailable before searching"), "{err}");
 
-    let err = run(&format!("t \"new:::{}\" project:A", ignored.display()));
-    assert!(ignored.exists(), "{err}");
-    assert_eq!(err.matches("Error: created").count(), 1, "{err}");
-    assert!(err.contains("unavailable before searching"), "{err}");
+    let too_long = root.join("x".repeat(300));
+    for (target, starts_writing) in [(&ignored, false), (&too_long, true)] {
+        let edit = format!("t \"new:::{}\" project:A", target.display());
+        let err = run(&edit);
+        assert!(!target.exists(), "{err}");
+        assert_eq!(err.matches("Error: ").count(), 1, "{err}");
+        assert_eq!(
+            err.contains("unavailable before searching"),
+            starts_writing,
+            "{err}"
+        );
+    }
 }
 
 #[test]

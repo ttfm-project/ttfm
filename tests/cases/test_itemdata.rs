@@ -429,6 +429,42 @@ fn itemdata_or_and_difference_evaluate_non_itemdata_subtrees_exactly() {
     let diff_names: Vec<String> =
         diff_hits.iter().map(|i| i.raw_repr()).collect();
     assert_eq!(diff_names, ["o2.txt"]);
+
+    for (query, expected) in [
+        (
+            "filename:small.txt | itemdata:*TODO* & project:",
+            vec!["o1.txt", "small.txt"],
+        ),
+        (
+            "itemdata:*TODO* & project: | itemdata:*plain*",
+            vec!["o1.txt", "o2.txt"],
+        ),
+        (
+            "itemfile_type:gztext - (itemdata:*TODO* & project:)",
+            vec!["o2.txt"],
+        ),
+        (
+            "filename:small.txt | \
+             ((itemdata:*TODO* & project:) | (itemdata:*plain* & name:))",
+            vec!["o1.txt", "o2.txt", "small.txt"],
+        ),
+        (
+            "itemdata: & (filename:small.txt | itemdata:*TODO* & project:)",
+            vec!["has TODO"],
+        ),
+    ] {
+        let hits = find(&store, &registry, query);
+        let mut names: Vec<_> = hits.iter().map(|i| i.raw_repr()).collect();
+        names.sort();
+        assert_eq!(names, expected, "{query}");
+    }
+
+    let unsupported = "filename:small.txt | \
+         ((itemdata:*TODO* & project:) -: (itemdata:*plain* & project:))";
+    let options = ttfm::search::SearchOptions::default();
+    let found =
+        ttfm::search::search_nowarn(&store, &registry, unsupported, options);
+    assert!(format!("{:#}", found.err().unwrap()).contains("unsupported"));
 }
 
 #[test]

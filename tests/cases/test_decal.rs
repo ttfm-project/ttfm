@@ -252,8 +252,7 @@ fn new_itemfile_copies_files_with_their_tags() {
     let to = format!("new:::{}/{{1}}", root.join("ig").display());
     let err = copy(&from, "*:", &to).unwrap_err().to_string();
     assert!(err.contains("b.log") && !err.contains("a.txt"), "{err}");
-    let kept = one(&store, &registry, &path_q(&root.join("ig/a.txt")));
-    assert_eq!(values(&kept, "project"), ["X"]);
+    assert!(!root.join("ig/a.txt").exists());
 }
 
 #[test]
@@ -543,4 +542,73 @@ fn name_is_transferred_only_when_explicitly_named() {
         !skipped.contains(&"name"),
         "prompt must not list name: {prompt}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_decal_that_overwrites_keeps_the_item_and_adds_the_chosen_tags() {
+    let (store, registry, _d, root) =
+        setup(&["a.txt", "b.txt", "c.txt", "index.md", "hard.txt"]);
+    let p = |name: &str| root.join(name);
+    std::os::unix::fs::symlink(p("a.txt"), p("soft.txt")).unwrap();
+    std::fs::hard_link(p("hard.txt"), p("link.txt")).unwrap();
+    reindex(&store, &registry, &root);
+    tag(&store, &registry, "type:status", "strategy:replace").unwrap();
+    let specs = [
+        ("a.txt", "project:A project:S status:old memo:kept rank:3"),
+        ("b.txt", "project:B project:S status:new rank:5"),
+        ("hard.txt", "memo:hard"),
+    ]
+    .map(|(f, tags)| (p(f), tags));
+    apply_tags_batch(&store, &registry, &specs).unwrap();
+    let get = |name: &str| one(&store, &registry, &format!("filename:{name}"));
+    let read = |name: &str| std::fs::read_to_string(p(name)).unwrap();
+    let [a, b, c, index, hard] =
+        ["a.txt", "b.txt", "c.txt", "index.md", "link.txt"].map(|n| get(n).id);
+    let overwrite = |from: &str, types: &str, to: &str| {
+        let options =
+            WriteOptions::noconfirm().on_conflict(ConflictPolicy::Overwrite);
+        run(&store, &registry, from, types, to, options).unwrap()
+    };
+    let copy_b = |types: &str, to: &str| {
+        let to = format!("new:::{}", p(to).display());
+        overwrite("filename:b.txt", types, &to)
+    };
+
+    for _ in 0..2 {
+        let resp = copy_b("path: | project: | status: | rank:", "a.txt");
+        assert_eq!((resp.new_items, resp.edited_items), (0, vec![a]));
+        let kept = get("a.txt");
+        assert_eq!((kept.id, kept.rank, read("a.txt")), (a, 5, "b.txt".into()));
+        assert_eq!(values(&kept, "project"), ["A", "B", "S"]);
+        assert_eq!(values(&kept, "status"), ["new"]);
+        assert_eq!(values(&kept, "memo"), ["kept"]);
+        assert_eq!((get("soft.txt").id, get("b.txt").id), (a, b));
+    }
+
+    copy_b("path:", "c.txt");
+    let kept = get("c.txt");
+    assert_eq!((kept.id, read("c.txt")), (c, "b.txt".into()));
+    assert!(values(&kept, "project").is_empty());
+
+    copy_b("path: | project:", "hard.txt");
+    assert_eq!(
+        (get("link.txt").id, read("link.txt")),
+        (hard, "hard.txt".into())
+    );
+    let replaced = get("hard.txt");
+    assert_ne!(replaced.id, hard);
+    assert!(values(&replaced, "memo").is_empty());
+    assert_eq!(values(&replaced, "project"), ["B", "S"]);
+
+    let every = format!("path:{}/*", root.display());
+    let to = format!("new::{}", p("index.md").display());
+    overwrite(&every, "path:", &to);
+    let page = get("index.md");
+    assert_eq!((page.id, read("index.md")), (index, String::new()));
+    let links = values(&page, "filelink");
+    assert!(links.contains(&a.to_string()), "{links:?}");
+    assert!(!links.contains(&index.to_string()), "{links:?}");
+
+    assert!(find(&store, &registry, "removed_file:true").is_empty());
 }
